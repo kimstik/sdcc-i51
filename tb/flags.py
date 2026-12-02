@@ -65,6 +65,8 @@ CASES = [
     ("carry_after_ov", "c", False, "clr ov\nmov 0x98,c"),
     ("ac_after_carry", "ac", False, "clr c\nda a\nmov 0x91,a"),
     ("ov_after_carry", "ov", False, "clr c\nmov c,ov\nmov 0x98,c"),
+    ("a_read_space", "a", False, "mov 0x91,a"),
+    ("a_read_tab", "a", False, "mov\t0x91,a"),
 ]
 
 

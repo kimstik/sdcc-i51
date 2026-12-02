@@ -276,7 +276,7 @@ No new peephole rules.
    if (FUNC_CALLEESAVES(ftype))
      return S4O_CONTINUE;
    if (FUNC_ISNAKED(ftype))
-@@ -342,6 +359,14 @@
+@@ -342,9 +359,17 @@
              }
          }
 
@@ -289,8 +289,12 @@ No new peephole rules.
 +        }
 +
        /* found pReg? */
-       p = strchr ((*pl)->line, '\t');
+-      p = strchr ((*pl)->line, '\t');
++      p = strpbrk ((*pl)->line, " \t");
        if (p)
+         {
+           /* skip '\t' */
+           p++;
 @@ -353,14 +378,15 @@
            if (findPushPop && strstr (p, "sp"))
              return S4O_ABORT;
