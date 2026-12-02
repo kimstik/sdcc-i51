@@ -4,7 +4,6 @@ Several existing mcs51 rules replace a sequence with a shorter one that
 does not preserve the accumulator or carry, without first checking that
 they are dead.  Add the missing notUsed()/notVolatile() guards.
 
-	rule 131   - subb a,#0x01 replaced by dec without carry guard
 	rule 265   - cpl c / mov bit,c loses carry
 	rule 167   - cpl bit removes mov c,bit side effect
 	rule 143.a - rlc->rl loses carry
@@ -27,15 +26,6 @@ they are dead.  Add the missing notUsed()/notVolatile() guards.
  
  replace {
  	clr	a
-@@ -788,7 +788,7 @@
- 	;	Peephole 131	optimized decrement (not caring for c)
- 	dec	%1
- 	mov	%2,%1
--}
-+} if notUsed('a' 'c')
- 
- // ideally the optimizations of rules 132.x should be done in genCmpXX
- replace {
 @@ -1004,7 +1004,7 @@
  } by {
  	;	Peephole 143.a	converted rlc to rl

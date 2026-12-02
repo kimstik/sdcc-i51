@@ -1,152 +1,232 @@
 mcs51: track PSW flags and harden peephole liveness analysis
 
-The mcs51 peephole liveness checks (notUsed etc.) did not model the
-non-carry PSW flags (OV/AC/P/F0/F1) or several implicit register
-reads/writes, so rules could wrongly conclude a value was dead and
-miscompile.  This adds a PSW_IDX pseudo-register, remaps the
-f0/f1/ov/p/psw operand names onto it, marks jc/jnc as carry readers,
-and records the implicit PSW/DPTR/ACC effects of arithmetic, da, movc,
-movx, inc dptr and jz/jnz.  The peephole scan is hardened to treat PSW
-as always live across calls, to abort for DPL/DPH/B/A across helper and
-_Noreturn calls, and to check regsRead directly instead of a coarse
-text search.  findLabel() also accepts a space as opcode/label
-separator, fixing a "deadmove" internal error on space-separated
-inline-asm jumps.
+Track AC and OV separately from the conservative residual PSW group.
+Resolve explicit PSW byte/bit operands, numeric addresses and known C
+SFR/sbit aliases locally; uncertain aliases and unknown instructions
+read flags without claiming a kill. Arithmetic writes AC/OV, MUL/DIV
+write OV only, and DA reads AC. Partial residual writes do not kill
+the entire group. Calls keep PSW/AC/OV live, including runtime helpers.
+Keep the operand tables, PORT interface and allocation count unchanged.
 
-	* src/mcs51/ralloc.h, src/mcs51/ralloc.c: Add PSW_IDX pseudo-register
-	and map the PSW flag operand names onto it.
-	* src/mcs51/main.c: Register the PSW_IDX name tables.
-	* src/mcs51/peep.c (asmLineNodeFromLineNode): Record implicit PSW,
-	DPTR and ACC read/write effects.
-	(mcs51notUsed, scan logic): Treat PSW as always live; abort for
-	DPL/DPH/B/A across helper and _Noreturn calls; check regsRead
-	unconditionally.
-	(findLabel): Accept ' ' as opcode/label separator.
+Also preserve helper argument and indirect-call target reads, terminate
+a _Noreturn call after checking arguments, and accept spaces in findLabel.
+No new peephole rules.
 
---- mcs51/ralloc.h	2026-03-11 09:20:48.000000000 +0100
-+++ mcs51/ralloc.h	2026-03-12 17:00:00.000000000 +0100
-@@ -34,6 +34,7 @@
+--- mcs51/ralloc.h
++++ mcs51/ralloc.h
+@@ -34,7 +34,9 @@
    B0_IDX, B1_IDX, B2_IDX, B3_IDX,
    B4_IDX, B5_IDX, B6_IDX, B7_IDX,
    CND_IDX,
 +  PSW_IDX,
    DPL_IDX, DPH_IDX, B_IDX, A_IDX,
++  AC_IDX, OV_IDX,
    END_IDX
  };
---- mcs51/ralloc.c	2026-03-11 09:20:48.000000000 +0100
-+++ mcs51/ralloc.c	2026-03-12 17:00:00.000000000 +0100
-@@ -79,6 +79,7 @@
-   {REG_BIT, B6_IDX, REG_BIT, "b6", "b6", "bits", 6, 1},
-   {REG_BIT, B7_IDX, REG_BIT, "b7", "b7", "bits", 7, 1},
-   {REG_CND, CND_IDX, REG_CND, "C", "not_psw", "0xd0", 0, 1},
-+  {REG_CND, PSW_IDX, REG_CND, "psw", "not_psw2", "0xd0", 0, 1},
-   {0, DPL_IDX, 0, "dpl", "dpl", "0x82", 0, 0},
-   {0, DPH_IDX, 0, "dph", "dph", "0x83", 0, 0},
-   {0, B_IDX, 0, "b", "b", "0xf0", 0, 0},
-@@ -102,7 +103,8 @@
+
+--- mcs51/ralloc.c
++++ mcs51/ralloc.c
+@@ -79,10 +79,13 @@
+   {REG_BIT, B6_IDX,  REG_BIT, "bits[6]", "bits[6]", "bits", 6, 1},
+   {REG_BIT, B7_IDX,  REG_BIT, "bits[7]", "bits[7]", "bits", 7, 1},
+   {REG_CND, CND_IDX, REG_CND, "C",       "not_psw", "0xd0", 0, 1},
++  {REG_CND, PSW_IDX, REG_CND, "psw",     "not_psw2", "0xd0", 0, 1},
+   {0,       DPL_IDX, 0,       "dpl",     "dpl",     "0x82", 0, 0},
+   {0,       DPH_IDX, 0,       "dph",     "dph",     "0x83", 0, 0},
+   {0,       B_IDX,   0,       "b",       "b",       "0xf0", 0, 0},
+   {0,       A_IDX,   0,       "a",       "acc",     "0xe0", 0, 0},
++  {REG_CND, AC_IDX,  REG_CND, "ac",      "ac",      "0xd0", 6, 1},
++  {REG_CND, OV_IDX,  REG_CND, "ov",      "ov",      "0xd0", 2, 1},
+ };
+
+ static const char* alt_regnames[] = {
+@@ -102,11 +105,14 @@
    NULL, /* B5_IDX */
    NULL, /* B6_IDX */
    NULL, /* B7_IDX */
--  "c", /* CND_ID */
-+  "c", /* CND_IDX */
-+  "ov", /* PSW_IDX */
+-  "c",  /* CND_ID */
++  "c",  /* CND_IDX */
++  NULL, /* PSW_IDX */
    NULL, /* DPL_IDX */
    NULL, /* DPH_IDX */
    NULL, /* B_IDX */
---- mcs51/main.c	2026-03-11 09:20:48.000000000 +0100
-+++ mcs51/main.c	2026-03-12 17:00:00.000000000 +0100
-@@ -637,7 +637,7 @@
-   {
-     {"a",    A_IDX,   -1},
-     {"ab",   A_IDX,   B_IDX},
--    {"ac",   CND_IDX, -1},
-+    {"ac",   PSW_IDX, -1},
-     {"acc",  A_IDX,   -1},
-     {"ar0",  R0_IDX,  -1},
-     {"ar1",  R1_IDX,  -1},
-@@ -653,11 +653,11 @@
-     {"dph",  DPH_IDX, -1},
-     {"dpl",  DPL_IDX, -1},
-     {"dptr", DPL_IDX, DPH_IDX},
--    {"f0",   CND_IDX, -1},
--    {"f1",   CND_IDX, -1},
--    {"ov",   CND_IDX, -1},
--    {"p",    CND_IDX, -1},
--    {"psw",  CND_IDX, -1},
-+    {"f0",   PSW_IDX, -1},
-+    {"f1",   PSW_IDX, -1},
-+    {"ov",   PSW_IDX, -1},
-+    {"p",    PSW_IDX, -1},
-+    {"psw",  CND_IDX, PSW_IDX},
-     {"r0",   R0_IDX,  -1},
-     {"r1",   R1_IDX,  -1},
-     {"r2",   R2_IDX,  -1},
-@@ -763,10 +763,10 @@
-     {"inc",  "",  "",   "rw", ""},
-     {"jb",   "j", "",   "r",  ""},
-     {"jbc",  "j", "",  "rw",  ""},
--    {"jc",   "j", "",   "",   ""},
-+    {"jc",   "j", "r",  "",   ""},
-     {"jmp",  "j", "",  "",    ""},
-     {"jnb",  "j", "",   "r",  ""},
--    {"jnc",  "j", "",   "",   ""},
-+    {"jnc",  "j", "r",  "",   ""},
-     {"jnz",  "j", "",  "",    ""},
-     {"jz",   "j", "",  "",    ""},
-     {"lcall","j", "",   "",   ""},
-@@ -884,6 +884,49 @@
+   NULL, /* A_IDX */
++  NULL, /* AC_IDX */
++  NULL, /* OV_IDX */
+ };
+
+ int mcs51_nRegs = 16;
+--- mcs51/main.c
++++ mcs51/main.c
+@@ -652,7 +652,7 @@
+ {
+   {"a",       A_IDX,   -1},
+   {"ab",      A_IDX,   B_IDX},
+-  {"ac",      CND_IDX, -1},
++  {"ac",      AC_IDX,  -1},
+   {"acc",     A_IDX,   -1},
+   {"ar0",     R0_IDX,  -1},
+   {"ar1",     R1_IDX,  -1},
+@@ -669,11 +669,11 @@
+   {"dph",     DPH_IDX, -1},
+   {"dpl",     DPL_IDX, -1},
+   {"dptr",    DPL_IDX, DPH_IDX},
+-  {"f0",      CND_IDX, -1},
+-  {"f1",      CND_IDX, -1},
+-  {"ov",      CND_IDX, -1},
+-  {"p",       CND_IDX, -1},
+-  {"psw",     CND_IDX, -1},
++  {"f0",      PSW_IDX, -1},
++  {"f1",      PSW_IDX, -1},
++  {"ov",      OV_IDX,  -1},
++  {"p",       PSW_IDX, -1},
++  {"psw",     CND_IDX, PSW_IDX},
+   {"r0",      R0_IDX,  -1},
+   {"r1",      R1_IDX,  -1},
+   {"r2",      R2_IDX,  -1},
+@@ -691,7 +691,7 @@
+ }
+
+ static void
+-updateOpRW (asmLineNode *aln, const char *op_in, const char *optype)
++updateOpRW (asmLineNode *aln, const char *op_in, const char *optype, bool bitop)
+ {
+   mcs51operanddata *opdat;
+
+@@ -723,6 +723,7 @@
+     }
+
+   char *bit_sep;
++  bool bit_bracket = strchr (op, '[') != NULL;
+   if (bit_sep = strchr (op, '.'))
+     *bit_sep = '\0';
+   else if (bit_sep = strchr (op, '['))
+@@ -734,6 +735,85 @@
+                    sizeof(mcs51operandDataTable)/sizeof(mcs51operanddata),
+                    sizeof(mcs51operanddata), mcs51operandCompare);
+
++  int flag = -1;
++  bool full_psw = false, uncertain = false;
++  if (!strcmp (op, "psw"))
++    full_psw = true;
++  else if (!strcmp (op, "ac"))
++    flag = AC_IDX;
++  else if (!strcmp (op, "ov"))
++    flag = OV_IDX;
++  else if (!strcmp (op, "c") || !strcmp (op, "cy"))
++    flag = CND_IDX;
++  else if (!strcmp (op, "p") || !strcmp (op, "f0") || !strcmp (op, "f1"))
++    flag = PSW_IDX;
++  else if (!opdat && *op && *op != '#' && *op != '@' && *optype)
++    {
++      char *end;
++      unsigned long addr = strtoul (op, &end, 0);
++      bool resolved = isdigit ((unsigned char)*op) && !*end;
++      bool bitaddr = bitop && !bit_sep;
++      if (!resolved && *op == '_' && strlen (op_in) < sizeof(op))
++        {
++          const symbol *sym = findSym (SymbolTab, NULL, op + 1);
++          if (sym && !strcmp (sym->rname, op) && IS_SPEC (sym->etype))
++            {
++              if (SPEC_ABSA (sym->etype) && (SPEC_SCLS (sym->etype) == S_SFR || SPEC_SCLS (sym->etype) == S_SBIT))
++                {
++                  addr = SPEC_ADDR (sym->etype);
++                  bitaddr = SPEC_SCLS (sym->etype) == S_SBIT || bitaddr;
++                  resolved = true;
++                }
++              else if (!SPEC_ABSA (sym->etype) && SPEC_SCLS (sym->etype) != S_SFR && SPEC_SCLS (sym->etype) != S_SBIT)
++                return;
++            }
++        }
++      if (resolved)
++        {
++          if (bitaddr && addr >= 0xd0 && addr <= 0xd7)
++            flag = addr == 0xd7 ? CND_IDX : addr == 0xd6 ? AC_IDX : addr == 0xd2 ? OV_IDX : PSW_IDX;
++          else if (!bitaddr && addr == 0xd0)
++            full_psw = true;
++        }
++      else
++        uncertain = true;
++    }
++  if (full_psw && bit_sep)
++    {
++      if (bit >= 0)
++        {
++          const char *suffix = bit_sep + 2;
++          if (bit_bracket && *suffix != ']')
++            uncertain = true;
++          if (bit_bracket && *suffix == ']')
++            suffix++;
++          if (!uncertain && !*suffix)
++            {
++              flag = bit == 7 ? CND_IDX : bit == 6 ? AC_IDX : bit == 2 ? OV_IDX : PSW_IDX;
++              full_psw = false;
++            }
++          else
++            uncertain = true;
++        }
++      else
++        uncertain = true;
++    }
++  else if (flag >= 0 && bit_sep)
++    uncertain = true;
++  if (full_psw || flag >= 0 || uncertain)
++    {
++      const int flags[] = {CND_IDX, PSW_IDX, AC_IDX, OV_IDX};
++      for (unsigned i = 0; i < sizeof(flags) / sizeof(*flags); i++)
++        if (uncertain || full_psw || flag == flags[i])
++          {
++            if (uncertain || flag == PSW_IDX || strchr (optype, 'r'))
++              aln->regsRead = bitVectSetBit (aln->regsRead, flags[i]);
++            if (!uncertain && strchr (optype, 'w') && (full_psw || flag != PSW_IDX))
++              aln->regsWritten = bitVectSetBit (aln->regsWritten, flags[i]);
++          }
++      return;
++    }
++
+   if (opdat && strchr(optype, 'r'))
+     {
+       if (opdat->regIdx1 == B0_IDX)
+@@ -929,14 +1009,34 @@
+
+   if (opdat)
+     {
+-      updateOpRW (aln, op1, opdat->op1type);
+-      updateOpRW (aln, op2, opdat->op2type);
++      bool bitop = !strcmp (inst, "clr") || !strcmp (inst, "setb") || !strcmp (inst, "cpl") ||
++        !strcmp (inst, "jb") || !strcmp (inst, "jnb") || !strcmp (inst, "jbc") ||
++        !strcmp (op1, "c") || !strcmp (op1, "cy") || !strcmp (op2, "c") || !strcmp (op2, "cy");
++      updateOpRW (aln, op1, !strcmp (inst, "jbc") ? "r" : opdat->op1type, bitop);
++      updateOpRW (aln, op2, opdat->op2type, bitop);
+       if (!strcmp (inst, "jnz") || !strcmp (inst, "jz"))
+         aln->regsRead = bitVectSetBit (aln->regsRead, A_IDX);
+       if (strchr(opdat->pswtype, 'r'))
          aln->regsRead = bitVectSetBit (aln->regsRead, CND_IDX);
-       if (strchr(opdat->pswtype,'w'))
+       if (strchr(opdat->pswtype, 'w'))
          aln->regsWritten = bitVectSetBit (aln->regsWritten, CND_IDX);
 +
-+      /* PSW_IDX tracks non-carry PSW flags (OV, AC, P, F0, F1).
-+         Arithmetic instructions write OV/AC; da reads/writes AC.
-+         TODO: P (parity) is updated by hardware after ANY instruction that
-+         changes A (mov a, xrl a, rl a, movc, etc.), but we cannot track P
-+         writes through PSW_IDX without falsely marking OV as written.
-+         Proper fix: add a separate P_IDX for parity tracking. */
-+      if (!strcmp(inst, "add") || !strcmp(inst, "addc") || !strcmp(inst, "subb") ||
-+          !strcmp(inst, "mul") || !strcmp(inst, "div"))
-+        aln->regsWritten = bitVectSetBit (aln->regsWritten, PSW_IDX);
-+      if (!strcmp(inst, "da"))
++      if (!strcmp (inst, "add") || !strcmp (inst, "addc") || !strcmp (inst, "subb"))
 +        {
-+          aln->regsRead = bitVectSetBit (aln->regsRead, PSW_IDX);
-+          aln->regsWritten = bitVectSetBit (aln->regsWritten, PSW_IDX);
++          aln->regsWritten = bitVectSetBit (aln->regsWritten, AC_IDX);
++          aln->regsWritten = bitVectSetBit (aln->regsWritten, OV_IDX);
 +        }
-+
-+      /* movc/movx use dptr for addressing: implicit read of DPL+DPH.
-+         "@a+dptr" and "@dptr" don't appear as named operands in the table,
-+         so without this the notUsed('dptr') check would miss these uses. */
-+      if ((!strcmp(inst, "movc") || !strcmp(inst, "movx") || !strcmp(inst, "jmp")) &&
-+          (strstr(op1, "dptr") || strstr(op2, "dptr")))
-+        {
-+          aln->regsRead = bitVectSetBit (aln->regsRead, DPL_IDX);
-+          aln->regsRead = bitVectSetBit (aln->regsRead, DPH_IDX);
-+        }
-+
-+      /* inc dptr reads current dptr, writes new value. */
-+      if (!strcmp(inst, "inc") && !strcmp(op1, "dptr"))
-+        {
-+          aln->regsRead    = bitVectSetBit (aln->regsRead,    DPL_IDX);
-+          aln->regsRead    = bitVectSetBit (aln->regsRead,    DPH_IDX);
-+          aln->regsWritten = bitVectSetBit (aln->regsWritten, DPL_IDX);
-+          aln->regsWritten = bitVectSetBit (aln->regsWritten, DPH_IDX);
-+        }
-+
-+      /* jz/jnz test the accumulator directly (MCS51: jump if A==0 / A!=0).
-+         "a" does not appear in the operand text, so mark A_IDX explicitly. */
-+      if (!strcmp (inst, "jz") || !strcmp (inst, "jnz"))
-+        aln->regsRead = bitVectSetBit (aln->regsRead, A_IDX);
-+
-+      /* Note: DPL/DPH/B/A implicit reads for helper calls (__gptrget, etc.)
-+         are handled by termScanAtFunc returning S4O_ABORT for DPL/DPH/B/A
-+         when isFunc=FALSE. No blanket marking needed here. */
++      if (!strcmp (inst, "mul") || !strcmp (inst, "div"))
++        aln->regsWritten = bitVectSetBit (aln->regsWritten, OV_IDX);
++      if (!strcmp (inst, "da"))
++        aln->regsRead = bitVectSetBit (aln->regsRead, AC_IDX);
++    }
++  else
++    {
++      aln->regsRead = bitVectSetBit (aln->regsRead, CND_IDX);
++      aln->regsRead = bitVectSetBit (aln->regsRead, PSW_IDX);
++      aln->regsRead = bitVectSetBit (aln->regsRead, AC_IDX);
++      aln->regsRead = bitVectSetBit (aln->regsRead, OV_IDX);
      }
- 
+
    return aln;
---- mcs51/peep.c	2026-03-11 09:21:16.000000000 +0100
-+++ mcs51/peep.c	2026-03-12 17:00:00.000000000 +0100
-@@ -171,11 +171,11 @@
+--- mcs51/peep.c
++++ mcs51/peep.c
+@@ -171,9 +171,9 @@
    /* In each mcs51 jumping opcode the label is at the end of the opcode */
    p = strlen (pl->line) - 1 + pl->line;
 
@@ -158,15 +238,11 @@ inline-asm jumps.
        break;
 
    /* sanity check */
-   if (p == pl->line)
-     {
-@@ -229,12 +229,29 @@
+@@ -229,12 +229,27 @@
    sym_link *ftype;
    bool banked_reg = (rIdx == R0_IDX) || (rIdx == R1_IDX) || (rIdx == R2_IDX);
- 
-+  /* PSW RS0/RS1 select register bank; any callee may use R0-R7,
-+     implicitly reading RS0/RS1. Treat PSW as live across all calls. */
-+  if (rIdx == PSW_IDX)
+
++  if (rIdx == PSW_IDX || rIdx == AC_IDX || rIdx == OV_IDX)
 +    return S4O_ABORT;
 +
    if (!isFunc (pl))
@@ -191,7 +267,7 @@ inline-asm jumps.
    ftype = OP_SYM_TYPE(IC_LEFT(pl->ic));
    if (IS_FUNCPTR (ftype))
      ftype = ftype->next;
-@@ -242,6 +259,8 @@
+@@ -242,6 +257,8 @@
      return S4O_ABORT;
    if (mcs51IsParmInCall (ftype, regs8051[rIdx].name))
      return S4O_ABORT;
@@ -200,10 +276,25 @@ inline-asm jumps.
    if (FUNC_CALLEESAVES(ftype))
      return S4O_CONTINUE;
    if (FUNC_ISNAKED(ftype))
-@@ -353,14 +372,18 @@
+@@ -342,6 +359,14 @@
+             }
+         }
+
++      if (!(*pl)->isLabel && (rIdx == CND_IDX || rIdx == PSW_IDX || rIdx == AC_IDX || rIdx == OV_IDX))
++        {
++          if (bitVectBitValue (port->peep.getRegsRead ((*pl)), rIdx))
++            return S4O_RD_OP;
++          if (bitVectBitValue (port->peep.getRegsWritten ((*pl)), rIdx))
++            return S4O_WR_OP;
++        }
++
+       /* found pReg? */
+       p = strchr ((*pl)->line, '\t');
+       if (p)
+@@ -353,14 +378,15 @@
            if (findPushPop && strstr (p, "sp"))
              return S4O_ABORT;
- 
+
 -          /* course search */
 -          if (strstr (p, pReg + 1))
 +          /* Check regsRead unconditionally: handles implicit reads that don't appear
@@ -212,11 +303,8 @@ inline-asm jumps.
 +          if (bitVectBitValue (port->peep.getRegsRead ((*pl)), rIdx))
 +            return S4O_RD_OP;
 +
-+          /* Coarse search for write check only: skip if register name not in operand text.
-+             For "ar0"-"ar7", search for "r0"-"r7" (assembly syntax).
-+             CND_IDX/PSW_IDX bypass strstr: carry is implicit in addc/subb/rlc/add/mul. */
 +          const char *searchName = (pReg[0] == 'a' && pReg[1] == 'r' && isdigit((unsigned char)pReg[2])) ? pReg + 1 : pReg;
-+          if (rIdx == CND_IDX || rIdx == PSW_IDX || strstr (p, searchName))
++          if (strstr (p, searchName))
              {
 -              /* ok, let's have a closer look */
 -
@@ -226,30 +314,32 @@ inline-asm jumps.
                /* does opcode write to pReg? */
                if (bitVectBitValue (port->peep.getRegsWritten ((*pl)), rIdx))
                  return S4O_WR_OP;
-@@ -882,20 +905,26 @@
+@@ -891,22 +917,26 @@
    if (!strcmp (what, "acc"))
      return (mcs51notUsed ("a", endPl, head));
- 
+
 -  // If we don't know what it is, assume it might be used.
 -  // todo: allow a, and support it in removeDeadMove.
 -  // todo: allow dpl, dph, and support it in removeDeadMove.
--  if (!(what[0] == 'r' && isdigit(what[1])) && !(what[0] == 'a' && what[0] == 'r' && isdigit(what[2]))) // Allow r?
--    return (false);
+-  // Allow r0-r7, ar0-ar7 and bits[0]-bits[7]
+-  int reg = mcs51_regname_to_idx (what);
+-  if (reg < 0 || reg >= 16)
+-    return false;
 +  /* TODO: track RS0/RS1 (register bank select bits) explicitly.
 +     Until then, PSW is always considered live because RS0/RS1
 +     are implicitly read by every R0-R7 instruction. */
 +  if (!strcmp (what, "psw"))
 +    // return (mcs51notUsed ("c", endPl, head) && mcs51notUsed ("ov", endPl, head));
 +    return FALSE;
- 
+
    _G.head = head;
 -
    unvisitLines (_G.head);
    cleanLabelRef();
- 
+
    char pReg[32];
    canonicalizeRegName (pReg, sizeof (pReg), what);
- 
+
 +  // If we don't know what it is, assume it might be used.
 +  // todo: allow a, and support it in removeDeadMove.
 +  // todo: allow dpl, dph, and support it in removeDeadMove.

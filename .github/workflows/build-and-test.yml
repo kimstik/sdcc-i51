@@ -11,7 +11,7 @@ on:
         default: false
 
 env:
-  SDCC_REVISION: '16673'
+  SDCC_REVISION: '17322'
 
 jobs:
   build:
@@ -35,7 +35,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bison flex libboost-graph-dev python3 m4 autoconf subversion texinfo
+          sudo apt-get install -y build-essential bison flex libboost-graph-dev python3 m4 autoconf automake autoconf-archive subversion texinfo
 
       - name: Get SDCC SVN revision
         id: svn-rev
@@ -48,7 +48,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: sdcc
-          key: sdcc-${{ steps.svn-rev.outputs.rev }}
+          key: sdcc-configure-v2-${{ steps.svn-rev.outputs.rev }}
 
       - name: Get or update SDCC source
         run: |
@@ -63,6 +63,8 @@ jobs:
       - name: Build SDCC
         run: |
           cd sdcc
+          aclocal
+          autoconf
           [ -f Makefile ] || ./configure --disable-pic14-port --disable-pic16-port --disable-doc
           make -j$(nproc)
 
@@ -88,7 +90,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: sdcc
-          key: sdcc-${{ needs.build.outputs.svn-rev }}
+          key: sdcc-configure-v2-${{ needs.build.outputs.svn-rev }}
 
       - name: Prepare test tree
         run: cp -a sdcc sdcc-test
@@ -119,6 +121,12 @@ jobs:
           cd sdcc-test/support/regression
           make test-mcs51${{ matrix.suite == 'small' && '-small' || '' }}
 
+      - name: Check AC/OV liveness
+        if: matrix.variant != 'baseline' && matrix.suite == 'small'
+        run: |
+          export PATH="$PWD/sdcc-test/bin:$PATH"
+          python3 tb/flags.py sdcc-test/src/sdcc tb/tmp/flags
+
       - name: Run testbench
         if: matrix.variant == 'new_peep' && matrix.suite == 'small'
         run: |
@@ -148,7 +156,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: sdcc
-          key: sdcc-${{ needs.build.outputs.svn-rev }}
+          key: sdcc-configure-v2-${{ needs.build.outputs.svn-rev }}
 
       - name: Cache extra headers
         id: cache-headers
@@ -201,6 +209,9 @@ jobs:
             --datarootdir=/sdcc \
             sdccconf_h_dir_separator=\\\\ \
             --disable-device-lib \
+            --disable-pic14-port \
+            --disable-pic16-port \
+            --disable-doc \
             --disable-sdcpp \
             --disable-sdbinutils \
             CFLAGS="$TARGETCFLAGS" \
@@ -249,7 +260,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: sdcc
-          key: sdcc-${{ needs.build.outputs.svn-rev }}
+          key: sdcc-configure-v2-${{ needs.build.outputs.svn-rev }}
 
       - name: Prepare build tree
         run: cp -a sdcc sdcc-build

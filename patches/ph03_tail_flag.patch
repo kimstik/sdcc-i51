@@ -209,7 +209,7 @@ independent pieces.
 +
            for (spl = *pls; spl; spl = replaced ? spl : spl->next)
              {
-               replaced = FALSE;
+               replaced = false;
 @@ -4023,25 +4077,19 @@
                /* if it matches */
                if (matchRule (spl, &mtail, pr, *pls))
@@ -217,7 +217,7 @@ independent pieces.
 -                  rule_application_counter++;
 -
 -                  /* restart at the replaced line */
--                  replaced = TRUE;
+-                  replaced = true;
 -
 -                  /* then replace */
 -                  if (spl == *pls)
@@ -236,9 +236,9 @@ independent pieces.
 -                     start at the top again */
 -                  if (pr->restart)
                      {
--                      restart = TRUE;
+-                      restart = true;
 +                      /* restart at the replaced line */
-+                      replaced = TRUE;
++                      replaced = true;
 +
 +                      applyRule (pr, pls, &spl, mtail,
 +                                 &rule_application_counter, &restart);
@@ -256,5 +256,5 @@ independent pieces.
 +            applyRule (pr, pls, &tailSpl, mtail,
 +                       &rule_application_counter, &restart);
          }
-     } while (restart == TRUE);
+     } while (restart);
  

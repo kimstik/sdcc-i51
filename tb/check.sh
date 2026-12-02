@@ -9,9 +9,14 @@ ASM=${1:?Usage: bash check.sh <tests.asm>}
 pass=0 fail=0
 
 check() {
-    local fn=$1 expect=$2 desc=$3
+    local fn=$1 expect=$2 desc=$3 marker=${4:-'<rule'}
     local found
-    found=$(awk '/^_'"$fn"':/{p=1;next} /^_[a-z]/{p=0} p' "$ASM" | grep -c '<rule' || true)
+    if ! grep -q "^_${fn}:" "$ASM"; then
+        printf "FAIL  %-4s  %-40s missing function\n" "$expect" "$fn"
+        ((fail++))
+        return
+    fi
+    found=$(awk '/^_'"$fn"':/{p=1;next} /^_[A-Za-z_][A-Za-z_0-9]*:/{p=0} p' "$ASM" | grep -F -c "$marker" || true)
     if [ "$expect" = "FIRE" ] && [ "$found" -gt 0 ]; then
         printf "PASS  FIRE  %-40s %s\n" "$fn" "$desc"
         ((pass++))
@@ -48,6 +53,16 @@ echo ""
 echo "=== Plain C tests ==="
 check test_1013_plain            FIRE "1013: plain C zero-load"
 check test_1012_plain            FIRE "1012: plain C sequential DPTR"
+
+echo ""
+echo "=== Idata post-decrement ==="
+check test_1020_plain            FIRE "1020: post-decrement" '<rule 1020 '
+check test_1020_bank1            FIRE "1020: register bank 1" '<rule 1020 '
+check test_1020_volatile         KEEP "1020: volatile object" '<rule 1020 '
+check test_1020_volatile_alias   KEEP "1020: volatile access" '<rule 1020 '
+check test_1020_predecrement     KEEP "1020: pre-decrement" '<rule 1020 '
+check test_1020_address_mismatch KEEP "1020: different address" '<rule 1020 '
+check test_1020_pointer_temp     KEEP "1020: pointer is temporary" '<rule 1020 '
 
 echo ""
 total=$((pass + fail))

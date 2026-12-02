@@ -15,7 +15,7 @@ Implementation:
   - Like the existing optional PORT peephole hooks canJoinRegs and
     canSplitReg, the hook is NULL for ports that do not implement it.
     PORT initialization is positional, so every initializer gains the
-    slot (ds390 x3, f8 x2, hc08 x2, mos6502 x2, pdk x3, pic14, pic16,
+    slot (ds390 x3, f8 x2, hc08 x2, mos6502 x3, pdk x3, pic14, pic16,
     stm8, z80 x13); only mcs51 provides an implementation.
   - _mcs51_retrack (rtrack.c) walks the lineNode region at *head, feeds
     each line to _mcs51_rtrackUpdate with comment generation suppressed,
@@ -299,7 +299,7 @@ independent pieces.
    NULL,
 +  NULL, /* retrack */
    f8_keywords,
-   NULL,
+   f8_genAssemblerStart,
    f8_genAssemblerEnd,
 @@ -703,6 +704,7 @@
    f8_getRegName,
@@ -307,43 +307,57 @@ independent pieces.
    NULL,
 +  NULL, /* retrack */
    f8_keywords,
-   NULL,
+   f8_genAssemblerStart,
    f8_genAssemblerEnd,
---- hc08/main.c	2026-03-11 09:20:48.000000000 +0100
-+++ hc08/main.c	2026-03-12 17:00:00.000000000 +0100
-@@ -917,6 +917,7 @@
-   _hc08_getRegName,
-   0,
-   NULL,
+--- hc08/port_hc08.c	2026-03-11 09:20:48.000000000 +0100
++++ hc08/port_hc08.c	2026-03-12 17:00:00.000000000 +0100
+@@ -175,6 +175,7 @@
+   hc08_getRegName,              /* Returns the register name of a symbol */
+   NULL,                         /* getRegByName */
+   NULL,                         /* rtrackUpdate - Try to keep track of register contents. */
 +  NULL, /* retrack */
-   _hc08_keywords,
-   _hc08_genAssemblerStart,
-   _hc08_genAssemblerEnd,        /* no genAssemblerEnd */
-@@ -1067,6 +1068,7 @@
-   _hc08_getRegName,
-   0,
-   NULL,
+   hc08_keywords,                /* list of keywords that are used by this target */
+   hc08_genAssemblerStart,       /* genAssemblerStart */
+   hc08_genAssemblerEnd,         /* genAssemblerEnd */
+--- hc08/port_s08.c	2026-03-11 09:20:48.000000000 +0100
++++ hc08/port_s08.c	2026-03-12 17:00:00.000000000 +0100
+@@ -175,6 +175,7 @@
+   hc08_getRegName,              /* Returns the register name of a symbol */
+   NULL,                         /* getRegByName */
+   NULL,                         /* rtrackUpdate - Try to keep track of register contents. */
 +  NULL, /* retrack */
-   _hc08_keywords,
-   _hc08_genAssemblerStart,
-   _hc08_genAssemblerEnd,        /* no genAssemblerEnd */
---- mos6502/main.c	2026-03-11 09:20:48.000000000 +0100
-+++ mos6502/main.c	2026-03-12 17:00:00.000000000 +0100
-@@ -801,6 +801,7 @@
-     m6502_getRegName,
-     0,
-     NULL,
+   hc08_keywords,                /* list of keywords that are used by this target */
+   hc08_genAssemblerStart,       /* genAssemblerStart */
+   hc08_genAssemblerEnd,         /* genAssemblerEnd */
+--- mos6502/port_mos6502.c	2026-03-11 09:20:48.000000000 +0100
++++ mos6502/port_mos6502.c	2026-03-12 17:00:00.000000000 +0100
+@@ -195,6 +195,7 @@
+     m6502_getRegName,           /* Returns the register name of a symbol */
+     NULL,                       /* getRegByName */
+     NULL,                       /* rtrackUpdate - Try to keep track of register contents. */
 +    NULL, /* retrack */
-     m6502_keywords,
-     m6502_genAssemblerStart,    /* genAssemblerStart */
+     m6502_keywords,             /* list of keywords that are used by this target */
+     _genAssemblerStart,         /* genAssemblerStart */
      m6502_genAssemblerEnd,      /* genAssemblerEnd */
-@@ -973,6 +974,7 @@
-     m6502_getRegName,
-     0,
-     NULL,
+--- mos6502/port_mos65c02.c	2026-03-11 09:20:48.000000000 +0100
++++ mos6502/port_mos65c02.c	2026-03-12 17:00:00.000000000 +0100
+@@ -195,6 +195,7 @@
+     m6502_getRegName,           /* Returns the register name of a symbol */
+     NULL,                       /* getRegByName */
+     NULL,                       /* rtrackUpdate - Try to keep track of register contents. */
 +    NULL, /* retrack */
-     m6502_keywords,
-     m65c02_genAssemblerStart,   /* genAssemblerStart */
+     m6502_keywords,             /* list of keywords that are used by this target */
+     _genAssemblerStart,         /* genAssemblerStart */
+     m6502_genAssemblerEnd,      /* genAssemblerEnd */
+--- mos6502/port_huc6280.c	2026-03-11 09:20:48.000000000 +0100
++++ mos6502/port_huc6280.c	2026-03-12 17:00:00.000000000 +0100
+@@ -195,6 +195,7 @@
+     m6502_getRegName,           /* Returns the register name of a symbol */
+     NULL,                       /* getRegByName */
+     NULL,                       /* rtrackUpdate - Try to keep track of register contents. */
++    NULL, /* retrack */
+     m6502_keywords,             /* list of keywords that are used by this target */
+     _genAssemblerStart,         /* genAssemblerStart */
      m6502_genAssemblerEnd,      /* genAssemblerEnd */
 --- pdk/main.c	2026-03-11 09:20:48.000000000 +0100
 +++ pdk/main.c	2026-03-12 17:00:00.000000000 +0100

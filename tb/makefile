@@ -1,23 +1,16 @@
-# Peephole notUsed testbench for MCS51
-#
-# Usage:
-#   make SDCC_HOME=/path/to/sdcc    - run all tests (27 total)
-#   make compile                     - compile only
-#   make clean                       - remove generated files
-#
-# 11 positive tests (rule SHOULD fire) + 16 negative tests (MUST NOT fire).
-# Results verified via {peep:N} markers in output assembly.
-
 CC = $(SDCC_HOME)/bin/sdcc
 CFLAGS = -mmcs51 --peep-asm --fverbose-asm
 BUILD = tmp
 
-.PHONY: all compile clean
+.PHONY: all compile flags clean
 
-all: $(BUILD)/tests.asm
+all: $(BUILD)/tests.asm flags
 	@bash check.sh $<
 
 compile: $(BUILD)/tests.asm
+
+flags:
+	python3 flags.py $(CC) $(BUILD)/flags
 
 $(BUILD):
 	mkdir -p $(BUILD)
