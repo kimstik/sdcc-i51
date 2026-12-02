@@ -9,6 +9,10 @@ on:
         description: 'Run full test-mcs51 (all memory models)'
         type: boolean
         default: false
+      flags_only:
+        description: 'Run only patched native AC/OV diagnostics'
+        type: boolean
+        default: false
 
 env:
   SDCC_REVISION: '17322'
@@ -75,8 +79,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [baseline, patched, new_peep]
-        suite: ${{ github.event.inputs.full_test == 'true' && fromJSON('["small", "full"]') || fromJSON('["small"]') }}
+        variant: ${{ inputs.flags_only && fromJSON('["patched"]') || fromJSON('["baseline", "patched", "new_peep"]') }}
+        suite: ${{ !inputs.flags_only && github.event.inputs.full_test == 'true' && fromJSON('["small", "full"]') || fromJSON('["small"]') }}
 
     steps:
       - uses: actions/checkout@v6
@@ -117,6 +121,7 @@ jobs:
         run: make -C sdcc-test -j$(nproc)
 
       - name: Run MCS51 regression tests
+        if: ${{ !inputs.flags_only }}
         run: |
           cd sdcc-test/support/regression
           make test-mcs51${{ matrix.suite == 'small' && '-small' || '' }}
@@ -125,7 +130,16 @@ jobs:
         if: matrix.variant != 'baseline' && matrix.suite == 'small'
         run: |
           export PATH="$PWD/sdcc-test/bin:$PATH"
+          sdcc-test/src/sdcc --version
+          sha256sum sdcc-test/src/sdcc
           python3 tb/flags.py sdcc-test/src/sdcc tb/tmp/flags
+
+      - name: Preserve flag diagnostics
+        if: always() && matrix.variant != 'baseline' && matrix.suite == 'small'
+        uses: actions/upload-artifact@v7
+        with:
+          name: flags-${{ matrix.variant }}-${{ github.run_id }}
+          path: tb/tmp/flags/
 
       - name: Run testbench
         if: matrix.variant == 'new_peep' && matrix.suite == 'small'
@@ -136,6 +150,7 @@ jobs:
           bash tb/check.sh tb/tmp/tests.asm
 
   cross-win64:
+    if: ${{ !inputs.flags_only }}
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -237,6 +252,7 @@ jobs:
           path: dist/
 
   boil:
+    if: ${{ !inputs.flags_only }}
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -496,6 +512,7 @@ jobs:
           if-no-files-found: error
 
   blob:
+    if: ${{ !inputs.flags_only }}
     needs: [build, boil]
     runs-on: ubuntu-latest
     permissions:

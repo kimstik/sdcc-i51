@@ -90,6 +90,9 @@ def main():
         kept = match is not None and re.search(rf"mov\s+0x90,\s*#0x{index:02x}\b", match[1]) is not None
         ok = match is not None and fired == expected and (expected or kept)
         print(f"{'PASS' if ok else 'FAIL'} {'FIRE' if expected else 'KEEP'} {name}")
+        if not ok:
+            print(f"function_found={match is not None} marker_found={fired} probe_retained={kept}")
+            print(match[0] if match is not None else asm)
         failed += not ok
     print(f"{len(CASES) - failed}/{len(CASES)} flag checks passed")
     return bool(failed)
