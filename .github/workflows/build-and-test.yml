@@ -284,9 +284,16 @@ jobs:
             echo 'configure-options:'
             (cd sdcc-cross && ./config.status --config)
           } > dist/build-info.txt
-          for tool in sdcc sdcpp sdas8051 sdld; do test -f "dist/bin/$tool.exe"; done
+          for tool in sdcc sdcpp sdas8051 sdld; do
+            echo "Checking dist/bin/$tool.exe"
+            test -f "dist/bin/$tool.exe"
+          done
+          echo 'Checking dist/include/stdint.h'
           test -f dist/include/stdint.h
-          test -d dist/lib/small
+          for model in small medium large huge; do
+            echo "Checking dist/lib/mcs51-$model"
+            test -d "dist/lib/mcs51-$model"
+          done
 
       - name: Upload Windows x64 binaries
         uses: actions/upload-artifact@v7
