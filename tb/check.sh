@@ -31,14 +31,7 @@ check() {
 
 echo "=== SHOULD FIRE ==="
 check test_1001_bool_test        FIRE "1001: cjne/cpl -> add"
-# The following three rules are notUsed()-guarded. notUsed() cannot be proven
-# inside a pure __naked __asm body (no dataflow context: the forward liveness
-# scan has no real code after the pattern to prove A/carry dead), so the rules
-# correctly decline here. They DO fire in real codegen - verified via the
-# plain-C twins below and by production hit-counts (1013: 1794, 1009: 16,
-# 1008: 2 across the CI project corpus). Asserting them on inline asm is a
-# false negative, so they are validated by the plain-C form instead.
-#check test_1013_zero_pair        FIRE "1013: consecutive zero-load"  # see test_1013_plain
+check test_1013_zero_pair        FIRE "1013: consecutive zero-load" '<rule 1013 '
 #check test_1009_zero_extend      FIRE "1009: dead zero-extend OR"    # notUsed() unprovable in __naked asm
 #check test_1008_complement       FIRE "1008: 0xFF-x -> cpl"          # notUsed() unprovable in __naked asm
 #check test_noreturn_acc_dead     FIRE "_Noreturn: A dead"  # disabled: upstream 302 removes pattern first
@@ -48,11 +41,16 @@ echo "=== MUST NOT FIRE ==="
 check test_1013_acc_live         KEEP "1013: A live, must not fire"
 check test_1008_carry_live       KEEP "1008: CY live, must not fire"
 check test_literal_call_acc_unknown KEEP "literal call: A unknown"
+check test_1010_pointer_dependency KEEP "1010: source uses temporary as pointer" '<rule 1010 '
+check test_1012d_dpl_write        KEEP "1012d: save modifies DPTR" '<rule 1012d '
+check test_1013_word_destination KEEP "1013: destination is 16-bit" '<rule 1013 '
+check test_1013_parity_live      KEEP "1013: parity remains live" '<rule 1013 '
+check test_1012_expression_tail KEEP "1012: unsupported address expression" '<rule 1012'
 
 echo ""
 echo "=== Plain C tests ==="
-check test_1013_plain            FIRE "1013: plain C zero-load"
-check test_1012_plain            FIRE "1012: plain C sequential DPTR"
+check test_1013_plain            FIRE "1012: plain C zero-fill" '<rule 1012'
+check test_1012_plain            FIRE "1012: plain C sequential DPTR" '<rule 1012'
 
 echo ""
 echo "=== Idata post-decrement ==="

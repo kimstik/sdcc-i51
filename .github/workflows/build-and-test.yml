@@ -148,6 +148,7 @@ jobs:
           export PATH="$PWD/sdcc-test/bin:$PATH"
           sdcc-test/src/sdcc -mmcs51 --peep-asm --fverbose-asm -I sdcc-test/device/include -S -o tb/tmp/tests.asm tb/tests.c
           bash tb/check.sh tb/tmp/tests.asm
+          sdas8051 -plosgff tb/tmp/tests.asm
 
   cross-win64:
     if: ${{ !inputs.flags_only }}
@@ -547,7 +548,7 @@ jobs:
 
       - name: Delete intermediate artifacts
         run: |
-          gh api repos/${{ github.repository }}/actions/artifacts \
+          gh api --paginate repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts \
             --jq '.artifacts[] | select(.name | startswith("projects-build-")) | .id' \
           | while read id; do
             gh api --method DELETE repos/${{ github.repository }}/actions/artifacts/$id

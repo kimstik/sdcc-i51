@@ -67,6 +67,11 @@ CASES = [
     ("ov_after_carry", "ov", False, "clr c\nmov c,ov\nmov 0x98,c"),
     ("a_read_space", "a", False, "mov 0x91,a"),
     ("a_read_tab", "a", False, "mov\t0x91,a"),
+    ("a_parity", "a", False, "mov c,p\nmov 0x98,c\nmov a,#0x55"),
+    ("a_parity_numeric", "a", False, "mov c,0xd0\nmov 0x98,c\nmov a,#0x55"),
+    ("a_parity_alias", "a", False, "mov c,_flags_p\nmov 0x98,c\nmov a,#0x55"),
+    ("a_psw_read", "a", False, "push psw\npop 0x91\nmov a,#0x55"),
+    ("a_unknown", "a", False, ".db 0x00\nmov a,#0x55"),
 ]
 
 
@@ -74,7 +79,7 @@ def main():
     compiler = str(pathlib.Path(sys.argv[1]).resolve())
     out = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else "tb/tmp/flags")
     out.mkdir(parents=True, exist_ok=True)
-    source = ["__sbit __at (0xd6) flags_ac;", "__sbit __at (0xd2) flags_ov;", "__sfr __at (0xd0) flags_psw;"]
+    source = ["__sbit __at (0xd6) flags_ac;", "__sbit __at (0xd2) flags_ov;", "__sbit __at (0xd0) flags_p;", "__sfr __at (0xd0) flags_psw;"]
     rules = []
     for index, (name, flag, _, suffix) in enumerate(CASES, 1):
         probe = f"mov\t0x90,#0x{index:02x}"

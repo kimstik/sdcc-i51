@@ -29,7 +29,15 @@ pieces.
 
 --- SDCCpeeph.c	2026-03-11 09:20:48.000000000 +0100
 +++ SDCCpeeph.c	2026-03-12 17:00:00.000000000 +0100
-@@ -2602,6 +2602,154 @@
+@@ -22,5 +22,7 @@
+ #include "common.h"
+ #include "dbuf_string.h"
++#include <errno.h>
++#include <limits.h>
+
+ #define ISCHARDIGIT(c) isdigit((unsigned char)c)
+ #define ISCHARSPACE(c) isspace((unsigned char)c)
+@@ -2602,6 +2604,183 @@
    return (currPl->ic && currPl->ic->op != JUMPTABLE);
  }
  
@@ -63,22 +71,33 @@ pieces.
 +  if ((p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) || ISCHARDIGIT (p[0]))
 +    {
 +      char *end;
++      errno = 0;
 +      long v = strtol (p, &end, 0);
++      if (end == p || errno == ERANGE || v < INT_MIN || v > INT_MAX)
++        return false;
 +      while (*end == ' ' || *end == '\t')
 +        end++;
-+      if (hasParen && *end == ')')
++      if (hasParen)
++        {
++          if (*end != ')')
++            return false;
++          end++;
++        }
++      while (*end == ' ' || *end == '\t')
 +        end++;
-+      if (*end == '\0' || *end == ' ' || *end == '\t' || *end == ';')
++      if (*end == '\0' || *end == ';')
 +        {
 +          *off = (int) v;
 +          return true;
 +        }
-+      /* not a clean numeric - fall through to symbol parsing */
++      return false;
 +    }
 +
 +  /* symbol name, optionally followed by " + 0xNN" or " - NN" */
++  if (!isalpha ((unsigned char)*p) && *p != '_')
++    return false;
 +  symStart = p;
-+  while (*p && *p != ' ' && *p != '\t' && *p != '+' && *p != '-' && *p != ')')
++  while (ISCHARALNUM (*p) || *p == '_' || *p == '$')
 +    p++;
 +  len = p - symStart;
 +  if (len == 0 || len >= symSz)
@@ -98,16 +117,25 @@ pieces.
 +      p++;
 +      while (*p == ' ' || *p == '\t')
 +        p++;
++      errno = 0;
 +      v = strtol (p, &end, 0);
-+      *off = (int) (sign * v);
++      if (end == p || errno == ERANGE || v < -INT_MAX || v > INT_MAX)
++        return false;
++      *off = sign * (int) v;
 +      p = end;
 +    }
 +  while (*p == ' ' || *p == '\t')
 +    p++;
-+  if (hasParen && *p == ')')
++  if (hasParen)
++    {
++      if (*p != ')')
++        return false;
++      p++;
++    }
++  while (*p == ' ' || *p == '\t')
 +    p++;
 +
-+  return true;
++  return !*p || *p == ';';
 +}
 +
 +/*-----------------------------------------------------------------*/
@@ -154,7 +182,16 @@ pieces.
 +      return false;
 +    }
 +
-+  requestedOffset = (int) strtol (op[2], NULL, 0);
++  char *end;
++  errno = 0;
++  long requested = strtol (op[2], &end, 0);
++  if (end == op[2] || *end || errno == ERANGE || requested < INT_MIN || requested > INT_MAX)
++    {
++      for (i = 0; i < 3; i++)
++        Safe_free (op[i]);
++      return false;
++    }
++  requestedOffset = (int) requested;
 +
 +  /* strip # prefix from the operands if present */
 +  addr1 = op[0];
@@ -174,7 +211,7 @@ pieces.
 +    }
 +
 +  /* check: same symbol and off1 == off2 + requestedOffset */
-+  match = (!strcmp (sym1, sym2) && off1 == off2 + requestedOffset);
++  match = (!strcmp (sym1, sym2) && (long long) off1 == (long long) off2 + requestedOffset);
 +
 +  for (i = 0; i < 3; i++)
 +    Safe_free (op[i]);
@@ -184,7 +221,7 @@ pieces.
  static const struct ftab
  {
    const char *fname;
-@@ -2708,6 +2856,9 @@
+@@ -2708,6 +2887,9 @@
    {
      "notInJumpTable", notInJumpTable
    },

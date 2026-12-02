@@ -101,7 +101,7 @@ No new peephole rules.
    if (bit_sep = strchr (op, '.'))
      *bit_sep = '\0';
    else if (bit_sep = strchr (op, '['))
-@@ -734,6 +735,85 @@
+@@ -734,6 +735,87 @@
                     sizeof(mcs51operandDataTable)/sizeof(mcs51operanddata),
                     sizeof(mcs51operanddata), mcs51operandCompare);
 
@@ -181,13 +181,15 @@ No new peephole rules.
 +            if (!uncertain && strchr (optype, 'w') && (full_psw || flag != PSW_IDX))
 +              aln->regsWritten = bitVectSetBit (aln->regsWritten, flags[i]);
 +          }
++      if (uncertain || ((full_psw || flag == PSW_IDX) && strchr (optype, 'r')))
++        aln->regsRead = bitVectSetBit (aln->regsRead, A_IDX);
 +      return;
 +    }
 +
    if (opdat && strchr(optype, 'r'))
      {
        if (opdat->regIdx1 == B0_IDX)
-@@ -929,14 +1009,34 @@
+@@ -929,14 +1011,35 @@
 
    if (opdat)
      {
@@ -221,6 +223,7 @@ No new peephole rules.
 +      aln->regsRead = bitVectSetBit (aln->regsRead, PSW_IDX);
 +      aln->regsRead = bitVectSetBit (aln->regsRead, AC_IDX);
 +      aln->regsRead = bitVectSetBit (aln->regsRead, OV_IDX);
++      aln->regsRead = bitVectSetBit (aln->regsRead, A_IDX);
      }
 
    return aln;

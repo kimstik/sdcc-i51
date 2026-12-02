@@ -219,5 +219,60 @@ void test_1020_pointer_temp(void) __naked {
     __endasm;
 }
 
+void test_1010_pointer_dependency(void) __naked {
+    __asm
+    anl a,#0xff
+    mov r0,a
+    mov a,@r0
+    orl a,r0
+    mov 0x91,a
+    mov r0,#0x42
+    mov 0x92,r0
+    ret
+    __endasm;
+}
+
+void test_1012d_dpl_write(void) __naked {
+    __asm
+    mov dptr,#0x1234
+    movx a,@dptr
+    mov dpl,a
+    mov dptr,#0x1235
+    movx @dptr,a
+    ret
+    __endasm;
+}
+
+void test_1013_word_destination(void) __naked {
+    __asm
+    mov dptr,#0x00
+    mov a,#0x55
+    movx @dptr,a
+    ret
+    __endasm;
+}
+
+void test_1013_parity_live(void) __naked {
+    __asm
+    mov r7,#0x00
+    mov c,p
+    mov 0x98,c
+    mov a,#0x55
+    mov 0x91,a
+    mov 0x92,r7
+    ret
+    __endasm;
+}
+
+void test_1012_expression_tail(void) __naked {
+    __asm
+    mov dptr,#(_xbuf + 1 + 1)
+    movx a,@dptr
+    mov dptr,#(_xbuf + 2)
+    movx @dptr,a
+    ret
+    __endasm;
+}
+
 // sentinel
 void test_end(void) __naked { __asm ret __endasm; }

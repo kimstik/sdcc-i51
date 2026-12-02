@@ -236,7 +236,7 @@ replace {
 	;	<rule 1010 bit-mask merge via register eliminated>
 	anl	a,#%1
 	orl	a,%3
-} if notUsed(%2), notSame(%2 %3), notSame(%2 'a' 'acc')
+} if same(%2 'r0' 'r1' 'r2' 'r3' 'r4' 'r5' 'r6' 'r7' 'b' 'dpl' 'dph'), same(%3 'r0' 'r1' 'r2' 'r3' 'r4' 'r5' 'r6' 'r7' 'b' 'dpl' 'dph'), notUsed(%2), notSame(%2 %3), notVolatile
 
 // ---------------------------------------------------------------------------
 // Sequential DPTR increment collapse
@@ -278,7 +278,7 @@ replace tail restart {
 	movx	a,@dptr
 	mov	%3,a
 	inc	dptr
-} if operandOffset('1' %1 %2)
+} if operandOffset('1' %1 %2), same(%3 'r0' 'r1' 'r2' 'r3' 'r4' 'r5' 'r6' 'r7' 'b')
 
 // sequential xdata write from register or immediate
 // mov dptr / mov a,%3 / movx @dptr,a / mov dptr -> inc dptr
@@ -366,7 +366,7 @@ replace retrack restart {
 	;	<rule 1013 zero-load collapsed via clr a>
 	clr	a
 	mov	%1,a
-} if notUsed('a'), notSame(%1 'a' 'acc')
+} if same(%1 'r0' 'r1' 'r2' 'r3' 'r4' 'r5' 'r6' 'r7' 'b' 'dpl' 'dph' '@r0' '@r1'), notUsed('a')
 
 // ---------------------------------------------------------------------------
 // Dead zero-extend NOP (5-instruction variant)
