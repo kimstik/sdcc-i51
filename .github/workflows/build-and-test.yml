@@ -240,7 +240,6 @@ jobs:
             --disable-pic14-port \
             --disable-pic16-port \
             --disable-doc \
-            --disable-sdbinutils \
             CFLAGS="$TARGETCFLAGS" \
             CXXFLAGS="$TARGETCXXFLAGS" \
             LDFLAGS="$TARGETLDFLAGS"
@@ -255,7 +254,7 @@ jobs:
           mv cross-stage/sdcc dist
           mkdir -p dist/peep
           cp peep_mcs51.def dist/peep/
-          cp sdcc/COPYING dist/COPYING
+          cp sdcc/COPYING sdcc/LICENSE dist/
           {
             echo 'SDCC, refined for MCS51'
             echo "upstream-version=$(cat sdcc/.version)"
