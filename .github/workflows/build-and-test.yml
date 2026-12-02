@@ -10,6 +10,9 @@ on:
         type: boolean
         default: false
 
+env:
+  SDCC_REVISION: '16673'
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -37,7 +40,7 @@ jobs:
       - name: Get SDCC SVN revision
         id: svn-rev
         run: |
-          REV=$(svn info --show-item revision https://svn.code.sf.net/p/sdcc/code/trunk/sdcc)
+          REV=$(svn info -r "$SDCC_REVISION" --show-item revision https://svn.code.sf.net/p/sdcc/code/trunk/sdcc)
           echo "rev=$REV" >> "$GITHUB_OUTPUT"
           echo "SDCC SVN revision: $REV"
 
@@ -46,8 +49,6 @@ jobs:
         with:
           path: sdcc
           key: sdcc-${{ steps.svn-rev.outputs.rev }}
-          restore-keys: |
-            sdcc-
 
       - name: Get or update SDCC source
         run: |
@@ -88,8 +89,6 @@ jobs:
         with:
           path: sdcc
           key: sdcc-${{ needs.build.outputs.svn-rev }}
-          restore-keys: |
-            sdcc-
 
       - name: Prepare test tree
         run: cp -a sdcc sdcc-test
@@ -150,8 +149,6 @@ jobs:
         with:
           path: sdcc
           key: sdcc-${{ needs.build.outputs.svn-rev }}
-          restore-keys: |
-            sdcc-
 
       - name: Cache extra headers
         id: cache-headers
@@ -253,8 +250,6 @@ jobs:
         with:
           path: sdcc
           key: sdcc-${{ needs.build.outputs.svn-rev }}
-          restore-keys: |
-            sdcc-
 
       - name: Prepare build tree
         run: cp -a sdcc sdcc-build
