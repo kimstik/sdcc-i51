@@ -37,7 +37,7 @@ pieces.
 
  #define ISCHARDIGIT(c) isdigit((unsigned char)c)
  #define ISCHARSPACE(c) isspace((unsigned char)c)
-@@ -2602,6 +2604,183 @@
+@@ -2602,6 +2604,166 @@
    return (currPl->ic && currPl->ic->op != JUMPTABLE);
  }
  
@@ -75,54 +75,40 @@ pieces.
 +      long v = strtol (p, &end, 0);
 +      if (end == p || errno == ERANGE || v < INT_MIN || v > INT_MAX)
 +        return false;
-+      while (*end == ' ' || *end == '\t')
-+        end++;
-+      if (hasParen)
-+        {
-+          if (*end != ')')
-+            return false;
-+          end++;
-+        }
-+      while (*end == ' ' || *end == '\t')
-+        end++;
-+      if (*end == '\0' || *end == ';')
-+        {
-+          *off = (int) v;
-+          return true;
-+        }
-+      return false;
++      *off = (int) v;
++      p = end;
 +    }
-+
-+  /* symbol name, optionally followed by " + 0xNN" or " - NN" */
-+  if (!isalpha ((unsigned char)*p) && *p != '_')
-+    return false;
-+  symStart = p;
-+  while (ISCHARALNUM (*p) || *p == '_' || *p == '$')
-+    p++;
-+  len = p - symStart;
-+  if (len == 0 || len >= symSz)
-+    return false;
-+  memcpy (sym, symStart, len);
-+  sym[len] = '\0';
-+
-+  /* optional offset: sign and number may be separated by whitespace */
-+  while (*p == ' ' || *p == '\t')
-+    p++;
-+  if (*p == '+' || *p == '-')
++  else
 +    {
-+      int sign = (*p == '-') ? -1 : 1;
-+      char *end;
-+      long v;
++      if (!isalpha ((unsigned char)*p) && *p != '_')
++        return false;
++      symStart = p;
++      while (ISCHARALNUM (*p) || *p == '_' || *p == '$')
++        p++;
++      len = p - symStart;
++      if (len == 0 || len >= symSz)
++        return false;
++      memcpy (sym, symStart, len);
++      sym[len] = '\0';
 +
-+      p++;
 +      while (*p == ' ' || *p == '\t')
 +        p++;
-+      errno = 0;
-+      v = strtol (p, &end, 0);
-+      if (end == p || errno == ERANGE || v < -INT_MAX || v > INT_MAX)
-+        return false;
-+      *off = sign * (int) v;
-+      p = end;
++      if (*p == '+' || *p == '-')
++        {
++          int sign = (*p == '-') ? -1 : 1;
++          char *end;
++          long v;
++
++          p++;
++          while (*p == ' ' || *p == '\t')
++            p++;
++          errno = 0;
++          v = strtol (p, &end, 0);
++          if (end == p || errno == ERANGE || v < -INT_MAX || v > INT_MAX)
++            return false;
++          *off = sign * (int) v;
++          p = end;
++        }
 +    }
 +  while (*p == ' ' || *p == '\t')
 +    p++;
@@ -156,7 +142,6 @@ pieces.
 +  const char *addr1, *addr2;
 +  char sym1[256], sym2[256];
 +  int off1 = 0, off2 = 0;
-+  int requestedOffset;
 +  int nOps = 0;
 +  int i;
 +  bool match;
@@ -191,7 +176,6 @@ pieces.
 +        Safe_free (op[i]);
 +      return false;
 +    }
-+  requestedOffset = (int) requested;
 +
 +  /* strip # prefix from the operands if present */
 +  addr1 = op[0];
@@ -210,8 +194,7 @@ pieces.
 +      return false;
 +    }
 +
-+  /* check: same symbol and off1 == off2 + requestedOffset */
-+  match = (!strcmp (sym1, sym2) && (long long) off1 == (long long) off2 + requestedOffset);
++  match = (!strcmp (sym1, sym2) && (long long) off1 == (long long) off2 + requested);
 +
 +  for (i = 0; i < 3; i++)
 +    Safe_free (op[i]);
@@ -221,7 +204,7 @@ pieces.
  static const struct ftab
  {
    const char *fname;
-@@ -2708,6 +2887,9 @@
+@@ -2708,6 +2870,9 @@
    {
      "notInJumpTable", notInJumpTable
    },

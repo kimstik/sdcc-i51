@@ -101,22 +101,16 @@ No new peephole rules.
    if (bit_sep = strchr (op, '.'))
      *bit_sep = '\0';
    else if (bit_sep = strchr (op, '['))
-@@ -734,6 +735,87 @@
+@@ -734,6 +735,81 @@
                     sizeof(mcs51operandDataTable)/sizeof(mcs51operanddata),
                     sizeof(mcs51operanddata), mcs51operandCompare);
 
 +  int flag = -1;
 +  bool full_psw = false, uncertain = false;
-+  if (!strcmp (op, "psw"))
++  if (opdat && opdat->regIdx2 == PSW_IDX)
 +    full_psw = true;
-+  else if (!strcmp (op, "ac"))
-+    flag = AC_IDX;
-+  else if (!strcmp (op, "ov"))
-+    flag = OV_IDX;
-+  else if (!strcmp (op, "c") || !strcmp (op, "cy"))
-+    flag = CND_IDX;
-+  else if (!strcmp (op, "p") || !strcmp (op, "f0") || !strcmp (op, "f1"))
-+    flag = PSW_IDX;
++  else if (opdat && (opdat->regIdx1 == CND_IDX || opdat->regIdx1 == PSW_IDX || opdat->regIdx1 == AC_IDX || opdat->regIdx1 == OV_IDX))
++    flag = opdat->regIdx1;
 +  else if (!opdat && *op && *op != '#' && *op != '@' && *optype)
 +    {
 +      char *end;
@@ -178,7 +172,7 @@ No new peephole rules.
 +          {
 +            if (uncertain || flag == PSW_IDX || strchr (optype, 'r'))
 +              aln->regsRead = bitVectSetBit (aln->regsRead, flags[i]);
-+            if (!uncertain && strchr (optype, 'w') && (full_psw || flag != PSW_IDX))
++            if (strchr (optype, 'w'))
 +              aln->regsWritten = bitVectSetBit (aln->regsWritten, flags[i]);
 +          }
 +      if (uncertain || ((full_psw || flag == PSW_IDX) && strchr (optype, 'r')))
@@ -189,7 +183,7 @@ No new peephole rules.
    if (opdat && strchr(optype, 'r'))
      {
        if (opdat->regIdx1 == B0_IDX)
-@@ -929,14 +1011,35 @@
+@@ -929,14 +1005,39 @@
 
    if (opdat)
      {
@@ -198,7 +192,7 @@ No new peephole rules.
 +      bool bitop = !strcmp (inst, "clr") || !strcmp (inst, "setb") || !strcmp (inst, "cpl") ||
 +        !strcmp (inst, "jb") || !strcmp (inst, "jnb") || !strcmp (inst, "jbc") ||
 +        !strcmp (op1, "c") || !strcmp (op1, "cy") || !strcmp (op2, "c") || !strcmp (op2, "cy");
-+      updateOpRW (aln, op1, !strcmp (inst, "jbc") ? "r" : opdat->op1type, bitop);
++      updateOpRW (aln, op1, opdat->op1type, bitop);
 +      updateOpRW (aln, op2, opdat->op2type, bitop);
        if (!strcmp (inst, "jnz") || !strcmp (inst, "jz"))
          aln->regsRead = bitVectSetBit (aln->regsRead, A_IDX);
@@ -224,9 +218,25 @@ No new peephole rules.
 +      aln->regsRead = bitVectSetBit (aln->regsRead, AC_IDX);
 +      aln->regsRead = bitVectSetBit (aln->regsRead, OV_IDX);
 +      aln->regsRead = bitVectSetBit (aln->regsRead, A_IDX);
++      aln->regsWritten = bitVectSetBit (aln->regsWritten, CND_IDX);
++      aln->regsWritten = bitVectSetBit (aln->regsWritten, PSW_IDX);
++      aln->regsWritten = bitVectSetBit (aln->regsWritten, AC_IDX);
++      aln->regsWritten = bitVectSetBit (aln->regsWritten, OV_IDX);
      }
 
    return aln;
+--- mcs51/gen.c
++++ mcs51/gen.c
+@@ -5429,6 +5429,9 @@
+       regsUsed = bitVectSetBit (regsUsed, CND_IDX);
+     }
+
++  if (bitVectBitValue (regsUsed, PSW_IDX) || bitVectBitValue (regsUsed, AC_IDX) || bitVectBitValue (regsUsed, OV_IDX))
++    regsUsed = bitVectSetBit (regsUsed, CND_IDX);
++
+   /* Remove the unneeded push/pops */
+   regsUnneeded = newBitVect (mcs51_nRegs);
+   for (lnp = genLine.lineCurr; lnp != linePrologueStart; lnp = lnp->prev)
 --- mcs51/peep.c
 +++ mcs51/peep.c
 @@ -171,9 +171,9 @@

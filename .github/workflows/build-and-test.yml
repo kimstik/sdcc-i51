@@ -139,6 +139,7 @@ jobs:
           sdcc-test/src/sdcc --version
           sha256sum sdcc-test/src/sdcc
           python3 tb/flags.py sdcc-test/src/sdcc tb/tmp/flags
+          python3 tb/isr.py sdcc-test/src/sdcc tb/tmp/flags/isr
 
       - name: Preserve flag diagnostics
         if: always() && matrix.variant != 'baseline' && matrix.suite == 'small'

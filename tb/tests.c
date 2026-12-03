@@ -162,7 +162,6 @@ void test_1012_plain(void) {
     xbuf[3] = 0x44;
 }
 
-// 1020: проверяем реальный codegen, включая запрет для volatile.
 __idata uint8_t post_count;
 volatile __idata uint8_t post_volatile;
 __sfr __at (0x90) post_sink;
@@ -184,12 +183,10 @@ void test_1020_volatile_alias(void) {
     while ((*p)--) post_sink = *p;
 }
 
-// Преддекремент проверяет новое значение: правило постдекремента не подходит.
 void test_1020_predecrement(void) {
     while (--post_count) post_sink = post_count;
 }
 
-// Несовпадающий адрес нельзя считать повторной загрузкой указателя.
 void test_1020_address_mismatch(void) __naked {
     __asm
     mov r0,#_post_count
@@ -204,7 +201,6 @@ void test_1020_address_mismatch(void) __naked {
     __endasm;
 }
 
-// Временный регистр не должен быть самим указателем.
 void test_1020_pointer_temp(void) __naked {
     __asm
     mov r0,#_post_count

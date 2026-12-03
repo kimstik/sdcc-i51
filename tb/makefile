@@ -11,6 +11,7 @@ compile: $(BUILD)/tests.asm
 
 flags:
 	python3 flags.py $(CC) $(BUILD)/flags
+	python3 isr.py $(CC) $(BUILD)/flags/isr
 
 $(BUILD):
 	mkdir -p $(BUILD)
