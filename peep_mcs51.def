@@ -535,6 +535,15 @@ replace {
 }
 
 replace restart {
+	cjne	r%1,#0xff,%2
+%2:
+	jc	%3
+} by {
+	;	<rule 1035 compare byte with maximum>
+	cjne	r%1,#0xff,%3
+} if same(%1 '0' '1' '2' '3' '4' '5' '6' '7'), notSame(%2 %3), labelRefCount(%2 1), labelInRange(%3), labelRefCountChange(%2 -1)
+
+replace restart {
 	clr	a
 	mov	r%1,a
 	mov	a,r%2

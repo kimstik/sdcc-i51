@@ -784,5 +784,66 @@ void test_1034_changed(void) __naked {
     __endasm;
 }
 
+void test_1035_max(void) __naked {
+    __asm
+00990$:
+    mov 0x90,r7
+    cjne r7,#0xff,00989$
+00989$:
+    jc 00990$
+    mov 0x98,c
+    ret
+    __endasm;
+}
+
+void test_1035_other_bound(void) __naked {
+    __asm
+00988$:
+    mov 0x90,r7
+    cjne r7,#0xfe,00987$
+00987$:
+    jc 00988$
+    mov 0x98,c
+    ret
+    __endasm;
+}
+
+void test_1035_other_entry(void) __naked {
+    __asm
+    jb 0x90,00985$
+00986$:
+    mov 0x90,r7
+    cjne r7,#0xff,00985$
+00985$:
+    jc 00986$
+    mov 0x98,c
+    ret
+    __endasm;
+}
+
+void test_1035_forward(void) __naked {
+    __asm
+    cjne r7,#0xff,00984$
+00984$:
+    jc 00983$
+    mov 0x90,r7
+00983$:
+    mov 0x98,c
+    ret
+    __endasm;
+}
+
+void test_1035_range(void) __naked {
+    __asm
+    cjne r7,#0xff,00982$
+00982$:
+    jc 00981$
+    .ds 123
+00981$:
+    mov 0x98,c
+    ret
+    __endasm;
+}
+
 // sentinel
 void test_end(void) __naked { __asm ret __endasm; }

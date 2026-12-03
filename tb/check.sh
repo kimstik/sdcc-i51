@@ -136,6 +136,14 @@ check test_1034_live            KEEP "303: zero copy still observed" 'Peephole 3
 check test_1034_changed         KEEP "1034: temporary changed" '<rule 1034 '
 
 echo ""
+echo "=== Maximum-byte comparison ==="
+check test_1035_max             FIRE "1035: maximum unsigned byte" '<rule 1035 '
+check test_1035_other_bound     KEEP "1035: non-maximum bound" '<rule 1035 '
+check test_1035_other_entry     KEEP "1035: alternate entry to carry test" '<rule 1035 '
+check test_1035_forward         FIRE "1035: forward target" '<rule 1035 '
+check test_1035_range           KEEP "1035: range not proven across reserved space" '<rule 1035 '
+
+echo ""
 total=$((pass + fail))
 echo "==============================="
 echo "$pass/$total passed, $fail failed"
