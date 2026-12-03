@@ -33,7 +33,7 @@ def main():
             match = re.search(rf'^_shift_{name}:\s*\n(.*?)(?=^_[A-Za-z_]\w*:|\Z)', asm, re.M | re.S)
             body = match[1] if match is not None else ''
             instructions = '\n'.join(line.strip() for line in body.splitlines() if line.strip() and not line.lstrip().startswith(';'))
-            folded = re.search(r'mov\s+(r[0-7]),\s*a\nanl\s+a,\s*#0x07\nmov\s+(r[0-7]),\s*a\nxrl\s+a,\s*\1\nmov\s+\1,\s*a\nmov\s+a,\s*\2\b', instructions) is not None
+            folded = re.search(r'swap\s+a\nrr\s+a\nmov\s+(r[0-7]),\s*a\nanl\s+a,\s*#0x07\nmov\s+(r[0-7]),\s*a\nxrl\s+a,\s*\1\b', instructions) is not None
             expected = name in ['byte', 'bank', 'volatile']
             checks.append((f'{mode} {name}: shift', match is not None and folded == expected))
             if name == 'volatile':
