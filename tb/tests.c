@@ -845,5 +845,137 @@ void test_1035_range(void) __naked {
     __endasm;
 }
 
+void test_1036_crc(void) __naked {
+    __asm
+    mov a,r4
+    jnb acc.0,00980$
+    mov a,r4
+    clr c
+    rrc a
+    mov dptr,#0x1234
+    movc a,@a+dptr
+    mov r4,a
+    sjmp 00979$
+00980$:
+    mov a,r4
+    clr c
+    rrc a
+    mov r4,a
+00979$:
+    mov 0x90,a
+    mov 0x91,r4
+    mov 0x92,dpl
+    mov 0x93,dph
+    mov 0x94,psw
+    ret
+    __endasm;
+}
+
+void test_1036_entry(void) __naked {
+    __asm
+    jb 0x90,00978$
+    mov a,r4
+    jnb acc.0,00978$
+    mov a,r4
+    clr c
+    rrc a
+    mov dptr,#0x1234
+    movc a,@a+dptr
+    mov r4,a
+    sjmp 00977$
+00978$:
+    mov a,r4
+    clr c
+    rrc a
+    mov r4,a
+00977$:
+    mov 0x90,a
+    mov 0x91,r4
+    mov 0x92,dpl
+    mov 0x93,dph
+    mov 0x94,psw
+    ret
+    __endasm;
+}
+
+void test_1036_carry(void) __naked {
+    __asm
+    mov a,r4
+    jnb acc.0,00976$
+    mov a,r4
+    setb c
+    rrc a
+    mov dptr,#0x1234
+    movc a,@a+dptr
+    mov r4,a
+    sjmp 00975$
+00976$:
+    mov a,r4
+    clr c
+    rrc a
+    mov r4,a
+00975$:
+    mov 0x90,a
+    mov 0x91,r4
+    mov 0x92,dpl
+    mov 0x93,dph
+    mov 0x94,psw
+    ret
+    __endasm;
+}
+
+void test_1036_location(void) __naked {
+    __asm
+    mov a,r4
+    jnb acc.0,00974$
+    mov a,r4
+    clr c
+    rrc a
+    mov dptr,#.
+    movc a,@a+dptr
+    mov r4,a
+    sjmp 00973$
+00974$:
+    mov a,r4
+    clr c
+    rrc a
+    mov r4,a
+00973$:
+    mov 0x90,a
+    mov 0x91,r4
+    mov 0x92,dpl
+    mov 0x93,dph
+    mov 0x94,psw
+    ret
+    __endasm;
+}
+
+void test_1036_join_entry(void) __naked {
+    __asm
+    jb 0x90,00971$
+    mov a,r4
+    jnb acc.0,00972$
+    mov a,r4
+    clr c
+    rrc a
+    mov dptr,#0x1234
+    movc a,@a+dptr
+    mov r4,a
+    sjmp 00971$
+00972$:
+    mov a,r4
+    clr c
+    rrc a
+    mov r4,a
+00971$:
+    mov 0x90,a
+    mov 0x91,r4
+    mov 0x92,dpl
+    mov 0x93,dph
+    mov 0x94,psw
+    ret
+    __endasm;
+}
+
 // sentinel
 void test_end(void) __naked { __asm ret __endasm; }

@@ -535,6 +535,35 @@ replace {
 }
 
 replace restart {
+	mov	a,r%1
+	jnb	acc.0,%2
+	mov	a,r%1
+	clr	c
+	rrc	a
+	mov	dptr,#%3
+	movc	a,@a+dptr
+	mov	r%1,a
+	sjmp	%4
+%2:
+	mov	a,r%1
+	clr	c
+	rrc	a
+	mov	r%1,a
+%4:
+} by {
+	;	<rule 1036 share conditional right shift>
+	mov	a,r%1
+	clr	c
+	rrc	a
+	jnc	%2
+	mov	dptr,#%3
+	movc	a,@a+dptr
+%2:
+	mov	r%1,a
+%4:
+} if same(%1 '0' '1' '2' '3' '4' '5' '6' '7'), operandOffset('0' %3 %3), notSame(%2 %4), labelRefCount(%2 1), labelRefCountChange(%4 -1)
+
+replace restart {
 	cjne	r%1,#0xff,%2
 %2:
 	jc	%3
