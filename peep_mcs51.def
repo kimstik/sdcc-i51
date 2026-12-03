@@ -535,6 +535,23 @@ replace {
 }
 
 replace {
+	mov	acc,@r%1
+} by {
+	;	<rule 1021 short indirect accumulator load>
+	mov	a,@r%1
+} if same(%1 '0' '1')
+
+replace {
+	mov	r%1,#%2
+	mov	a,@r%1
+	mov	r%1,#%2
+} by {
+	;	<rule 1022 redundant pointer reload>
+	mov	r%1,#%2
+	mov	a,@r%1
+} if same(%1 '0' '1'), operandOffset('0' %2 %2)
+
+replace {
 	mov	r%1,#%2
 	mov	ar%3,@r%1
 	mov	r%1,#%2
