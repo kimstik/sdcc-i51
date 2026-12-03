@@ -739,5 +739,50 @@ void test_1033_acc_source(void) __naked {
     __endasm;
 }
 
+void test_1034_zero(void) __naked {
+    __asm
+    clr a
+    mov r3,a
+    mov a,r2
+    anl ar4,a
+    mov a,r3
+    anl ar5,a
+    mov 0x90,r4
+    mov 0x91,r5
+    mov r3,#0x55
+    mov 0x92,r3
+    ret
+    __endasm;
+}
+
+void test_1034_live(void) __naked {
+    __asm
+    clr a
+    mov r3,a
+    mov a,r2
+    anl ar4,a
+    mov a,r3
+    anl ar5,a
+    mov 0x90,r4
+    mov 0x91,r5
+    mov 0x92,r3
+    ret
+    __endasm;
+}
+
+void test_1034_changed(void) __naked {
+    __asm
+    clr a
+    mov r3,a
+    mov a,r2
+    orl ar3,a
+    mov a,r3
+    anl ar5,a
+    mov 0x90,a
+    mov 0x91,r3
+    ret
+    __endasm;
+}
+
 // sentinel
 void test_end(void) __naked { __asm ret __endasm; }

@@ -128,6 +128,14 @@ check test_1033_carry_in        KEEP "1033: carry-in may borrow" '<rule 1033 '
 check test_1033_acc_source      KEEP "1033: source outside register scope" '<rule 1033 '
 
 echo ""
+echo "=== Canonical zero forwarding ==="
+check test_1034_zero            FIRE "1034: forward zero across AND" '<rule 1034 '
+check test_1034_zero            FIRE "303: remove dead zero copy" 'Peephole 303 removed dead mov r3, a'
+check test_1034_live            FIRE "1034: retain live zero copy" '<rule 1034 '
+check test_1034_live            KEEP "303: zero copy still observed" 'Peephole 303 removed dead mov r3, a'
+check test_1034_changed         KEEP "1034: temporary changed" '<rule 1034 '
+
+echo ""
 total=$((pass + fail))
 echo "==============================="
 echo "$pass/$total passed, $fail failed"
