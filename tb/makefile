@@ -2,9 +2,9 @@ CC = $(SDCC_HOME)/bin/sdcc
 CFLAGS = -mmcs51 --peep-asm --fverbose-asm
 BUILD = tmp
 
-.PHONY: all compile flags cast shift clean
+.PHONY: all compile flags cast shift retrack clean
 
-all: $(BUILD)/tests.asm flags cast shift
+all: $(BUILD)/tests.asm flags cast shift retrack
 	@bash check.sh $<
 
 compile: $(BUILD)/tests.asm
@@ -21,6 +21,10 @@ shift:
 	python3 shift.py $(CC) $(BUILD)/shift
 	$(SDCC_HOME)/bin/sdas8051 -plosgff $(BUILD)/shift/default.asm
 	$(SDCC_HOME)/bin/sdas8051 -plosgff $(BUILD)/shift/no-middle-prop.asm
+
+retrack:
+	python3 retrack.py $(CC) $(BUILD)/retrack
+	$(SDCC_HOME)/bin/sdas8051 -plosgff $(BUILD)/retrack/retrack.asm
 
 $(BUILD):
 	mkdir -p $(BUILD)

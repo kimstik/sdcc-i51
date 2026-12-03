@@ -160,6 +160,8 @@ jobs:
           python3 tb/shift.py sdcc-test/src/sdcc tb/tmp/flags/shift
           sdas8051 -plosgff tb/tmp/flags/shift/default.asm
           sdas8051 -plosgff tb/tmp/flags/shift/no-middle-prop.asm
+          python3 tb/retrack.py sdcc-test/src/sdcc tb/tmp/flags/retrack
+          sdas8051 -plosgff tb/tmp/flags/retrack/retrack.asm
 
       - name: Preserve flag diagnostics
         if: always() && matrix.variant != 'baseline' && matrix.suite == 'small'
