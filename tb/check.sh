@@ -79,6 +79,16 @@ check test_1022_location        KEEP "1022: location-dependent immediate" '<rule
 check test_1022_label_entry     KEEP "1022: alternate entry" '<rule 1022 '
 
 echo ""
+echo "=== Commutative forwarding ==="
+check test_1026_and             FIRE "1026: AND, temporary stays live" '<rule 1026 '
+check test_1026_or_bank1        FIRE "1026: OR in bank 1" '<rule 1026 '
+check test_1027_and             FIRE "1027: register AND" '<rule 1027 '
+check test_1026_location        KEEP "1026: location-dependent immediate" '<rule 1026 '
+check test_1026_add             KEEP "1026: arithmetic outside scope" '<rule 1026 '
+check test_1027_pointer         KEEP "1027: indirect source outside scope" '<rule 1027 '
+check test_1027_psw             KEEP "1027: PSW outside scope" '<rule 1027 '
+
+echo ""
 total=$((pass + fail))
 echo "==============================="
 echo "$pass/$total passed, $fail failed"
