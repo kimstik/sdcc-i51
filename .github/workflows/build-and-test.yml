@@ -134,6 +134,18 @@ jobs:
           "$SDCC" --version
           sha256sum "$SDCC"
           make -C sdcc-test/support/regression SDCC="$SDCC" test-mcs51${{ matrix.suite == 'small' && '-small' || '' }}
+          for summary in sdcc-test/support/regression/results/mcs51*.sum; do
+            test -s "$summary"
+            cat "$summary"
+            grep -Eq '^Summary for .*: +0 failures, +[1-9][0-9]* tests,' "$summary"
+          done
+
+      - name: Preserve regression summaries
+        if: always() && !inputs.flags_only
+        uses: actions/upload-artifact@v7
+        with:
+          name: regression-${{ matrix.variant }}-${{ matrix.suite }}-${{ github.run_id }}
+          path: sdcc-test/support/regression/results/*.sum
 
       - name: Check AC/OV liveness
         if: matrix.variant != 'baseline' && matrix.suite == 'small'
