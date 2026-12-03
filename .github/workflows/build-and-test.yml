@@ -129,8 +129,11 @@ jobs:
       - name: Run MCS51 regression tests
         if: ${{ !inputs.flags_only }}
         run: |
-          cd sdcc-test/support/regression
-          make test-mcs51${{ matrix.suite == 'small' && '-small' || '' }}
+          export PATH="$PWD/sdcc-test/bin:$PATH"
+          SDCC="$PWD/sdcc-test/src/sdcc"
+          "$SDCC" --version
+          sha256sum "$SDCC"
+          make -C sdcc-test/support/regression SDCC="$SDCC" test-mcs51${{ matrix.suite == 'small' && '-small' || '' }}
 
       - name: Check AC/OV liveness
         if: matrix.variant != 'baseline' && matrix.suite == 'small'
