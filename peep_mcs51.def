@@ -534,6 +534,29 @@ replace {
 	movx	@dptr,a
 }
 
+replace {
+	anl	a,#%1
+	mov	r%2,a
+	anl	ar%2,#%1
+} by {
+	;	<rule 1031 redundant mask on copied value>
+	anl	a,#%1
+	mov	r%2,a
+} if same(%2 '0' '1' '2' '3' '4' '5' '6' '7'), operandOffset('0' %1 %1)
+
+replace {
+	clr	c
+	mov	a,#0xff
+	subb	a,r%1
+	mov	a,#%2
+	subb	a,r%3
+} by {
+	;	<rule 1033 low comparison cannot borrow>
+	clr	c
+	mov	a,#%2
+	subb	a,r%3
+} if same(%1 '0' '1' '2' '3' '4' '5' '6' '7'), same(%3 '0' '1' '2' '3' '4' '5' '6' '7'), operandOffset('0' %2 %2)
+
 replace restart {
 	clr	a
 	%1	a

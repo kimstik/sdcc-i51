@@ -118,6 +118,16 @@ check test_1023_live_target     KEEP "1023: target uses temporary" '<rule 1023 '
 check test_1023_live_fallthrough KEEP "1023: fallthrough uses temporary" '<rule 1023 '
 
 echo ""
+echo "=== Redundant masks and low-byte comparisons ==="
+check test_1031_mask            FIRE "1031: copied value already masked" '<rule 1031 '
+check test_1031_bank1           FIRE "1031: copied value in bank 1" '<rule 1031 '
+check test_1031_other_mask      KEEP "1031: different mask" '<rule 1031 '
+check test_1031_other_register  KEEP "1031: different register" '<rule 1031 '
+check test_1033_boundary        FIRE "1033: low byte cannot borrow" '<rule 1033 '
+check test_1033_carry_in        KEEP "1033: carry-in may borrow" '<rule 1033 '
+check test_1033_acc_source      KEEP "1033: source outside register scope" '<rule 1033 '
+
+echo ""
 total=$((pass + fail))
 echo "==============================="
 echo "$pass/$total passed, $fail failed"

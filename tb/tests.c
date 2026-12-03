@@ -656,5 +656,88 @@ void test_1023_live_fallthrough(void) __naked {
     __endasm;
 }
 
+void test_1031_mask(void) __naked {
+    __asm
+    anl a,#0x0f
+    mov r4,a
+    anl ar4,#0x0f
+    mov 0x90,a
+    mov 0x91,r4
+    ret
+    __endasm;
+}
+
+void test_1031_bank1(void) __naked __using(1) {
+    __asm
+    anl a,#0x0f
+    mov r4,a
+    anl ar4,#0x0f
+    mov 0x90,a
+    mov 0x91,r4
+    ret
+    __endasm;
+}
+
+void test_1031_other_mask(void) __naked {
+    __asm
+    anl a,#0x0f
+    mov r4,a
+    anl ar4,#0x07
+    mov 0x90,a
+    mov 0x91,r4
+    ret
+    __endasm;
+}
+
+void test_1031_other_register(void) __naked {
+    __asm
+    anl a,#0x0f
+    mov r4,a
+    anl ar5,#0x0f
+    mov 0x90,a
+    mov 0x91,r5
+    ret
+    __endasm;
+}
+
+void test_1033_boundary(void) __naked {
+    __asm
+    clr c
+    mov a,#0xff
+    subb a,r4
+    mov a,#0x2f
+    subb a,r5
+    mov 0x90,a
+    mov 0x91,psw
+    ret
+    __endasm;
+}
+
+void test_1033_carry_in(void) __naked {
+    __asm
+    setb c
+    mov a,#0xff
+    subb a,r4
+    mov a,#0x2f
+    subb a,r5
+    mov 0x90,a
+    mov 0x91,psw
+    ret
+    __endasm;
+}
+
+void test_1033_acc_source(void) __naked {
+    __asm
+    clr c
+    mov a,#0xff
+    subb a,acc
+    mov a,#0x2f
+    subb a,r5
+    mov 0x90,a
+    mov 0x91,psw
+    ret
+    __endasm;
+}
+
 // sentinel
 void test_end(void) __naked { __asm ret __endasm; }
