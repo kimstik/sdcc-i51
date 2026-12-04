@@ -89,6 +89,61 @@ check test_1027_pointer         KEEP "1027: indirect source outside scope" '<rul
 check test_1027_psw             KEEP "1027: PSW outside scope" '<rule 1027 '
 
 echo ""
+echo "=== Zero-test forwarding ==="
+check test_1024_dead            FIRE "1024: dead copy" '<rule 1024 '
+check test_1024_dead            FIRE "303: removes forwarded copy" 'Peephole 303 removed dead mov r4, a'
+check test_1024_live_target     FIRE "1024: forward while retaining live copy" '<rule 1024 '
+check test_1024_live_target     KEEP "303: branch target reads temporary" 'Peephole 303 removed dead mov r4, a'
+check test_1024_changed_a       KEEP "1024: A changed before branch" '<rule 1024 '
+
+echo ""
+echo "=== Masks and zero rotations ==="
+check test_1030_rr              FIRE "1030: rotate zero right" '<rule 1030 '
+check test_1030_rr              FIRE "272.b: mask after zero rotation" 'Peephole 272.b'
+check test_1030_rl              FIRE "1030: rotate zero left" '<rule 1030 '
+check test_1030_rrc             KEEP "1030: carry enters A" '<rule 1030 '
+check test_1030_rlc             KEEP "1030: carry enters A" '<rule 1030 '
+check test_1032_mask            FIRE "1032: OR absorbs cleared bits" '<rule 1032 '
+check test_1032_incomplete      KEEP "1032: cleared bits not all restored" '<rule 1032 '
+check test_1032_expression_left KEEP "1032: expression in first mask" '<rule 1032 '
+check test_1032_expression_right KEEP "1032: expression in second mask" '<rule 1032 '
+check test_1032_radix           KEEP "1032: numeric parsers disagree" '<rule 1032 '
+
+echo ""
+echo "=== Old-value decrement forwarding ==="
+check test_1023_dead            FIRE "1023: old-value zero test" '<rule 1023 '
+check test_1023_bank1           FIRE "1023: old-value nonzero test in bank 1" '<rule 1023 '
+check test_1023_same            KEEP "1023: source and temporary coincide" '<rule 1023 '
+check test_1023_live_target     KEEP "1023: target uses temporary" '<rule 1023 '
+check test_1023_live_fallthrough KEEP "1023: fallthrough uses temporary" '<rule 1023 '
+
+echo ""
+echo "=== Redundant masks and low-byte comparisons ==="
+check test_1031_mask            FIRE "1031: copied value already masked" '<rule 1031 '
+check test_1031_bank1           FIRE "1031: copied value in bank 1" '<rule 1031 '
+check test_1031_other_mask      KEEP "1031: different mask" '<rule 1031 '
+check test_1031_other_register  KEEP "1031: different register" '<rule 1031 '
+check test_1033_boundary        FIRE "1033: low byte cannot borrow" '<rule 1033 '
+check test_1033_carry_in        KEEP "1033: carry-in may borrow" '<rule 1033 '
+check test_1033_acc_source      KEEP "1033: source outside register scope" '<rule 1033 '
+
+echo ""
+echo "=== Canonical zero forwarding ==="
+check test_1034_zero            FIRE "1034: forward zero across AND" '<rule 1034 '
+check test_1034_zero            FIRE "303: remove dead zero copy" 'Peephole 303 removed dead mov r3, a'
+check test_1034_live            FIRE "1034: retain live zero copy" '<rule 1034 '
+check test_1034_live            KEEP "303: zero copy still observed" 'Peephole 303 removed dead mov r3, a'
+check test_1034_changed         KEEP "1034: temporary changed" '<rule 1034 '
+
+echo ""
+echo "=== Maximum-byte comparison ==="
+check test_1035_max             FIRE "1035: maximum unsigned byte" '<rule 1035 '
+check test_1035_other_bound     KEEP "1035: non-maximum bound" '<rule 1035 '
+check test_1035_other_entry     KEEP "1035: alternate entry to carry test" '<rule 1035 '
+check test_1035_forward         FIRE "1035: forward target" '<rule 1035 '
+check test_1035_range           KEEP "1035: range not proven across reserved space" '<rule 1035 '
+
+echo ""
 total=$((pass + fail))
 echo "==============================="
 echo "$pass/$total passed, $fail failed"
