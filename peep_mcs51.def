@@ -181,7 +181,7 @@ replace {
 	div	ab
 	mov	%3,a
 	mov	%4,b
-} if notSame(%3 'b')
+} if notSame(%3 'b'), operandsNotRelated(%3 %1 %2)
 
 // ---------------------------------------------------------------------------
 // Ones complement shortcut: 0xFF - x == ~x
@@ -217,7 +217,7 @@ replace {
 } by {
 	;	<rule 1009 dead zero-extend OR removed>
 	orl	%2,a
-} if notUsed(%1 'a'), notSame(%1 %2), notSame(%1 'a' 'acc')
+} if notUsed(%1 'a'), notSame(%1 %2), notSame(%1 'a' 'acc'), notVolatile(%3)
 
 // ---------------------------------------------------------------------------
 // Bit-mask OR merge via register
@@ -236,7 +236,7 @@ replace {
 	;	<rule 1010 bit-mask merge via register eliminated>
 	anl	a,#%1
 	orl	a,%3
-} if notUsed(%2), notSame(%2 %3), notSame(%2 'a' 'acc')
+} if same(%2 'r0' 'r1' 'r2' 'r3' 'r4' 'r5' 'r6' 'r7' 'b' 'dpl' 'dph'), same(%3 'r0' 'r1' 'r2' 'r3' 'r4' 'r5' 'r6' 'r7' 'b' 'dpl' 'dph'), notUsed(%2), notSame(%2 %3), notVolatile
 
 // ---------------------------------------------------------------------------
 // Sequential DPTR increment collapse
@@ -278,7 +278,7 @@ replace tail restart {
 	movx	a,@dptr
 	mov	%3,a
 	inc	dptr
-} if operandOffset('1' %1 %2)
+} if operandOffset('1' %1 %2), same(%3 'r0' 'r1' 'r2' 'r3' 'r4' 'r5' 'r6' 'r7' 'b')
 
 // sequential xdata write from register or immediate
 // mov dptr / mov a,%3 / movx @dptr,a / mov dptr -> inc dptr
@@ -366,7 +366,7 @@ replace retrack restart {
 	;	<rule 1013 zero-load collapsed via clr a>
 	clr	a
 	mov	%1,a
-} if notUsed('a'), notSame(%1 'a' 'acc')
+} if same(%1 'r0' 'r1' 'r2' 'r3' 'r4' 'r5' 'r6' 'r7' 'b' 'dpl' 'dph' '@r0' '@r1'), notUsed('a')
 
 // ---------------------------------------------------------------------------
 // Dead zero-extend NOP (5-instruction variant)
@@ -386,7 +386,7 @@ replace {
 	;	<rule 1009b dead zero-extend OR removed (5-instr)>
 	mov	a,%4
 	orl	%2,a
-} if notUsed(%1 'a'), notSame(%1 'a' 'acc' %2 %4)
+} if notUsed(%1 'a'), notSame(%1 'a' 'acc' %2 %4), notVolatile(%3)
 
 // AND variant - anl with zero clears target (not NOP like orl).
 // Replace mov a,%1 (=0) with clr a, remove mov %1,#0x00.
@@ -533,4 +533,20 @@ replace {
 	mov	dptr,%3
 	movx	@dptr,a
 }
+
+replace {
+	mov	r%1,#%2
+	mov	ar%3,@r%1
+	mov	r%1,#%2
+	mov	a,r%3
+	dec	a
+	mov	@r%1,a
+	mov	a,r%3
+} by {
+	;	<rule 1020 idata post-decrement>
+	mov	r%1,#%2
+	mov	ar%3,@r%1
+	dec	@r%1
+	mov	a,r%3
+} if same(%1 '0' '1'), same(%3 '2' '3' '4' '5' '6' '7'), notVolatile(%2), notVolatile
 
