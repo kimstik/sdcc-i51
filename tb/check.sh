@@ -144,6 +144,14 @@ check test_1035_forward         FIRE "1035: forward target" '<rule 1035 '
 check test_1035_range           KEEP "1035: range not proven across reserved space" '<rule 1035 '
 
 echo ""
+echo "=== Conditional right shift ==="
+check test_1036_crc             FIRE "1036: shared shift with conditional CODE read" '<rule 1036 '
+check test_1036_entry           KEEP "1036: alternate entry to unshifted path" '<rule 1036 '
+check test_1036_carry           KEEP "1036: branches use different carry-in" '<rule 1036 '
+check test_1036_location        KEEP "1036: location-dependent table address" '<rule 1036 '
+check test_1036_join_entry      FIRE "1036: preserve external entry to join" '<rule 1036 '
+
+echo ""
 total=$((pass + fail))
 echo "==============================="
 echo "$pass/$total passed, $fail failed"
