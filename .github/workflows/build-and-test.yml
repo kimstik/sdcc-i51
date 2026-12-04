@@ -9,6 +9,17 @@ on:
         description: 'Run full test-mcs51 (all memory models)'
         type: boolean
         default: false
+      flags_only:
+        description: 'Run only patched native AC/OV diagnostics'
+        type: boolean
+        default: false
+      snapshot_only:
+        description: 'Build and verify the patched Windows snapshot only'
+        type: boolean
+        default: false
+
+env:
+  SDCC_REVISION: '17322'
 
 jobs:
   build:
@@ -32,12 +43,12 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bison flex libboost-graph-dev python3 m4 autoconf subversion texinfo
+          sudo apt-get install -y build-essential bison flex libboost-graph-dev python3 m4 autoconf automake autoconf-archive subversion texinfo
 
       - name: Get SDCC SVN revision
         id: svn-rev
         run: |
-          REV=$(svn info --show-item revision https://svn.code.sf.net/p/sdcc/code/trunk/sdcc)
+          REV=$(svn info -r "$SDCC_REVISION" --show-item revision https://svn.code.sf.net/p/sdcc/code/trunk/sdcc)
           echo "rev=$REV" >> "$GITHUB_OUTPUT"
           echo "SDCC SVN revision: $REV"
 
@@ -45,9 +56,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: sdcc
-          key: sdcc-${{ steps.svn-rev.outputs.rev }}
-          restore-keys: |
-            sdcc-
+          key: sdcc-configure-v2-${{ steps.svn-rev.outputs.rev }}
 
       - name: Get or update SDCC source
         run: |
@@ -62,18 +71,21 @@ jobs:
       - name: Build SDCC
         run: |
           cd sdcc
+          aclocal
+          autoconf
           [ -f Makefile ] || ./configure --disable-pic14-port --disable-pic16-port --disable-doc
           make -j$(nproc)
 
   test:
+    if: ${{ !inputs.snapshot_only }}
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        variant: [baseline, patched, new_peep]
-        suite: ${{ github.event.inputs.full_test == 'true' && fromJSON('["small", "full"]') || fromJSON('["small"]') }}
+        variant: ${{ inputs.flags_only && fromJSON('["patched"]') || fromJSON('["baseline", "patched", "new_peep"]') }}
+        suite: ${{ !inputs.flags_only && github.event.inputs.full_test == 'true' && fromJSON('["small", "full"]') || fromJSON('["small"]') }}
 
     steps:
       - uses: actions/checkout@v6
@@ -87,9 +99,8 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: sdcc
-          key: sdcc-${{ needs.build.outputs.svn-rev }}
-          restore-keys: |
-            sdcc-
+          key: sdcc-configure-v2-${{ needs.build.outputs.svn-rev }}
+          fail-on-cache-miss: true
 
       - name: Prepare test tree
         run: cp -a sdcc sdcc-test
@@ -100,6 +111,7 @@ jobs:
           applied=0
           for p in patches/*.patch; do
             [ -f "$p" ] || continue
+            case "$(basename "$p")" in *sdccman*) echo "skip doc patch (not built here): $p"; continue;; esac
             echo "Applying $p"
             patch -d sdcc-test/src -p0 < "$p"
             applied=$((applied + 1))
@@ -115,9 +127,50 @@ jobs:
         run: make -C sdcc-test -j$(nproc)
 
       - name: Run MCS51 regression tests
+        if: ${{ !inputs.flags_only }}
         run: |
-          cd sdcc-test/support/regression
-          make test-mcs51${{ matrix.suite == 'small' && '-small' || '' }}
+          export PATH="$PWD/sdcc-test/bin:$PATH"
+          SDCC="$PWD/sdcc-test/src/sdcc"
+          "$SDCC" --version
+          sha256sum "$SDCC"
+          make -C sdcc-test/support/regression SDCC="$SDCC" test-mcs51${{ matrix.suite == 'small' && '-small' || '' }}
+          for summary in sdcc-test/support/regression/results/mcs51*.sum; do
+            test -s "$summary"
+            cat "$summary"
+            grep -Eq '^Summary for .*: +0 failures, +[1-9][0-9]* tests,' "$summary"
+          done
+
+      - name: Preserve regression summaries
+        if: always() && !inputs.flags_only
+        uses: actions/upload-artifact@v7
+        with:
+          name: regression-${{ matrix.variant }}-${{ matrix.suite }}-${{ github.run_id }}
+          path: sdcc-test/support/regression/results/*.sum
+
+      - name: Check AC/OV liveness
+        if: matrix.variant != 'baseline' && matrix.suite == 'small'
+        run: |
+          export PATH="$PWD/sdcc-test/bin:$PATH"
+          sdcc-test/src/sdcc --version
+          sha256sum sdcc-test/src/sdcc
+          python3 tb/flags.py sdcc-test/src/sdcc tb/tmp/flags
+          python3 tb/isr.py sdcc-test/src/sdcc tb/tmp/flags/isr
+          python3 tb/cast.py sdcc-test/src/sdcc tb/tmp/flags/cast
+          sdas8051 -plosgff tb/tmp/flags/cast/cast.asm
+          python3 tb/shift.py sdcc-test/src/sdcc tb/tmp/flags/shift
+          sdas8051 -plosgff tb/tmp/flags/shift/default.asm
+          sdas8051 -plosgff tb/tmp/flags/shift/no-middle-prop.asm
+          python3 tb/retrack.py sdcc-test/src/sdcc tb/tmp/flags/retrack
+          sdas8051 -plosgff tb/tmp/flags/retrack/retrack.asm
+          sdcc-test/src/sdcc -mmcs51 --model-huge -S -o tb/tmp/flags/labels.asm tb/labels.c
+          sdas8051 -plosgff tb/tmp/flags/labels.asm
+
+      - name: Preserve flag diagnostics
+        if: always() && matrix.variant != 'baseline' && matrix.suite == 'small'
+        uses: actions/upload-artifact@v7
+        with:
+          name: flags-${{ matrix.variant }}-${{ github.run_id }}
+          path: tb/tmp/flags/
 
       - name: Run testbench
         if: matrix.variant == 'new_peep' && matrix.suite == 'small'
@@ -126,15 +179,17 @@ jobs:
           export PATH="$PWD/sdcc-test/bin:$PATH"
           sdcc-test/src/sdcc -mmcs51 --peep-asm --fverbose-asm -I sdcc-test/device/include -S -o tb/tmp/tests.asm tb/tests.c
           bash tb/check.sh tb/tmp/tests.asm
+          sdas8051 -plosgff tb/tmp/tests.asm
 
   cross-win64:
+    if: ${{ !inputs.flags_only }}
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        variant: [baseline, patched]
+        variant: ${{ inputs.snapshot_only && fromJSON('["patched"]') || fromJSON('["baseline", "patched"]') }}
 
     steps:
       - uses: actions/checkout@v6
@@ -148,9 +203,8 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: sdcc
-          key: sdcc-${{ needs.build.outputs.svn-rev }}
-          restore-keys: |
-            sdcc-
+          key: sdcc-configure-v2-${{ needs.build.outputs.svn-rev }}
+          fail-on-cache-miss: true
 
       - name: Cache extra headers
         id: cache-headers
@@ -172,14 +226,15 @@ jobs:
 
       - name: Prepare cross-compile tree
         run: |
-          cp -a sdcc sdcc-cross
-          cp -a sdcc-cross/device/lib/build sdcc-cross/device/lib/build-save
+          svn export sdcc sdcc-cross
+          cp sdcc/configure sdcc/aclocal.m4 sdcc-cross/
 
       - name: Apply patches
         if: matrix.variant == 'patched'
         run: |
           for p in patches/*.patch; do
             [ -f "$p" ] || continue
+            case "$(basename "$p")" in *sdccman*) echo "skip doc patch (not built here): $p"; continue;; esac
             echo "Applying $p"
             patch -d sdcc-cross/src -p0 < "$p"
           done
@@ -189,44 +244,137 @@ jobs:
           cd sdcc-cross
           export CROSSCOMPILING=1
           export CC_FOR_BUILD=gcc
+          export CXX_FOR_BUILD=g++
           export HOST=x86_64-w64-mingw32
           export CC=x86_64-w64-mingw32-gcc-posix
           export CXX=x86_64-w64-mingw32-g++-posix
           EXTRA="-I $(realpath ../extra-include)"
           export TARGETCFLAGS="-s -O2 $EXTRA --static"
           export TARGETCXXFLAGS="-s -O2 $EXTRA --static -std=c++20"
-          export TARGETLDFLAGS="-s -Wl,--stack,67108864 -static -static-libgcc -static-libstdc++"
+          export TARGETLDFLAGS="-s -static -static-libgcc -static-libstdc++"
           ./configure \
+            --build="$(gcc -dumpmachine)" \
             --host=$HOST \
             --prefix=/sdcc \
             --datarootdir=/sdcc \
+            'docdir=${datarootdir}/doc' \
+            include_dir_suffix=include \
+            non_free_include_dir_suffix=non-free/include \
+            lib_dir_suffix=lib \
+            non_free_lib_dir_suffix=non-free/lib \
             sdccconf_h_dir_separator=\\\\ \
             --disable-device-lib \
-            --disable-sdcpp \
-            --disable-sdbinutils \
+            --disable-pic14-port \
+            --disable-pic16-port \
+            --disable-doc \
             CFLAGS="$TARGETCFLAGS" \
             CXXFLAGS="$TARGETCXXFLAGS" \
             LDFLAGS="$TARGETLDFLAGS"
-          make clean
-          rm -rf device/lib/build
-          mv device/lib/build-save device/lib/build
-          make -k -j$(nproc)
+          make -j$(nproc)
+          rm src/sdcc.exe
+          make -C src LDFLAGS="$TARGETLDFLAGS -Wl,--stack,67108864"
+
+      - name: Preserve cross-build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cross-diagnostics-${{ matrix.variant }}-${{ github.run_id }}
+          path: |
+            sdcc-cross/**/config.log
+            sdcc-cross/**/config.h
+          retention-days: 7
 
       - name: Collect artifacts
         run: |
-          mkdir -p dist/bin dist/device/lib
-          cp sdcc-cross/bin/*.exe dist/bin/ 2>/dev/null || true
-          cp sdcc-cross/src/sdcc.exe dist/bin/ 2>/dev/null || true
-          cp -a sdcc-cross/device/lib/build dist/device/lib/
-          cp -a sdcc-cross/device/include dist/device/ 2>/dev/null || true
+          make -C sdcc-cross DESTDIR="$PWD/cross-stage" install
+          make -C sdcc DESTDIR="$PWD/native-stage" install
+          cp -a native-stage/usr/local/share/sdcc/. cross-stage/sdcc/
+          mv cross-stage/sdcc dist
+          mkdir -p dist/peep
+          cp peep_mcs51.def dist/peep/
+          cp sdcc/COPYING sdcc/LICENSE dist/
+          {
+            echo 'SDCC, refined for MCS51'
+            echo "upstream-version=$(cat sdcc/.version)"
+            echo 'upstream-svn-revision=${{ needs.build.outputs.svn-rev }}'
+            echo 'upstream-source=https://svn.code.sf.net/p/sdcc/code/!svn/bc/${{ needs.build.outputs.svn-rev }}/trunk/sdcc/'
+            echo 'patch-commit=${{ github.sha }}'
+            echo 'patch-source=${{ github.server_url }}/${{ github.repository }}/tree/${{ github.sha }}'
+            echo 'variant=${{ matrix.variant }}'
+            echo 'target=x86_64-w64-mingw32'
+            echo 'build-utc=${{ needs.build.outputs.timestamp }}'
+            echo 'ci=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+            echo 'device-libraries=native baseline build of the same SVN revision'
+            echo 'extra-peephole-rules=optional: --peep-file peep/peep_mcs51.def'
+            echo 'configure-options:'
+            (cd sdcc-cross && ./config.status --config)
+          } > dist/build-info.txt
+          for tool in sdcc sdcpp sdas8051 sdld; do
+            echo "Checking dist/bin/$tool.exe"
+            test -f "dist/bin/$tool.exe"
+          done
+          echo 'Checking dist/include/stdint.h'
+          test -f dist/include/stdint.h
+          for model in small medium large huge; do
+            echo "Checking dist/lib/mcs51-$model"
+            test -d "dist/lib/mcs51-$model"
+          done
 
       - name: Upload Windows x64 binaries
         uses: actions/upload-artifact@v7
         with:
           name: sdcc-w64-r${{ needs.build.outputs.svn-rev }}-${{ needs.build.outputs.timestamp }}-${{ needs.build.outputs.sha-short }}-${{ matrix.variant }}
           path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  snapshot-win64:
+    needs: [build, cross-win64]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdcc-w64-r${{ needs.build.outputs.svn-rev }}-${{ needs.build.outputs.timestamp }}-${{ needs.build.outputs.sha-short }}-patched
+          path: snapshot
+      - name: Verify standalone toolchain
+        shell: pwsh
+        run: |
+          $bin = (Resolve-Path snapshot/bin).Path
+          foreach ($tool in 'sdcc.exe', 'sdcpp.exe', 'sdas8051.exe', 'sdld.exe') {
+            if (!(Test-Path "$bin/$tool")) { throw "Missing tool: $tool" }
+          }
+          $env:PATH = "$bin;$env:SystemRoot/System32;$env:SystemRoot"
+          foreach ($variable in 'SDCC_HOME', 'SDCC_INCLUDE', 'SDCC_LIB') {
+            Remove-Item "Env:$variable" -ErrorAction SilentlyContinue
+          }
+          & "$bin/sdcc.exe" --version
+          if ($LASTEXITCODE) { throw 'Compiler failed' }
+          New-Item -ItemType Directory -Force smoke | Out-Null
+          foreach ($model in 'small', 'medium', 'large', 'huge') {
+            & "$bin/sdcc.exe" -mmcs51 "--model-$model" -o "smoke/$model.ihx" tb/snapshot.c
+            if ($LASTEXITCODE -or !(Test-Path "smoke/$model.ihx")) { throw "Compile/link failed: $model" }
+          }
+      - name: Package snapshot
+        shell: pwsh
+        run: |
+          $date = '${{ needs.build.outputs.timestamp }}'.Substring(0, 8)
+          $name = "sdcc-i51-snapshot-x86_64-w64-mingw32-$date-${{ needs.build.outputs.svn-rev }}-g${{ needs.build.outputs.sha-short }}"
+          New-Item -ItemType Directory -Force package | Out-Null
+          Compress-Archive -Path snapshot/* -DestinationPath "package/$name.zip"
+          $hash = (Get-FileHash "package/$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name.zip" | Set-Content -Encoding ascii "package/$name.zip.sha256"
+          "SNAPSHOT_NAME=$name" >> $env:GITHUB_ENV
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.SNAPSHOT_NAME }}
+          path: package/
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
 
   boil:
+    if: ${{ !inputs.flags_only && !inputs.snapshot_only }}
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -250,9 +398,8 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: sdcc
-          key: sdcc-${{ needs.build.outputs.svn-rev }}
-          restore-keys: |
-            sdcc-
+          key: sdcc-configure-v2-${{ needs.build.outputs.svn-rev }}
+          fail-on-cache-miss: true
 
       - name: Prepare build tree
         run: cp -a sdcc sdcc-build
@@ -262,6 +409,7 @@ jobs:
         run: |
           for p in patches/*.patch; do
             [ -f "$p" ] || continue
+            case "$(basename "$p")" in *sdccman*) continue;; esac
             patch -d sdcc-build/src -p0 < "$p"
           done
 
@@ -487,6 +635,7 @@ jobs:
           if-no-files-found: error
 
   blob:
+    if: ${{ !inputs.flags_only && !inputs.snapshot_only }}
     needs: [build, boil]
     runs-on: ubuntu-latest
     permissions:
@@ -521,7 +670,7 @@ jobs:
 
       - name: Delete intermediate artifacts
         run: |
-          gh api repos/${{ github.repository }}/actions/artifacts \
+          gh api --paginate repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts \
             --jq '.artifacts[] | select(.name | startswith("projects-build-")) | .id' \
           | while read id; do
             gh api --method DELETE repos/${{ github.repository }}/actions/artifacts/$id
