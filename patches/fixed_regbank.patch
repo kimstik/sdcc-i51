@@ -1,3 +1,22 @@
+mcs51: add --fixed-regbank to skip PSW reset in ISR prologue
+
+Every mcs51 ISR prologue emits 'mov psw,#0x00' to select register bank 0.
+When the whole program uses only the default bank (no function declared
+__using(1..3)), that store is redundant.  --fixed-regbank lets the user
+assert this invariant so the store is dropped, saving 3 bytes and 2
+cycles per interrupt.  The instruction is still emitted for any function
+whose FUNC_REGBANK is non-zero.
+
+	* src/SDCCglobl.h (struct options): New field fixedRegbank.
+	* src/SDCCmain.c (optionsTable): New option --fixed-regbank.
+	* src/SDCCerr.h (enum): New warning code W_FIXED_REGBANK_USING.
+	* src/SDCCerr.c (messages): Message text for W_FIXED_REGBANK_USING.
+	* src/mcs51/gen.c (genFunction, saveRBank): In the ISR prologue, skip
+	the PSW bank-select store when options.fixedRegbank is set and the
+	selected bank is 0.
+	Also emit W_FIXED_REGBANK_USING when --fixed-regbank is combined
+	with any function that uses a non-default register bank.
+
 --- SDCCglobl.h	2026-03-11 09:20:48.000000000 +0100
 +++ SDCCglobl.h	2026-03-12 17:00:00.000000000 +0100
 @@ -288,6 +288,7 @@
@@ -18,15 +37,69 @@
    {0,   "--nostdlibcall", &optimize.noStdLibCall, "Disable optimization of calls to standard library"},
    {0,   "--nooverlay", &options.noOverlay, "Disable overlaying leaf function auto variables"},
    {0,   OPTION_NO_PURITY, NULL, "Disable optimizations of pure functions"},
+--- SDCCerr.h	2026-03-11 09:20:48.000000000 +0100
++++ SDCCerr.h	2026-03-12 17:00:00.000000000 +0100
+@@ -407,6 +407,7 @@
+   E_SIZEOF_FUNCTION            = 376, // sizeof applied to a function type
+   E_CONSTEXPR_INTEGER          = 377, // constexpr integer requires integer constant expression
+   W_NULL_TO_NONOPTIONAL        = 378, // null pointer constant converted to a pointer whose referenced type is not '_Optional'-qualified
++  W_FIXED_REGBANK_USING         = 379, // --fixed-regbank active but function uses a non-default register bank (__using)
+ 
+   // If you get a merge conflict here, some #pragma disable_warning in support/valdiag and support/regression will likely need to be adapted to the resolution. Check there!
+ 
+--- SDCCerr.c	2026-03-11 09:20:48.000000000 +0100
++++ SDCCerr.c	2026-03-12 17:00:00.000000000 +0100
+@@ -821,6 +821,8 @@
+      "initialiser for constexpr integer object is not an integer constant expression", 0},
+   {W_NULL_TO_NONOPTIONAL, ERROR_LEVEL_WARNING,
+      "null pointer constant converted to a pointer whose referenced type is not '_Optional'-qualified", 1},
++  {W_FIXED_REGBANK_USING, ERROR_LEVEL_WARNING,
++     "--fixed-regbank is active but function '%s' uses a non-default register bank (__using); this combination can corrupt registers", 0},
+ };
+ 
+ /* -------------------------------------------------------------------------------
 --- mcs51/gen.c	2026-03-11 09:20:48.000000000 +0100
 +++ mcs51/gen.c	2026-03-12 17:00:00.000000000 +0100
-@@ -4512,7 +4512,8 @@
-       if (!switchedPSW)
+@@ -3617,7 +3617,8 @@
+       if (newBank >= 0)
          {
            emitpush ("psw");
--          emitcode ("mov", "psw,#!constbyte", (FUNC_REGBANK (ftype) << 3) & 0x00ffu);
-+          if (!options.fixedRegbank || FUNC_REGBANK (ftype))
-+            emitcode ("mov", "psw,#!constbyte", (FUNC_REGBANK (ftype) << 3) & 0x00ffu);
+-          emitcode ("mov", "psw,#!constbyte", (unsigned)(newBank << 3) & 0x00ffu);
++          if (!options.fixedRegbank || newBank)
++            emitcode ("mov", "psw,#!constbyte", (unsigned)(newBank << 3) & 0x00ffu);
          }
-     }
-   else
+       /* Allocate space first. */
+       emitcode ("mov", "%s,%s", r->name, spname);
+@@ -3699,7 +3700,8 @@
+       if (newBank >= 0)
+         {
+           emitpush ("psw");
+-          emitcode ("mov", "psw,#!constbyte", (unsigned)(newBank << 3) & 0x00ffu);
++          if (!options.fixedRegbank || newBank)
++            emitcode ("mov", "psw,#!constbyte", (unsigned)(newBank << 3) & 0x00ffu);
+         }
+
+       if (bank >= 0)
+@@ -4603,6 +4605,11 @@
+   char *freereg = NULL;
+   bool fReentrant = (IFFUNC_ISREENT (sym->type) || options.stackAuto);
+ 
++  /* --fixed-regbank asserts the program stays on register bank 0; warn if a
++     function selects a non-default bank via __using, which is incompatible */
++  if (options.fixedRegbank && FUNC_REGBANK (ftype))
++    werror (W_FIXED_REGBANK_USING, sym->name);
++
+   /* create the function header */
+   emitcode (";", "-----------------------------------------");
+   emitcode (";", " function %s", sym->name);
+@@ -4683,8 +4690,9 @@
+               if (!switchedPSW)
+                 {
+                   emitpush ("psw");
+-                  emitcode ("mov", "psw,#!constbyte", (FUNC_REGBANK (ftype) << 3) & 0x00ffu);
++                  if (!options.fixedRegbank || FUNC_REGBANK (ftype))
++                    emitcode ("mov", "psw,#!constbyte", (FUNC_REGBANK (ftype) << 3) & 0x00ffu);
+                 }
+               switchedPSW = true;
+
+               /* if any registers used */
