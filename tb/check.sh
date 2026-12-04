@@ -63,6 +63,32 @@ check test_1020_address_mismatch KEEP "1020: different address" '<rule 1020 '
 check test_1020_pointer_temp     KEEP "1020: pointer is temporary" '<rule 1020 '
 
 echo ""
+echo "=== Indirect MOV canonicalization ==="
+check test_1021_acc_load         FIRE "1021: short accumulator load" '<rule 1021 '
+check test_1021_acc_load_bank1   FIRE "1021: r1 in bank 1" '<rule 1021 '
+check test_1022_reload           FIRE "1022: pointer reload" '<rule 1022 '
+check test_1022_reload_bank1     FIRE "1022: r1 in bank 1" '<rule 1022 '
+check test_1022_pointer_alias    FIRE "1022: pointer aliases register bank" '<rule 1022 '
+check test_1022_plain_volatile   FIRE "1022: plain volatile C" '<rule 1022 '
+check test_1022_acc_cascade      FIRE "1021 + 1022: canonicalization" '<rule 1021 '
+check test_1022_acc_cascade      FIRE "1021 + 1022: pointer reload" '<rule 1022 '
+check test_1022_other_address   KEEP "1022: different address" '<rule 1022 '
+check test_1022_other_pointer   KEEP "1022: different pointer" '<rule 1022 '
+check test_1022_store_alias     KEEP "1022: store may modify pointer" '<rule 1022 '
+check test_1022_location        KEEP "1022: location-dependent immediate" '<rule 1022 '
+check test_1022_label_entry     KEEP "1022: alternate entry" '<rule 1022 '
+
+echo ""
+echo "=== Commutative forwarding ==="
+check test_1026_and             FIRE "1026: AND, temporary stays live" '<rule 1026 '
+check test_1026_or_bank1        FIRE "1026: OR in bank 1" '<rule 1026 '
+check test_1027_and             FIRE "1027: register AND" '<rule 1027 '
+check test_1026_location        KEEP "1026: location-dependent immediate" '<rule 1026 '
+check test_1026_add             KEEP "1026: arithmetic outside scope" '<rule 1026 '
+check test_1027_pointer         KEEP "1027: indirect source outside scope" '<rule 1027 '
+check test_1027_psw             KEEP "1027: PSW outside scope" '<rule 1027 '
+
+echo ""
 total=$((pass + fail))
 echo "==============================="
 echo "$pass/$total passed, $fail failed"
