@@ -1,0 +1,216 @@
+mcs51 peephole: add operandOffset condition function
+
+operandOffset('N' %1 %2) checks that two symbolic operands refer to the
+same base symbol with addresses that differ by exactly N bytes, i.e.
+%2 == %1 + N.  It recognizes sequential memory accesses in generated
+code, such as 'mov dptr,#(_sym + 0x0001)' after 'mov dptr,#_sym', which
+a rule can then rewrite into a cheaper increment.
+
+For example, mcs51 rule 1012 collapses
+
+  mov dptr,%1 / movx %3,%4 / mov dptr,%2   if operandOffset('1' %1 %2)
+
+into
+
+  mov dptr,%1 / movx %3,%4 / inc dptr
+
+saving two bytes and one cycle per collapsed reload.
+
+Implementation:
+  - parseSymAddr decomposes an SDCC symbolic address of the forms
+    "(_sym + 0xNN)", "_sym" or a plain numeric literal into a
+    (symbol, offset) pair; a '#' immediate prefix is stripped first.
+  - setFromConditionArgs builds its set LIFO (addSetHead), so the
+    arguments arrive in reverse rule-text order; this is documented at
+    the argument-collecting block.
+
+Part of a series splitting a larger mcs51 peephole set into independent
+pieces.
+
+--- SDCCpeeph.c	2026-03-11 09:20:48.000000000 +0100
++++ SDCCpeeph.c	2026-03-12 17:00:00.000000000 +0100
+@@ -22,5 +22,7 @@
+ #include "common.h"
+ #include "dbuf_string.h"
++#include <errno.h>
++#include <limits.h>
+
+ #define ISCHARDIGIT(c) isdigit((unsigned char)c)
+ #define ISCHARSPACE(c) isspace((unsigned char)c)
+@@ -2602,6 +2604,166 @@
+   return (currPl->ic && currPl->ic->op != JUMPTABLE);
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* parseSymAddr - parse an SDCC symbolic address operand into a    */
++/* (symbol, byte offset) pair. Accepted forms:                     */
++/*   "(_sym + 0xNN)", "(_sym - NN)", "_sym", "0xNN", "NN"          */
++/* For a purely numeric operand sym is set to the empty string.    */
++/* Returns true on success, false on parse failure.                */
++/*-----------------------------------------------------------------*/
++static bool
++parseSymAddr (const char *addr, char *sym, size_t symSz, int *off)
++{
++  const char *p = addr;
++  const char *symStart;
++  size_t len;
++
++  *sym = '\0';
++  *off = 0;
++
++  /* skip leading whitespace and an optional opening parenthesis */
++  while (*p == ' ' || *p == '\t')
++    p++;
++  bool hasParen = (*p == '(');
++  if (hasParen)
++    p++;
++  while (*p == ' ' || *p == '\t')
++    p++;
++
++  /* purely numeric operand: 0xNN or decimal */
++  if ((p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) || ISCHARDIGIT (p[0]))
++    {
++      char *end;
++      errno = 0;
++      long v = strtol (p, &end, 0);
++      if (end == p || errno == ERANGE || v < INT_MIN || v > INT_MAX)
++        return false;
++      *off = (int) v;
++      p = end;
++    }
++  else
++    {
++      if (!isalpha ((unsigned char)*p) && *p != '_')
++        return false;
++      symStart = p;
++      while (ISCHARALNUM (*p) || *p == '_' || *p == '$')
++        p++;
++      len = p - symStart;
++      if (len == 0 || len >= symSz)
++        return false;
++      memcpy (sym, symStart, len);
++      sym[len] = '\0';
++
++      while (*p == ' ' || *p == '\t')
++        p++;
++      if (*p == '+' || *p == '-')
++        {
++          int sign = (*p == '-') ? -1 : 1;
++          char *end;
++          long v;
++
++          p++;
++          while (*p == ' ' || *p == '\t')
++            p++;
++          errno = 0;
++          v = strtol (p, &end, 0);
++          if (end == p || errno == ERANGE || v < -INT_MAX || v > INT_MAX)
++            return false;
++          *off = sign * (int) v;
++          p = end;
++        }
++    }
++  while (*p == ' ' || *p == '\t')
++    p++;
++  if (hasParen)
++    {
++      if (*p != ')')
++        return false;
++      p++;
++    }
++  while (*p == ' ' || *p == '\t')
++    p++;
++
++  return !*p || *p == ';';
++}
++
++/*-----------------------------------------------------------------*/
++/* operandOffset - check that two symbolic operands refer to the   */
++/* same symbol with addresses differing by a fixed byte offset.    */
++/* Usage: operandOffset('N' %1 %2) is true iff %2 == %1 + N        */
++/* (same base symbol, offsets differing by exactly N bytes).       */
++/* N must be a quoted literal, since setFromConditionArgs accepts  */
++/* only %n variables and quoted strings as arguments. Operands     */
++/* may carry a '#' immediate prefix, which is stripped. E.g. for   */
++/*   mov dptr,#_sym / movx a,@dptr / mov dptr,#(_sym + 0x0001)     */
++/* the condition operandOffset('1' %1 %2) holds, allowing the      */
++/* second load to be replaced by 'inc dptr'.                       */
++/*-----------------------------------------------------------------*/
++FBYNAME (operandOffset)
++{
++  char *op[3] = {NULL, NULL, NULL};
++  const char *addr1, *addr2;
++  char sym1[256], sym2[256];
++  int off1 = 0, off2 = 0;
++  int nOps = 0;
++  int i;
++  bool match;
++
++  /* Collect the arguments. setFromConditionArgs builds its set    */
++  /* with addSetHead, i.e. LIFO: the arguments arrive here in      */
++  /* reverse of their order in the rule text. For the rule text    */
++  /* operandOffset('N' %1 %2) this yields                          */
++  /*   op[0] = %2, op[1] = %1, op[2] = N.                          */
++  {
++    set *operands = setFromConditionArgs (cmdLine, vars);
++    const void *item;
++
++    for (item = setFirstItem (operands); item && nOps < 3; item = setNextItem (operands))
++      op[nOps++] = Safe_strdup ((const char *) item);
++    deleteSet (&operands);
++  }
++
++  if (nOps < 3 || !op[0] || !op[1] || !op[2])
++    {
++      for (i = 0; i < nOps; i++)
++        Safe_free (op[i]);
++      return false;
++    }
++
++  char *end;
++  errno = 0;
++  long requested = strtol (op[2], &end, 0);
++  if (end == op[2] || *end || errno == ERANGE || requested < INT_MIN || requested > INT_MAX)
++    {
++      for (i = 0; i < 3; i++)
++        Safe_free (op[i]);
++      return false;
++    }
++
++  /* strip # prefix from the operands if present */
++  addr1 = op[0];
++  addr2 = op[1];
++  if (*addr1 == '#')
++    addr1++;
++  if (*addr2 == '#')
++    addr2++;
++
++  /* parse both symbolic addresses */
++  if (!parseSymAddr (addr1, sym1, sizeof (sym1), &off1) ||
++      !parseSymAddr (addr2, sym2, sizeof (sym2), &off2))
++    {
++      for (i = 0; i < 3; i++)
++        Safe_free (op[i]);
++      return false;
++    }
++
++  match = (!strcmp (sym1, sym2) && (long long) off1 == (long long) off2 + requested);
++
++  for (i = 0; i < 3; i++)
++    Safe_free (op[i]);
++  return match;
++}
++
+ static const struct ftab
+ {
+   const char *fname;
+@@ -2708,6 +2870,9 @@
+   {
+     "notInJumpTable", notInJumpTable
+   },
++  {
++    "operandOffset", operandOffset
++  },
+ };
+ 
+ /*-----------------------------------------------------------------*/
