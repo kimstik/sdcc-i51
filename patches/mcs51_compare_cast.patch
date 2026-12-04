@@ -1,0 +1,68 @@
+MCS51: drop the bit-preserving unsigned CAST before an adjacent compare
+
+Before register allocation, move the only use of the temporary CAST
+result into the compare with a literal. unsigned short and unsigned int
+may have the same size but a different rank, so compareType does not
+treat them as equal. Comparing directly removes the temporary copies and
+the register saves they caused on the stack.
+
+The scope is one adjacent '<' with the CAST result on the left, unsigned
+V_INT of the same size and the same LONG/LONGLONG. Operand types are not
+changed, volatile/atomic accesses are not moved and the scope does not
+cross blocks.
+
+--- mcs51/ralloc.c
++++ mcs51/ralloc.c
+@@ -3261,3 +3261,52 @@
++          // Move the only use of the bit-preserving unsigned CAST into the adjacent compare.
++          iCode *use = ic->next;
++          if (ic->prev && use && use->seq >= ebp->fSeq && use->seq <= ebp->lSeq &&
++              use->op == '<' && !ic->supportRtn && !use->supportRtn &&
++              IS_ITEMP (IC_RIGHT (ic)) && IS_ITEMP (IC_RESULT (ic)) &&
++              IC_RIGHT (ic)->key != IC_RESULT (ic)->key &&
++              !OP_SYMBOL (IC_RIGHT (ic))->addrtaken &&
++              !isOperandVolatile (IC_RIGHT (ic), TRUE) && !isOperandVolatile (IC_RESULT (ic), TRUE) &&
++              IS_SPEC (fromType) && IS_SPEC (toType) &&
++              SPEC_NOUN (fromType) == V_INT && SPEC_NOUN (toType) == V_INT &&
++              SPEC_USIGN (fromType) && SPEC_USIGN (toType) &&
++              !SPEC_ATOMIC (fromType) && !SPEC_ATOMIC (toType) &&
++              getSize (fromType) == getSize (toType) &&
++              SPEC_LONG (fromType) == SPEC_LONG (toType) && SPEC_LONGLONG (fromType) == SPEC_LONGLONG (toType) &&
++              bitVectnBitsOn (OP_DEFS (IC_RESULT (ic))) == 1 &&
++              bitVectBitValue (OP_DEFS (IC_RESULT (ic)), ic->key) &&
++              bitVectnBitsOn (OP_USES (IC_RESULT (ic))) == 1 &&
++              bitVectBitValue (OP_USES (IC_RESULT (ic)), use->key))
++            {
++              operand *source = IC_RIGHT (ic);
++              operand *result = IC_RESULT (ic);
++              operand *other = IC_RIGHT (use);
++              sym_link *resultType = operandType (result);
++
++              if (isOperandEqual (IC_LEFT (use), result) && isOperandLiteral (other) &&
++                  getSize (operandType (other)) == getSize (fromType) &&
++                  IS_SPEC (resultType) && SPEC_NOUN (resultType) == V_INT && SPEC_USIGN (resultType) &&
++                  !SPEC_ATOMIC (resultType) && getSize (resultType) == getSize (fromType) &&
++                  SPEC_LONG (fromType) == SPEC_LONG (resultType) && SPEC_LONGLONG (fromType) == SPEC_LONGLONG (resultType))
++                {
++                  iCode *previous = ic->prev;
++
++                  ReplaceOpWithCheaperOp (&IC_LEFT (use), source);
++                  bitVectUnSetBit (OP_USES (source), ic->key);
++                  OP_USES (source) = bitVectSetBit (OP_USES (source), use->key);
++                  bitVectUnSetBit (OP_USES (result), use->key);
++                  bitVectUnSetBit (OP_DEFS (result), ic->key);
++                  bitVectUnSetBit (use->rlive, result->key);
++                  use->rlive = bitVectSetBit (use->rlive, source->key);
++                  OP_SYMBOL (source)->accuse = 0;
++                  if (OP_SYMBOL (source)->liveTo < use->seq)
++                    setToRange (source, use->seq, FALSE);
++                  remiCodeFromeBBlock (ebp, ic);
++                  hTabDeleteItem (&iCodehTab, ic->key, ic, DELETE_ITEM, NULL);
++                  ic = previous;
++                  continue;
++                }
++            }
++
+           if (IS_INTEGRAL (fromType) && IS_INTEGRAL (toType) &&
+               getSize (fromType) != getSize (toType) && SPEC_USIGN (fromType) == SPEC_USIGN (toType))
+             {
