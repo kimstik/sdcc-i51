@@ -1,20 +1,26 @@
-Bugfixes for existing MCS51 peephole rules in peeph.def.
+mcs51 peephole: add liveness guards to fix unsafe existing rules
 
-CRITICAL: rule 131 - subb a,#0x01 replaced by dec without carry guard
-HIGH:     rule 265 - cpl c / mov bit,c loses carry
-HIGH:     rule 247.h - @r%4 typo, should be @r%5 (dead rule)
-HIGH:     rule 167 - cpl bit removes mov c,bit side effect
-MEDIUM:   rule 143.a - rlc->rl loses carry
-MEDIUM:   rule 143.b - rrc->rr loses carry (+ typo in comment)
-MEDIUM:   rule 174.a - subb-based dec clobbers A and C
-MEDIUM:   rule 174.b - inc clobbers neither A nor C but original does
-LOW:      rule 113.a - cjne clobbers C, setb clobbers A
-LOW:      rule 253.b - djnz clobbers A (was mov a,%1 / dec a)
-LOW:      rule 264 - cjne clobbers A
-LOW:      rule 271 - ternary rewrite clobbers A
+Several existing mcs51 rules replace a sequence with a shorter one that
+does not preserve the accumulator or carry, without first checking that
+they are dead.  Add the missing notUsed()/notVolatile() guards.
 
---- mcs51/peeph.def	2026-03-11 09:21:16.000000000 +0100
-+++ mcs51/peeph.def	2026-03-12 17:00:00.000000000 +0100
+	rule 265   - cpl c / mov bit,c loses carry
+	rule 167   - cpl bit removes mov c,bit side effect
+	rule 143.a - rlc->rl loses carry
+	rule 143.b - rrc->rr loses carry
+	rule 174.a - subb-based dec clobbers A and C
+	rule 174.b - inc clobbers neither A nor C but original does
+	rule 113.a - cjne clobbers C, setb clobbers A
+	rule 253.b - djnz clobbers A (was mov a,%1 / dec a)
+	rule 264   - cjne clobbers A
+	rule 271   - ternary rewrite clobbers A
+
+labelRefCountChange() is not a condition: it changes the count as a
+side effect.  The new guards are placed before it, so a rejected match
+cannot leave a referenced label with a zero count.
+
+--- mcs51/peeph.def	2026-07-02 19:21:44.795923900 +0200
++++ mcs51/peeph.def	2026-07-02 19:22:00.972764900 +0200
 @@ -402,7 +402,7 @@
  	cjne	%1,%2,%3
  	setb	%4
@@ -24,16 +30,7 @@ LOW:      rule 271 - ternary rewrite clobbers A
  
  replace {
  	clr	a
-@@ -788,7 +788,7 @@
- 	;	Peephole 131	optimized decrement (not caring for c)
- 	dec	%1
- 	mov	%2,%1
--}
-+} if notUsed('a' 'c')
- 
- // ideally the optimizations of rules 132.x should be done in genCmpXX
- replace {
-@@ -1004,15 +1004,15 @@
+@@ -1004,7 +1004,7 @@
  } by {
  	;	Peephole 143.a	converted rlc to rl
  	rl	a
@@ -42,10 +39,9 @@ LOW:      rule 271 - ternary rewrite clobbers A
  
  replace {
  	rrc	a
- 	mov	acc.7,c
+@@ -1012,7 +1012,7 @@
  } by {
--	;	Peephole 143.b	converted rrc to rc
-+	;	Peephole 143.b	converted rrc to rr
+ 	;	Peephole 143.b	converted rrc to rr
  	rr	a
 -}
 +} if notUsed('c')
@@ -79,15 +75,6 @@ LOW:      rule 271 - ternary rewrite clobbers A
  
  replace {
  	mov	%1,@r%2
-@@ -3515,7 +3515,7 @@
- 	orl	a,#%3
- 	mov	@r%5,a
- 	mov	r%5,#%1
--	mov	a,@r%4
-+	mov	a,@r%5
- 	orl	a,#%4
- 	mov	@r%5,a
- } by {
 @@ -4006,7 +4006,7 @@
  } by {
  	;	Peephole 253.b	optimized decrement with compare
@@ -102,7 +89,7 @@ LOW:      rule 271 - ternary rewrite clobbers A
  	cjne	%1,%2,%4
  %3:
 -} if labelRefCount(%3 1), labelRefCountChange(%3 -1)
-+} if labelRefCount(%3 1), labelRefCountChange(%3 -1), notUsed('a')
++} if labelRefCount(%3 1), notUsed('a'), labelRefCountChange(%3 -1)
  
  
  replace {
@@ -120,7 +107,7 @@ LOW:      rule 271 - ternary rewrite clobbers A
  	mov	%2,a
  %3:
 -} if operandsNotRelated('a' 'dptr' %2), labelRefCount(%1 1), labelRefCountChange(%3 -1)
-+} if operandsNotRelated('a' 'dptr' %2), labelRefCount(%1 1), labelRefCountChange(%3 -1), notUsed('a')
++} if operandsNotRelated('a' 'dptr' %2), labelRefCount(%1 1), notUsed('a'), labelRefCountChange(%3 -1)
  
  
  // left-shifting 8 bit to 16 bit result

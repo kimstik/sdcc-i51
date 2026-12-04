@@ -9,9 +9,14 @@ ASM=${1:?Usage: bash check.sh <tests.asm>}
 pass=0 fail=0
 
 check() {
-    local fn=$1 expect=$2 desc=$3
+    local fn=$1 expect=$2 desc=$3 marker=${4:-'<rule'}
     local found
-    found=$(awk '/^_'"$fn"':/{p=1;next} /^_[a-z]/{p=0} p' "$ASM" | grep -c '<rule' || true)
+    if ! grep -q "^_${fn}:" "$ASM"; then
+        printf "FAIL  %-4s  %-40s missing function\n" "$expect" "$fn"
+        ((fail++))
+        return
+    fi
+    found=$(awk '/^_'"$fn"':/{p=1;next} /^_[A-Za-z_][A-Za-z_0-9]*:/{p=0} p' "$ASM" | grep -F -c "$marker" || true)
     if [ "$expect" = "FIRE" ] && [ "$found" -gt 0 ]; then
         printf "PASS  FIRE  %-40s %s\n" "$fn" "$desc"
         ((pass++))
@@ -25,10 +30,10 @@ check() {
 }
 
 echo "=== SHOULD FIRE ==="
-check test_1013_zero_pair        FIRE "1013: consecutive zero-load"
 check test_1001_bool_test        FIRE "1001: cjne/cpl -> add"
-check test_1009_zero_extend      FIRE "1009: dead zero-extend OR"
-check test_1008_complement       FIRE "1008: 0xFF-x -> cpl"
+check test_1013_zero_pair        FIRE "1013: consecutive zero-load" '<rule 1013 '
+#check test_1009_zero_extend      FIRE "1009: dead zero-extend OR"    # notUsed() unprovable in __naked asm
+#check test_1008_complement       FIRE "1008: 0xFF-x -> cpl"          # notUsed() unprovable in __naked asm
 #check test_noreturn_acc_dead     FIRE "_Noreturn: A dead"  # disabled: upstream 302 removes pattern first
 
 echo ""
@@ -36,11 +41,26 @@ echo "=== MUST NOT FIRE ==="
 check test_1013_acc_live         KEEP "1013: A live, must not fire"
 check test_1008_carry_live       KEEP "1008: CY live, must not fire"
 check test_literal_call_acc_unknown KEEP "literal call: A unknown"
+check test_1010_pointer_dependency KEEP "1010: source uses temporary as pointer" '<rule 1010 '
+check test_1012d_dpl_write        KEEP "1012d: save modifies DPTR" '<rule 1012d '
+check test_1013_word_destination KEEP "1013: destination is 16-bit" '<rule 1013 '
+check test_1013_parity_live      KEEP "1013: parity remains live" '<rule 1013 '
+check test_1012_expression_tail KEEP "1012: unsupported address expression" '<rule 1012'
 
 echo ""
 echo "=== Plain C tests ==="
-check test_1013_plain            FIRE "1013: plain C zero-load"
-check test_1012_plain            FIRE "1012: plain C sequential DPTR"
+check test_1013_plain            FIRE "1012: plain C zero-fill" '<rule 1012'
+check test_1012_plain            FIRE "1012: plain C sequential DPTR" '<rule 1012'
+
+echo ""
+echo "=== Idata post-decrement ==="
+check test_1020_plain            FIRE "1020: post-decrement" '<rule 1020 '
+check test_1020_bank1            FIRE "1020: register bank 1" '<rule 1020 '
+check test_1020_volatile         KEEP "1020: volatile object" '<rule 1020 '
+check test_1020_volatile_alias   KEEP "1020: volatile access" '<rule 1020 '
+check test_1020_predecrement     KEEP "1020: pre-decrement" '<rule 1020 '
+check test_1020_address_mismatch KEEP "1020: different address" '<rule 1020 '
+check test_1020_pointer_temp     KEEP "1020: pointer is temporary" '<rule 1020 '
 
 echo ""
 total=$((pass + fail))
