@@ -270,5 +270,199 @@ void test_1012_expression_tail(void) __naked {
     __endasm;
 }
 
+void test_1021_acc_load(void) __naked {
+    __asm
+    mov acc,@r0
+    mov 0x90,a
+    ret
+    __endasm;
+}
+
+void test_1021_acc_load_bank1(void) __naked __using(1) {
+    __asm
+    mov acc,@r1
+    mov 0x90,a
+    ret
+    __endasm;
+}
+
+void test_1022_reload(void) __naked {
+    __asm
+    mov r0,#_post_volatile
+    mov a,@r0
+    mov r0,#_post_volatile
+    inc a
+    mov @r0,a
+    ret
+    __endasm;
+}
+
+void test_1022_reload_bank1(void) __naked __using(1) {
+    __asm
+    mov r1,#_post_volatile
+    mov a,@r1
+    mov r1,#_post_volatile
+    dec a
+    mov @r1,a
+    ret
+    __endasm;
+}
+
+void test_1022_pointer_alias(void) __naked __using(1) {
+    __asm
+    mov r1,#0x09
+    mov a,@r1
+    mov r1,#0x09
+    inc a
+    mov @r1,a
+    ret
+    __endasm;
+}
+
+void test_1022_plain_volatile(void) {
+    post_volatile++;
+}
+
+void test_1022_acc_cascade(void) __naked {
+    __asm
+    mov r0,#_post_volatile
+    mov acc,@r0
+    mov r0,#_post_volatile
+    inc a
+    mov @r0,a
+    ret
+    __endasm;
+}
+
+void test_1022_other_address(void) __naked {
+    __asm
+    mov r0,#_post_count
+    mov a,@r0
+    mov r0,#_post_volatile
+    mov @r0,a
+    ret
+    __endasm;
+}
+
+void test_1022_other_pointer(void) __naked {
+    __asm
+    mov r0,#_post_count
+    mov a,@r1
+    mov r0,#_post_count
+    mov @r0,a
+    ret
+    __endasm;
+}
+
+void test_1022_store_alias(void) __naked {
+    __asm
+    mov r0,#0x00
+    mov @r0,a
+    mov r0,#0x00
+    mov a,@r0
+    mov 0x90,a
+    ret
+    __endasm;
+}
+
+void test_1022_location(void) __naked {
+    __asm
+    mov r0,#<.
+    mov a,@r0
+    mov r0,#<.
+    mov @r0,a
+    ret
+    __endasm;
+}
+
+void test_1022_label_entry(void) __naked {
+    __asm
+    jb 0x90,00991$
+    mov r0,#_post_count
+    mov a,@r0
+00991$:
+    mov r0,#_post_count
+    mov @r0,a
+    ret
+    __endasm;
+}
+
+void test_1026_and(void) __naked {
+    __asm
+    mov r7,a
+    mov a,#0x04
+    anl a,r7
+    mov 0x90,a
+    mov 0x91,r7
+    ret
+    __endasm;
+}
+
+void test_1026_or_bank1(void) __naked __using(1) {
+    __asm
+    mov r1,a
+    mov a,#0x08
+    orl a,r1
+    mov 0x90,a
+    mov 0x91,r1
+    ret
+    __endasm;
+}
+
+void test_1027_and(void) __naked {
+    __asm
+    mov r7,a
+    mov a,r6
+    anl a,r7
+    mov 0x90,a
+    mov 0x91,r7
+    ret
+    __endasm;
+}
+
+void test_1026_location(void) __naked {
+    __asm
+    mov r7,a
+    mov a,#<.
+    anl a,r7
+    mov 0x90,a
+    mov 0x91,r7
+    ret
+    __endasm;
+}
+
+void test_1026_add(void) __naked {
+    __asm
+    mov r7,a
+    mov a,#0x04
+    add a,r7
+    mov 0x90,a
+    mov 0x91,r7
+    ret
+    __endasm;
+}
+
+void test_1027_pointer(void) __naked {
+    __asm
+    mov r0,a
+    mov a,@r0
+    anl a,r0
+    mov 0x90,a
+    mov 0x91,r0
+    ret
+    __endasm;
+}
+
+void test_1027_psw(void) __naked {
+    __asm
+    mov r7,a
+    mov a,psw
+    anl a,r7
+    mov 0x90,a
+    mov 0x91,r7
+    ret
+    __endasm;
+}
+
 // sentinel
 void test_end(void) __naked { __asm ret __endasm; }

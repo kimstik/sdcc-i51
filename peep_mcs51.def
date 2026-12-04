@@ -535,6 +535,43 @@ replace {
 }
 
 replace {
+	mov	r%1,a
+	mov	a,#%2
+	%9	a,r%1
+} by {
+	;	<rule 1026 immediate commutative forwarding>
+	mov	r%1,a
+	%9	a,#%2
+} if same(%1 '0' '1' '2' '3' '4' '5' '6' '7'), same(%9 'anl' 'orl'), operandOffset('0' %2 %2)
+
+replace {
+	mov	r%1,a
+	mov	a,r%2
+	anl	a,r%1
+} by {
+	;	<rule 1027 register AND forwarding>
+	mov	r%1,a
+	anl	a,r%2
+} if same(%1 '0' '1' '2' '3' '4' '5' '6' '7'), same(%2 '0' '1' '2' '3' '4' '5' '6' '7')
+
+replace {
+	mov	acc,@r%1
+} by {
+	;	<rule 1021 short indirect accumulator load>
+	mov	a,@r%1
+} if same(%1 '0' '1')
+
+replace {
+	mov	r%1,#%2
+	mov	a,@r%1
+	mov	r%1,#%2
+} by {
+	;	<rule 1022 redundant pointer reload>
+	mov	r%1,#%2
+	mov	a,@r%1
+} if same(%1 '0' '1'), operandOffset('0' %2 %2)
+
+replace {
 	mov	r%1,#%2
 	mov	ar%3,@r%1
 	mov	r%1,#%2
