@@ -162,6 +162,8 @@ jobs:
           sdas8051 -plosgff tb/tmp/flags/shift/no-middle-prop.asm
           python3 tb/retrack.py sdcc-test/src/sdcc tb/tmp/flags/retrack
           sdas8051 -plosgff tb/tmp/flags/retrack/retrack.asm
+          sdcc-test/src/sdcc -mmcs51 --model-huge -S -o tb/tmp/flags/labels.asm tb/labels.c
+          sdas8051 -plosgff tb/tmp/flags/labels.asm
 
       - name: Preserve flag diagnostics
         if: always() && matrix.variant != 'baseline' && matrix.suite == 'small'

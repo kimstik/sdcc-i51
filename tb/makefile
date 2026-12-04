@@ -2,9 +2,9 @@ CC = $(SDCC_HOME)/bin/sdcc
 CFLAGS = -mmcs51 --peep-asm --fverbose-asm
 BUILD = tmp
 
-.PHONY: all compile flags cast shift retrack clean
+.PHONY: all compile flags cast shift retrack labels clean
 
-all: $(BUILD)/tests.asm flags cast shift retrack
+all: $(BUILD)/tests.asm flags cast shift retrack labels
 	@bash check.sh $<
 
 compile: $(BUILD)/tests.asm
@@ -25,6 +25,10 @@ shift:
 retrack:
 	python3 retrack.py $(CC) $(BUILD)/retrack
 	$(SDCC_HOME)/bin/sdas8051 -plosgff $(BUILD)/retrack/retrack.asm
+
+labels: | $(BUILD)
+	$(CC) -mmcs51 --model-huge -S -o $(BUILD)/labels.asm labels.c
+	$(SDCC_HOME)/bin/sdas8051 -plosgff $(BUILD)/labels.asm
 
 $(BUILD):
 	mkdir -p $(BUILD)

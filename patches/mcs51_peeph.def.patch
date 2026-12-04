@@ -15,6 +15,10 @@ they are dead.  Add the missing notUsed()/notVolatile() guards.
 	rule 264   - cjne clobbers A
 	rule 271   - ternary rewrite clobbers A
 
+labelRefCountChange() is not a condition: it changes the count as a
+side effect.  The new guards are placed before it, so a rejected match
+cannot leave a referenced label with a zero count.
+
 --- mcs51/peeph.def	2026-07-02 19:21:44.795923900 +0200
 +++ mcs51/peeph.def	2026-07-02 19:22:00.972764900 +0200
 @@ -402,7 +402,7 @@
@@ -85,7 +89,7 @@ they are dead.  Add the missing notUsed()/notVolatile() guards.
  	cjne	%1,%2,%4
  %3:
 -} if labelRefCount(%3 1), labelRefCountChange(%3 -1)
-+} if labelRefCount(%3 1), labelRefCountChange(%3 -1), notUsed('a')
++} if labelRefCount(%3 1), notUsed('a'), labelRefCountChange(%3 -1)
  
  
  replace {
@@ -103,7 +107,7 @@ they are dead.  Add the missing notUsed()/notVolatile() guards.
  	mov	%2,a
  %3:
 -} if operandsNotRelated('a' 'dptr' %2), labelRefCount(%1 1), labelRefCountChange(%3 -1)
-+} if operandsNotRelated('a' 'dptr' %2), labelRefCount(%1 1), labelRefCountChange(%3 -1), notUsed('a')
++} if operandsNotRelated('a' 'dptr' %2), labelRefCount(%1 1), notUsed('a'), labelRefCountChange(%3 -1)
  
  
  // left-shifting 8 bit to 16 bit result
