@@ -1,0 +1,50 @@
+MCS51: specialize the shift by three when the high byte is known zero
+
+Use the existing valinfo only for an in-place GPR pair with a 16-bit
+result. The general range analysis and the other shift forms are
+unchanged. The three wrapped bits form the high byte; XOR removes them
+from the low byte.
+
+--- mcs51/gen.c
++++ mcs51/gen.c
+@@ -10316,6 +10316,32 @@
++  if (shCount == 3 && size == 2 && IS_ITEMP (left) && IS_ITEMP (result) &&
++      IS_INTEGRAL (operandType (left)) && bitsForType (operandType (left)) == 16 &&
++      IS_INTEGRAL (resulttype) && bitsForType (resulttype) == 16 &&
++      !isOperandVolatile (left, false) && !isOperandVolatile (result, false) &&
++      AOP_TYPE (left) == AOP_REG && AOP_TYPE (result) == AOP_REG &&
++      AOP_SIZE (left) == 2 && AOP_SIZE (result) == 2 && sameRegs (AOP (left), AOP (result)) &&
++      AOP (left)->aopu.aop_reg[0] != AOP (left)->aopu.aop_reg[1] &&
++      AOP (left)->aopu.aop_reg[0]->rIdx >= R7_IDX && AOP (left)->aopu.aop_reg[0]->rIdx <= R0_IDX &&
++      AOP (left)->aopu.aop_reg[1]->rIdx >= R7_IDX && AOP (left)->aopu.aop_reg[1]->rIdx <= R0_IDX)
++    {
++      struct valinfo v = getOperandValinfo (ic, left, false);
++      if (!v.anything && !v.nothing && (v.knownbitsmask & 0xff00ull) == 0xff00ull && !(v.knownbits & 0xff00ull))
++        {
++          MOVA (opGet (left, LSB, false, false));
++          AccRol (3);
++          opPut (result, "a", LSB);
++          emitcode ("anl", "a,#!constbyte", 0x07);
++          opPut (result, "a", MSB16);
++          // The wrapped bits form the high byte; remove them from the low byte.
++          emitcode ("xrl", "a,%s", opGet (result, LSB, false, false));
++          opPut (result, "a", LSB);
++          MOVA (opGet (result, MSB16, false, false));
++          goto release;
++        }
++    }
++
+   switch (size)
+     {
+     case 1:
+     case 2:
+     case 4:
+     case 8:
+@@ -10335,6 +10361,7 @@
+       emitcode ("anl", "a,#!constbyte", topbytemask);
+       opPut (result, "a", AOP_SIZE (result) - 1);
+     }
++release:
+   freeAsmop (result, NULL, ic, true);
+   freeAsmop (left, NULL, ic, true);
+ }
