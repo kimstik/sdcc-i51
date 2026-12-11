@@ -1,0 +1,96 @@
+MCS51: avoid dead high stages before a narrowing shift cast
+
+For an adjacent single-use truncating cast, retain only the low result
+bytes of an in-place GPR literal shift. The first discarded input byte
+still supplies bits to the live part; shifts by one or two seed CY from
+that untouched byte on each pass. Other storage and use patterns retain
+the existing lowering. No peephole or new global liveness analysis.
+
+--- mcs51/gen.c
++++ mcs51/gen.c
+@@ -10735,6 +10735,74 @@
+     }
+ }
+ 
++// A single adjacent truncating cast only needs the low part of an in-place GPR shift.
++static bool
++genRightShiftNarrow (operand *left, operand *result, iCode *ic, int shCount)
++{
++  iCode *cast = ic->next;
++  int size = AOP_SIZE (result);
++  int liveSize, i, j, pass;
++
++  if (!cast || cast->op != CAST || !IS_ITEMP (result) || !IS_ITEMP (left) ||
++      !isOperandEqual (IC_RIGHT (cast), result) ||
++      bitVectnBitsOn (OP_USES (result)) != 1 || !bitVectBitValue (OP_USES (result), cast->key) ||
++      !IS_INTEGRAL (operandType (left)) || IS_BITINT (operandType (left)) ||
++      bitsForType (operandType (left)) != size * 8 ||
++      !IS_INTEGRAL (operandType (result)) || IS_BITINT (operandType (result)) ||
++      bitsForType (operandType (result)) != size * 8 ||
++      !IS_INTEGRAL (operandType (IC_RESULT (cast))) || IS_BOOLEAN (operandType (IC_RESULT (cast))) ||
++      IS_BITINT (operandType (IC_RESULT (cast))) ||
++      isOperandVolatile (left, false) || isOperandVolatile (result, false) ||
++      AOP_TYPE (left) != AOP_REG || AOP_TYPE (result) != AOP_REG ||
++      (size != 2 && size != 4) || AOP_SIZE (left) != size || !sameRegs (AOP (left), AOP (result)) ||
++      shCount <= 0 || shCount >= 8)
++    return false;
++
++  liveSize = getSize (operandType (IC_RESULT (cast)));
++  if ((liveSize != 1 && liveSize != 2) || liveSize >= size ||
++      bitsForType (operandType (IC_RESULT (cast))) != liveSize * 8)
++    return false;
++
++  // Avoid the measured size regression for one-byte outputs shifted by two.
++  if (liveSize == 1 && shCount == 2)
++    return false;
++
++  for (i = 0; i < size; i++)
++    {
++      if (AOP (result)->aopu.aop_reg[i]->rIdx < R7_IDX || AOP (result)->aopu.aop_reg[i]->rIdx > R0_IDX)
++        return false;
++      for (j = 0; j < i; j++)
++        if (AOP (result)->aopu.aop_reg[i] == AOP (result)->aopu.aop_reg[j])
++          return false;
++    }
++
++  D (emitcode (";", "genRightShiftNarrow (%d), live %d", shCount, liveSize));
++  if (shCount <= 2)
++    {
++      for (pass = 0; pass < shCount; pass++)
++        {
++          // The untouched next byte supplies CY, not a dead high-stage result.
++          MOVA (opGet (left, liveSize, false, false));
++          emitcode ("mov", "c,acc.%d", pass);
++          for (i = liveSize - 1; i >= 0; i--)
++            {
++              MOVA (opGet (result, i, false, false));
++              emitcode ("rrc", "a");
++              opPut (result, "a", i);
++            }
++        }
++    }
++  else
++    {
++      if (liveSize == 2)
++        shiftR2Left2Result (left, LSB, result, LSB, shCount, 0);
++      else
++        shiftR1Left2Result (left, LSB, result, LSB, shCount, 0);
++      shiftLLeftOrResult (left, liveSize, result, liveSize - 1, 8 - shCount);
++    }
++  return true;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* genRightShiftLiteral - right shifting by known count            */
+ /*-----------------------------------------------------------------*/
+@@ -10762,7 +10830,9 @@
+   /* I suppose that the left size >= result size */
+   wassert ((int)getSize (operandType (left)) >= size);
+ 
+-  if (shCount == 0)
++  if (genRightShiftNarrow (left, result, ic, shCount))
++    ;
++  else if (shCount == 0)
+     {
+       size = getDataSize (result);
+       while (size--)
