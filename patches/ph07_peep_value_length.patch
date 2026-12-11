@@ -1,0 +1,151 @@
+peephole: size bound values and replacement lines by their content
+
+bindVar copied a matched operand into a 256 byte stack buffer.  An
+operand is an assembler name, which may be up to SDCC_NAME_MAX (768)
+long: a static local with a 150 character name in a function with a
+150 character name is 310 bytes and overran the buffer.  replaceRule
+built each line in a fixed 1024 byte buffer from such values.
+
+The value is now allocated with the length of the operand, and the
+replacement line is built in a dbuf.
+
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -3355,46 +3355,38 @@
+ static void
+ bindVar (int key, char **s, hTab ** vtab)
+ {
+-  char vval[MAX_PATTERN_LEN];
+-  char *vvx;
+-  char *vv = vval;
++  const char *start = *s, *end = *s;
++  char *value;
+ 
+-  /* first get the value of the variable */
+-  vvx = *s;
+   /* the value is ended by a ',' or space or newline or null or ) */
+-  while (*vvx &&
+-         *vvx != ',' &&
+-         !ISCHARSPACE (*vvx) &&
+-         *vvx != '\n' &&
+-         *vvx != ':' &&
+-         *vvx != ';' &&
+-         *vvx != ')')
+-    {
+-      char ubb = 0;
+-      /* if we find a '(' then we need to balance it */
+-      if (*vvx == '(')
+-        {
+-          ubb++;
+-          while (ubb)
+-            {
+-              *vv++ = *vvx++;
+-              if (*vvx == '(')
+-                ubb++;
+-              if (*vvx == ')')
+-                ubb--;
+-            }
+-          // include the trailing ')'
+-          *vv++ = *vvx++;
++  while (*end &&
++         *end != ',' &&
++         !ISCHARSPACE (*end) &&
++         *end != '\n' &&
++         *end != ':' &&
++         *end != ';' &&
++         *end != ')')
++    {
++      /* if we find a '(' then we need to balance it, including the trailing ')' */
++      if (*end == '(')
++        {
++          int ubb = 1;
++          while (*++end && ubb)
++            if (*end == '(')
++              ubb++;
++            else if (*end == ')')
++              ubb--;
+         }
+       else
+-        *vv++ = *vvx++;
++        end++;
+     }
+-  *s = vvx;
+-  *vv = '\0';
+-  /* got value */
+-  vvx = traceAlloc (&_G.values, Safe_strdup(vval));
++  *s = (char *) end;
++  /* got value: as long as the operand, however long its name */
++  value = Safe_alloc (end - start + 1);
++  memcpy (value, start, end - start);
++  value = traceAlloc (&_G.values, value);
+ 
+-  hTabAddItem (vtab, key, vvx);
++  hTabAddItem (vtab, key, value);
+ }
+ 
+ /*-----------------------------------------------------------------*/
+@@ -3736,10 +3728,9 @@
+ {
+   lineNode *cl = NULL;
+   lineNode *pl = NULL, *lhead = NULL;
+-  /* a long function name and long variable name can evaluate to
+-     4x max pattern length e.g. "mov dptr,((fie_var>>8)<<8)+fie_var" */
+-  char lb[MAX_PATTERN_LEN*4];
+-  char *lbp;
++  /* a long function name and long variable name make long lines
++     e.g. "mov dptr,((fie_var>>8)<<8)+fie_var" */
++  struct dbuf_s lb;
+   lineNode *comment = NULL;
+ 
+   bool mightBeVolatileAccess = false;
+@@ -3760,11 +3751,12 @@
+   cl = NULL;
+ 
+   /* for all the lines in the replacement pattern do */
++  dbuf_init (&lb, MAX_PATTERN_LEN);
+   for (pl = pr->replace; pl; pl = pl->next)
+     {
+       char *v;
+       char *l;
+-      lbp = lb;
++      dbuf_set_length (&lb, 0);
+ 
+       l = pl->line;
+ 
+@@ -3780,10 +3772,7 @@
+                   l++;
+                   continue;
+                 }
+-              while (*v)
+-                {
+-                  *lbp++ = *v++;
+-                }
++              dbuf_append_str (&lb, v);
+               l++;
+               while (ISCHARDIGIT (*l))
+                 {
+@@ -3791,19 +3780,20 @@
+                 }
+               continue;
+             }
+-          *lbp++ = *l++;
++          dbuf_append_char (&lb, *l++);
+         }
+ 
+-      *lbp = '\0';
+       if (cl)
+-        cl = connectLine (cl, newLineNode (lb));
++        cl = connectLine (cl, newLineNode (dbuf_c_str (&lb)));
+       else
+-        lhead = cl = newLineNode (lb);
++        lhead = cl = newLineNode (dbuf_c_str (&lb));
+       cl->isComment = pl->isComment;
+       cl->isLabel   = pl->isLabel;
+       cl->mightBeVolatileAccess = mightBeVolatileAccess && !cl->isComment;
+     }
+ 
++  dbuf_destroy (&lb);
++
+   /* add the comments if any to the head of list */
+   if (comment)
+     {
