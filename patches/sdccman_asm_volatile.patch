@@ -1,0 +1,70 @@
+Document the volatile qualifier of the __asm__ inline assembler format in
+the SDCC manual (doc/sdccman.lyx, section "Inline Assembler Code"): such a
+block is never passed through the peephole optimizer, even with --peep-asm.
+The compiler change is in asm_volatile.patch.
+
+--- doc/sdccman.lyx
++++ doc/sdccman.lyx
+@@ -34607,6 +34607,62 @@
+  before using this option.
+ \end_layout
+ 
++\begin_layout Standard
++A block in the 
++\family typewriter
++__asm__
++\family default
++ format can be marked with the 
++\family typewriter
++volatile
++\family default
++ qualifier,
++ or its GCC spelling 
++\family typewriter
++__volatile__
++\family default
++.
++ Such a block is never passed through the peephole optimizer,
++ even with -
++\begin_inset ERT
++status collapsed
++
++\begin_layout Plain Layout
++
++\backslash
++/
++\end_layout
++
++\end_inset
++
++-
++\emph on
++peep-asm
++\emph default
++,
++ so code that must stay verbatim can be protected while other blocks are optimized:
++\end_layout
++
++\begin_layout Verse
++
++\family typewriter
++__asm__ volatile (
++\begin_inset Quotes sld
++\end_inset
++
++
++\backslash
++tnop
++\backslash
++n
++\backslash
++tnop
++\begin_inset Quotes srd
++\end_inset
++
++);
++\end_layout
++
+ \begin_layout Subsection
+ Naked Functions
+ \begin_inset CommandInset label

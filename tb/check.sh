@@ -235,6 +235,12 @@ check test_139b_psw                KEEP "139b: PSW read after the mask"         
 check test_139b_parity             KEEP "139b: P read after the mask"                 'Peephole 139b'
 
 echo ""
+echo "=== Volatile inline asm ==="
+check test_asm_volatile_zero_pair KEEP "1013: volatile block not rewritten" '<rule 1013 '
+check test_asm_tail             FIRE "400.a: lcall/ret into plain asm" 'Peephole 400.a'
+check test_asm_volatile_tail    KEEP "400.a: match stops at volatile asm" 'Peephole 400.a'
+
+echo ""
 total=$((pass + fail))
 echo "==============================="
 echo "$pass/$total passed, $fail failed"

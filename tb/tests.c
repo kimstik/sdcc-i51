@@ -1826,5 +1826,34 @@ void test_139b_parity(void) __naked {
     __endasm;
 }
 
+// =====================================================================
+// Volatile inline asm: rules neither rewrite nor extend into the block
+// =====================================================================
+
+// rule 1013 must not fire - same block as test_1013_zero_pair, volatile
+void test_asm_volatile_zero_pair(void) __naked {
+    __asm__ volatile (
+    "mov  r0,#0x00\n"
+    "mov  r1,#0x00\n"
+    "00991$:\n"
+    "mov  0x80,r0\n"
+    "mov  0x81,r1\n"
+    "ret");
+}
+
+void asm_callee(void);
+
+// peephole 400.a - generated lcall + inline ret -> ljmp
+void test_asm_tail(void) {
+    asm_callee();
+    __asm__("ret");
+}
+
+// peephole 400.a must not fire - the ret is volatile asm
+void test_asm_volatile_tail(void) {
+    asm_callee();
+    __asm__ __volatile__ ("ret");
+}
+
 // sentinel
 void test_end(void) __naked { __asm ret __endasm; }
