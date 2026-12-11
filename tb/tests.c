@@ -1218,6 +1218,58 @@ uint8_t test_spill_name_sbit(void) __naked {
     __endasm;
 }
 
+// a register read through its direct address keeps the load
+__sfr __at (0xe0) acc_alias;
+void test_alias_acc(void) __naked {
+    __asm
+    mov  a,#0x05
+    mov  0x90,0xe0
+    ret
+    __endasm;
+}
+
+void test_alias_acc_named(void) __naked {
+    __asm
+    mov  a,#0x05
+    mov  0x90,_acc_alias
+    ret
+    __endasm;
+}
+
+void test_alias_acc_bit(void) __naked {
+    __asm
+    mov  a,#0x05
+    mov  c,0xe0
+    mov  0x90,c
+    ret
+    __endasm;
+}
+
+void test_alias_b(void) __naked {
+    __asm
+    mov  b,#0x05
+    mov  0x90,0xf0
+    ret
+    __endasm;
+}
+
+void test_alias_dpl(void) __naked {
+    __asm
+    mov  dpl,#0x05
+    mov  0x90,0x82
+    ret
+    __endasm;
+}
+
+// in bank 0, address 7 is r7
+void test_alias_r7(void) __naked {
+    __asm
+    mov  r7,#0x05
+    mov  0x90,0x07
+    ret
+    __endasm;
+}
+
 // mask result dead on both edges
 void test_1037b_and(uint8_t x) { if ((bool)(x & 1) && gate) sink(); }
 

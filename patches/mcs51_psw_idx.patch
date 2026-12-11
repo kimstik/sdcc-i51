@@ -4,8 +4,9 @@ Track AC and OV separately from the conservative residual PSW group.
 Resolve explicit PSW byte/bit operands, numeric addresses and known C
 SFR/sbit aliases locally; a renamed symbol (a static local, a parameter
 in memory, a spill location) is found among the operands of the line's
-iCode. Uncertain aliases and unknown instructions read flags without
-claiming a kill. Arithmetic writes AC/OV, MUL/DIV
+iCode. A, B, DPL, DPH and r0..r7 read through such a direct address
+are reads of the register. Uncertain aliases and unknown instructions
+read flags without claiming a kill. Arithmetic writes AC/OV, MUL/DIV
 write OV only, and DA reads AC. Partial residual writes do not kill
 the entire group. Calls keep PSW/AC/OV live, including runtime helpers.
 Keep the operand tables, PORT interface and allocation count unchanged.
@@ -131,7 +132,7 @@ No new peephole rules.
    if (bit_sep = strchr (op, '.'))
      *bit_sep = '\0';
    else if (bit_sep = strchr (op, '['))
-@@ -734,6 +762,81 @@
+@@ -734,6 +762,94 @@
                     NELEM (mcs51operandDataTable),
                     sizeof(mcs51operanddata), mcs51operandCompare);
  
@@ -168,6 +169,19 @@ No new peephole rules.
 +            flag = addr == 0xd7 ? CND_IDX : addr == 0xd6 ? AC_IDX : addr == 0xd2 ? OV_IDX : PSW_IDX;
 +          else if (!bitaddr && addr == 0xd0)
 +            full_psw = true;
++          else
++            {
++              /* a register through its direct address: acc, b, dpl, dph, a bank's rN */
++              unsigned long byte = bitaddr ? addr & 0xf8 : addr;
++              int idx = byte == 0xe0 ? A_IDX : byte == 0xf0 ? B_IDX : byte == 0x82 ? DPL_IDX : byte == 0x83 ? DPH_IDX : -1;
++              if (idx >= 0 && (bitaddr || strchr (optype, 'r')))
++                aln->regsRead = bitVectSetBit (aln->regsRead, idx);
++              if (idx >= 0 && !bitaddr && strchr (optype, 'w'))
++                aln->regsWritten = bitVectSetBit (aln->regsWritten, idx);
++              /* the bank is not known: a read only */
++              if (!bitaddr && addr < 0x20 && strchr (optype, 'r'))
++                aln->regsRead = bitVectSetBit (aln->regsRead, R0_IDX - (addr & 7));
++            }
 +        }
 +      else
 +        uncertain = true;
@@ -213,7 +227,7 @@ No new peephole rules.
    if (opdat && strchr(optype, 'r'))
      {
        if (opdat->regIdx1 == B0_IDX)
-@@ -929,14 +1032,39 @@
+@@ -929,14 +1045,39 @@
  
    if (opdat)
      {

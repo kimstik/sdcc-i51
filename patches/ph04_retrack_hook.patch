@@ -260,7 +260,7 @@ independent pieces.
     or "a" or "r0".."r7".
 --- mcs51/main.c
 +++ mcs51/main.c
-@@ -1266,6 +1266,7 @@
+@@ -1279,6 +1279,7 @@
    _mcs51_getRegName,
    0,
    _mcs51_rtrackUpdate,
