@@ -8,6 +8,7 @@ import sys
 # from its operands by a tab. The preprocessor turns tabs into spaces, so these
 # sources go through --c1mode, which takes preprocessed code on stdin.
 SOURCE = """__xdata unsigned char aa[4], bb[4];
+__sfr __at (0x82) dpl_sfr;
 void external(void);
 void test(void) __naked { __asm
 %s
@@ -29,6 +30,8 @@ CASES = [
     # 11 / 3 leaves A = 3, B = 2; a remainder taken from the quotient would claim B = 0
     ('div remainder', 'mov\ta,#0x0b\nmov\tb,#0x03\ndiv\tab\nmov\tb,#0x00\nmov\t0x90,b', 'mov\tb,#0x00', True),
     ('div by zero', 'mov\ta,#0x07\nmov\tb,#0x00\ndiv\tab\nmov\tb,#0x02\nmov\t0x90,b', 'mov\tb,#0x02', True),
+    # the byte after DPL is DPH
+    ('sfr offset', 'mov\tdph,#0x01\nmov\t(_dpl_sfr + 1),#0x02\nmov\tdph,#0x01\nmov\t0x90,dph', 'mov\tdph,#0x01', True),
 ]
 
 
