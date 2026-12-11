@@ -167,6 +167,78 @@ check test_copy_sfr_other        FIRE "copy: unrelated sfr written"            $
 check test_copy_label_restore    KEEP "copy: DPTR restore at single-entry label" $'\tmov\tdpl,r'
 
 echo ""
+echo "=== Sequential DPTR store with register load ==="
+check test_1012g_reg               FIRE "1012g: register load between stores"         '<rule 1012g '
+check test_1012g_volatile          FIRE "1012g: volatile target, same accesses"       '<rule 1012g '
+check test_1012g_plain             FIRE "1012g: plain C byte split"                   '<rule 1012g '
+check test_1012g_dpl               KEEP "1012g: load writes DPL"                      '<rule 1012g '
+check test_1012g_direct            KEEP "1012g: direct destination may be DPL"        '<rule 1012g '
+check test_1012g_psw               KEEP "1012g: bank switch"                          '<rule 1012g '
+check test_1012g_offset            KEEP "1012g: offset is not one"                    '<rule 1012g '
+check test_1012g_label             KEEP "1012g: alternate entry"                      '<rule 1012g '
+
+echo ""
+echo "=== Single-bit tests ==="
+check test_1037b_and               FIRE "1037b: plain C and"                          '<rule 1037b '
+check test_1037a_or                FIRE "1037a: plain C or"                           '<rule 1037a '
+check test_1037b_return            FIRE "1037b: plain C return"                       '<rule 1037b '
+check test_1037b_using1            FIRE "1037b: plain C register bank 1"              '<rule 1037b '
+check test_1037a_known_bit         FIRE "1037a: A dead on both edges"                 '<rule 1037a '
+check test_1037a_bank1             FIRE "1037a: register bank 1"                      '<rule 1037a '
+check test_1037a_range             FIRE "1037a: forward branch at +127"               '<rule 1037a '
+check test_1037a_prefix            KEEP "1037a: target label resolved exactly"        '<rule 1037'
+check test_1037_spill_and          KEEP "1037: spill bit may alias P"                 '<rule 1037'
+check test_1037_spill_or           KEEP "1037: spill bit may alias P"                 '<rule 1037'
+check test_1037a_target_a          KEEP "1037a: target reads A"                       '<rule 1037'
+check test_1037b_fallthrough_a     KEEP "1037b: fall-through reads A"                 '<rule 1037'
+check test_1037a_parity            KEEP "1037a: target reads P"                       '<rule 1037'
+check test_1037b_psw               KEEP "1037b: fall-through reads PSW"               '<rule 1037'
+check test_1038_select             FIRE "1038: plain C select"                        '<rule 1038 '
+check test_1038_bank1              FIRE "1038: register bank 1"                       '<rule 1038 '
+check test_1038_a_live             KEEP "1038: A read after join"                     '<rule 1038 '
+check test_1038_parity             KEEP "1038: P read after join"                     '<rule 1038 '
+check test_1038_other_entry        KEEP "1038: zero arm has another entry"            '<rule 1038 '
+check test_1038_other_register     KEEP "1038: arms write different registers"        '<rule 1038 '
+
+echo ""
+echo "=== Bounded shifts ==="
+check test_1040a_two               FIRE "1040a: two doublings"                        '<rule 1040a '
+check test_1040a_using1            FIRE "1040a: plain C register bank 1"              '<rule 1040a '
+check test_1040b_one               FIRE "1040b: one doubling"                         '<rule 1040b '
+check test_1040_wide               KEEP "1040a: 0x7f after two doublings"             '<rule 1040a '
+check test_1040_wide               FIRE "1040b: first doubling of 0x7f"               '<rule 1040b '
+check test_1040a_volatile          FIRE "1040a: volatile source read before window"   '<rule 1040a '
+check test_1040_high_mask          KEEP "1040: result written to DPTR"                '<rule 1040'
+check test_1040_low_mask           KEEP "1040: result written to DPTR"                '<rule 1040'
+check test_1040_three              KEEP "1040: three doublings outside scope"         '<rule 1040'
+check test_1040_mask_0x80          KEEP "1040: mask reaches bit 7"                    '<rule 1040'
+check test_1040_symbol_mask        KEEP "1040: symbolic mask"                         '<rule 1040'
+check test_1040_radix              KEEP "1040: numeric parsers disagree"              '<rule 1040'
+check test_1040_same_register      KEEP "1040: high and low coincide"                 '<rule 1040'
+check test_1040_entry              KEEP "1040: alternate entry into shift"            '<rule 1040'
+
+echo ""
+echo "=== Compare and mask through A ==="
+check test_1041a_dead              FIRE "1041a: copy dead on both edges"              '<rule 1041a '
+check test_1041a_bank1             FIRE "1041a: register bank 1"                      '<rule 1041a '
+check test_1041a_live              KEEP "1041a: copy read on both edges"              '<rule 1041a '
+check test_1041a_target            KEEP "1041a: target reads copy"                    '<rule 1041a '
+check test_1041a_fallthrough       KEEP "1041a: fall-through reads copy"              '<rule 1041a '
+check test_1041_changed            KEEP "1041: A changed after copy"                  '<rule 1041'
+check test_1041_entry              KEEP "1041: alternate entry to compare"            '<rule 1041'
+check test_1041_location           KEEP "1041: location-dependent immediate"          '<rule 1041'
+check test_1041_read               KEEP "1041: A reloaded before compare"             '<rule 1041'
+check test_1042a_pair              FIRE "1042a: mask pair"                            '<rule 1042a '
+check test_1042a_bank1             FIRE "1042a: register bank 1"                      '<rule 1042a '
+check test_1042a_alias             KEEP "1042a: same register masked twice"           '<rule 1042a '
+check test_1042a_psw               KEEP "1042a: PSW read between masks"               '<rule 1042a '
+check test_1042a_parity            KEEP "1042a: P read between masks"                 '<rule 1042a '
+check test_1042a_entry             KEEP "1042a: alternate entry to second mask"       '<rule 1042a '
+check test_1042a_bank_change       KEEP "1042a: bank switch before masks"             '<rule 1042a '
+check test_1042a_numeric_alias     KEEP "1042a: numeric register address"             '<rule 1042a '
+check test_1042a_location          KEEP "1042a: location-dependent mask"              '<rule 1042a '
+
+echo ""
 total=$((pass + fail))
 echo "==============================="
 echo "$pass/$total passed, $fail failed"

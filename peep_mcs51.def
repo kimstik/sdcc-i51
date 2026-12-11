@@ -314,6 +314,25 @@ replace tail restart {
 	inc	dptr
 } if operandOffset('1' %1 %2)
 
+// sequential xdata write with a register load before the next address
+// mov dptr / mov a,%3 / movx @dptr,a / mov Rn,%5 / mov dptr -> inc dptr
+// Extends 1012e: the load writes only Rn or B, never DPL/DPH. A direct
+// destination is rejected because it may be DPL, DPH or DPS.
+replace tail restart {
+	mov	dptr,%1
+	mov	a,%3
+	movx	@dptr,a
+	mov	%4,%5
+	mov	dptr,%2
+} by {
+	;	<rule 1012g sequential dptr write+load collapsed to inc>
+	mov	dptr,%1
+	mov	a,%3
+	movx	@dptr,a
+	mov	%4,%5
+	inc	dptr
+} if operandOffset('1' %1 %2), same(%4 'r0' 'r1' 'r2' 'r3' 'r4' 'r5' 'r6' 'r7' 'b')
+
 // ---------------------------------------------------------------------------
 // CANDIDATE RULES (not yet implemented)
 // ---------------------------------------------------------------------------
@@ -700,3 +719,124 @@ replace {
 	mov	a,r%3
 } if same(%1 '0' '1'), same(%3 '2' '3' '4' '5' '6' '7'), notVolatile(%2), notVolatile
 
+// ---------------------------------------------------------------------------
+// Single-bit tests and Boolean selects
+// ---------------------------------------------------------------------------
+
+// The mask result is dead on both edges, so test the bit in place.
+// P is derived from A and reads of P/PSW count as reads of A.
+// The branch ends where jz/jnz ended, so its displacement is unchanged.
+replace {
+	anl	a,#0x01
+	jnz	%1
+} by {
+	;	<rule 1037a single-bit test>
+	jb	acc.0,%1
+} if notUsed('a'), notUsedFrom(%1 'a')
+
+replace {
+	anl	a,#0x01
+	jz	%1
+} by {
+	;	<rule 1037b single-bit test>
+	jnb	acc.0,%1
+} if notUsed('a'), notUsedFrom(%1 'a')
+
+// r = (a & 1) ? 1 : 0 as a diamond is the masked value itself.
+// Both arms leave CY/AC/OV untouched; only A (and thus P) differs at %3.
+replace {
+	jnb	acc.0,%1
+	mov	r%2,#0x01
+	sjmp	%3
+%1:
+	clr	a
+	mov	r%2,a
+%3:
+} by {
+	;	<rule 1038 bit select is the masked value>
+	anl	a,#0x01
+	mov	r%2,a
+%3:
+} if same(%2 '0' '1' '2' '3' '4' '5' '6' '7'), notSame(%1 %3), labelRefCount(%1 1), notUsed('a'), labelRefCountChange(%3 -1)
+
+// ---------------------------------------------------------------------------
+// Bounded shifts: doubling a byte bounded by 0x3f twice (or by 0x7f once)
+// never carries into a zero high byte. The final A, CY, AC, OV and P equal
+// those of the original sequence.
+// ---------------------------------------------------------------------------
+replace {
+	anl	ar%1,#%2
+	clr	a
+	mov	r%3,a
+	mov	a,r%1
+	add	a,r%1
+	mov	r%1,a
+	mov	a,r%3
+	rlc	a
+	mov	r%3,a
+	mov	a,r%1
+	add	a,r%1
+	mov	r%1,a
+	mov	a,r%3
+	rlc	a
+	mov	r%3,a
+} by {
+	;	<rule 1040a bounded shift keeps high byte zero>
+	anl	ar%1,#%2
+	mov	a,r%1
+	add	a,r%1
+	mov	r%1,a
+	add	a,r%1
+	mov	r%1,a
+	clr	a
+	mov	r%3,a
+} if same(%1 '0' '1' '2' '3' '4' '5' '6' '7'), same(%3 '0' '1' '2' '3' '4' '5' '6' '7'), notSame(%1 %3), immdInRange(0 0x3f '+' %2 0 %4), operandOffset('0' %2 %4)
+
+replace {
+	anl	ar%1,#%2
+	clr	a
+	mov	r%3,a
+	mov	a,r%1
+	add	a,r%1
+	mov	r%1,a
+	mov	a,r%3
+	rlc	a
+	mov	r%3,a
+} by {
+	;	<rule 1040b bounded shift keeps high byte zero>
+	anl	ar%1,#%2
+	mov	a,r%1
+	add	a,r%1
+	mov	r%1,a
+	clr	a
+	mov	r%3,a
+} if same(%1 '0' '1' '2' '3' '4' '5' '6' '7'), same(%3 '0' '1' '2' '3' '4' '5' '6' '7'), notSame(%1 %3), immdInRange(0 0x7f '+' %2 0 %4), operandOffset('0' %2 %4)
+
+// ---------------------------------------------------------------------------
+// Compare A instead of a dead copy. CJNE A,#imm sets CY like CJNE Rn,#imm.
+// notUsed starts after CJNE, so the target is checked separately.
+// ---------------------------------------------------------------------------
+replace {
+	mov	r%1,a
+	cjne	r%1,#%2,%3
+} by {
+	;	<rule 1041a compare A instead of dead copy>
+	cjne	a,#%2,%3
+} if same(%1 '0' '1' '2' '3' '4' '5' '6' '7'), operandOffset('0' %2 %2), notUsed(%1), notUsedFrom(%3 %1)
+
+// ---------------------------------------------------------------------------
+// Mask through A and keep the masked register. Nothing in between reads A
+// or PSW, so the intermediate parity is unobservable. The single-register
+// form is handled by 139.a.
+// ---------------------------------------------------------------------------
+replace {
+	mov	r%1,a
+	anl	ar%1,#%2
+	anl	ar%3,#%4
+	mov	a,r%1
+} by {
+	;	<rule 1042a mask through A before another register>
+	anl	a,#%2
+	mov	r%1,a
+	anl	ar%3,#%4
+} if same(%1 '0' '1' '2' '3' '4' '5' '6' '7'), same(%3 '0' '1' '2' '3' '4' '5' '6' '7'), notSame(%1 %3), operandOffset('0' %2 %2), operandOffset('0' %4 %4)

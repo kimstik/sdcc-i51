@@ -1082,5 +1082,827 @@ uint8_t test_copy_label_restore(uint8_t n, uint8_t mode) {
     return 1;
 }
 
+// =====================================================================
+// Sequential DPTR store with a register load in between (1012g)
+// =====================================================================
+
+#include <stdbool.h>
+volatile __xdata uint8_t dbuf[4];
+__xdata uint8_t dout[3];
+
+// register load between two sequential stores
+void test_1012g_reg(void) __naked {
+    __asm
+    mov dptr,#_dout
+    mov a,r7
+    movx @dptr,a
+    mov r6,0x30
+    mov dptr,#(_dout + 0x0001)
+    mov a,r6
+    movx @dptr,a
+    ret
+    __endasm;
+}
+
+// volatile target: no access is added or removed, only the address load
+void test_1012g_volatile(void) __naked {
+    __asm
+    mov dptr,#_dbuf
+    mov a,r7
+    movx @dptr,a
+    mov b,0x30
+    mov dptr,#(_dbuf + 0x0001)
+    mov a,b
+    movx @dptr,a
+    ret
+    __endasm;
+}
+
+// intervening load writes DPL
+void test_1012g_dpl(void) __naked {
+    __asm
+    mov dptr,#_dout
+    mov a,r7
+    movx @dptr,a
+    mov dpl,r6
+    mov dptr,#(_dout + 0x0001)
+    movx @dptr,a
+    ret
+    __endasm;
+}
+
+// intervening load writes DPL by direct address
+void test_1012g_direct(void) __naked {
+    __asm
+    mov dptr,#_dout
+    mov a,r7
+    movx @dptr,a
+    mov 0x82,r6
+    mov dptr,#(_dout + 0x0001)
+    movx @dptr,a
+    ret
+    __endasm;
+}
+
+// intervening load selects another register bank
+void test_1012g_psw(void) __naked {
+    __asm
+    mov dptr,#_dout
+    mov a,r7
+    movx @dptr,a
+    mov psw,#0x08
+    mov dptr,#(_dout + 0x0001)
+    movx @dptr,a
+    ret
+    __endasm;
+}
+
+// next address is two bytes ahead
+void test_1012g_offset(void) __naked {
+    __asm
+    mov dptr,#_dout
+    mov a,r7
+    movx @dptr,a
+    mov r6,0x30
+    mov dptr,#(_dout + 0x0002)
+    movx @dptr,a
+    ret
+    __endasm;
+}
+
+// label between store and next address
+void test_1012g_label(void) __naked {
+    __asm
+    jb 0x90,00801$
+    mov dptr,#_dout
+    mov a,r7
+    movx @dptr,a
+    mov r6,0x30
+00801$:
+    mov dptr,#(_dout + 0x0001)
+    movx @dptr,a
+    ret
+    __endasm;
+}
+
+// plain C: byte split of a parameter between consecutive stores
+void dsink(__xdata uint8_t *p);
+
+void test_1012g_plain(uint8_t b, uint16_t w) {
+    dout[0] = b;
+    dout[1] = w & 0xff;
+    dout[2] = w >> 8;
+    dsink(dout);
+}
+
+// =====================================================================
+// Single-bit tests (1037a/b) and Boolean select (1038)
+// =====================================================================
+
+extern void sink(void);
+uint8_t gate, level;
+
+// spill bits are not resolved and may alias P, so A stays live
+bool test_1037_spill_and(uint8_t x, uint8_t y) { return (x & 1) && y; }
+
+bool test_1037_spill_or(uint8_t x, uint8_t y) { return (x & 1) || y; }
+
+// mask result dead on both edges
+void test_1037b_and(uint8_t x) { if ((bool)(x & 1) && gate) sink(); }
+
+void test_1037a_or(uint8_t x) { if ((bool)(x & 1) || gate) level = 3; }
+
+uint8_t test_1037b_return(uint8_t x) { if ((bool)(x & 1)) return 3; return gate; }
+
+void test_1037b_using1(uint8_t x) __using(1) { if ((bool)(x & 1)) level = 3; else level = 5; }
+
+// tgtx is a referenced label whose name extends the real target tgt, which reads A.
+// The label lookup must resolve tgt exactly, not the first label with that prefix.
+void test_1037a_prefix(void) __naked {
+    __asm
+    mov a,0x92
+    anl a,#0x01
+    jnz tgt
+    jc tgtx
+    ret
+tgtx:
+    mov 0x94,#0
+    ret
+tgt:
+    mov 0x95,a
+    ret
+    __endasm;
+}
+
+__bit flag_bit;
+
+// both edges write an ordinary bit before A is overwritten
+void test_1037a_known_bit(void) __naked {
+    __asm
+    mov a,0x92
+    anl a,#0x01
+    jnz 00369$
+    clr _flag_bit
+    sjmp 00370$
+00369$:
+    setb _flag_bit
+00370$:
+    mov c,_flag_bit
+    clr a
+    rlc a
+    mov 0x93,a
+    ret
+    __endasm;
+}
+
+// A overwritten on both edges, register bank 1
+void test_1037a_bank1(void) __naked __using(1) {
+    __asm
+    mov a,r7
+    anl a,#0x01
+    jnz 00371$
+    mov a,#0x55
+    sjmp 00372$
+00371$:
+    mov a,#0xaa
+00372$:
+    mov 0x93,a
+    ret
+    __endasm;
+}
+
+// branch target reads A
+void test_1037a_target_a(void) __naked {
+    __asm
+    mov a,0x92
+    anl a,#0x01
+    jnz 00373$
+    mov a,#0x55
+    sjmp 00374$
+00373$:
+    mov 0x91,a
+    mov a,#0xaa
+00374$:
+    mov 0x93,a
+    ret
+    __endasm;
+}
+
+// fall-through reads A
+void test_1037b_fallthrough_a(void) __naked {
+    __asm
+    mov a,0x92
+    anl a,#0x01
+    jz 00375$
+    mov 0x91,a
+    mov a,#0x55
+    sjmp 00376$
+00375$:
+    mov a,#0xaa
+00376$:
+    mov 0x93,a
+    ret
+    __endasm;
+}
+
+// branch target reads P
+void test_1037a_parity(void) __naked {
+    __asm
+    mov a,0x92
+    anl a,#0x01
+    jnz 00377$
+    mov a,#0x55
+    sjmp 00378$
+00377$:
+    mov c,p
+    mov 0x90,c
+    mov a,#0xaa
+00378$:
+    mov 0x93,a
+    ret
+    __endasm;
+}
+
+// fall-through reads PSW
+void test_1037b_psw(void) __naked {
+    __asm
+    mov a,0x92
+    anl a,#0x01
+    jz 00379$
+    push psw
+    pop 0x91
+    mov a,#0x55
+    sjmp 00380$
+00379$:
+    mov a,#0xaa
+00380$:
+    mov 0x93,a
+    ret
+    __endasm;
+}
+
+// jnz reaches exactly +127; jb ends where jnz ended, so it still reaches
+void test_1037a_range(void) __naked {
+    __asm
+    mov a,0x92
+    anl a,#0x01
+    jnz 00381$
+    mov 0x30,#0x00
+    mov 0x31,#0x01
+    mov 0x32,#0x02
+    mov 0x33,#0x03
+    mov 0x34,#0x04
+    mov 0x35,#0x05
+    mov 0x36,#0x06
+    mov 0x37,#0x07
+    mov 0x38,#0x08
+    mov 0x39,#0x09
+    mov 0x3a,#0x0a
+    mov 0x3b,#0x0b
+    mov 0x3c,#0x0c
+    mov 0x3d,#0x0d
+    mov 0x3e,#0x0e
+    mov 0x3f,#0x0f
+    mov 0x40,#0x10
+    mov 0x41,#0x11
+    mov 0x42,#0x12
+    mov 0x43,#0x13
+    mov 0x44,#0x14
+    mov 0x45,#0x15
+    mov 0x46,#0x16
+    mov 0x47,#0x17
+    mov 0x48,#0x18
+    mov 0x49,#0x19
+    mov 0x4a,#0x1a
+    mov 0x4b,#0x1b
+    mov 0x4c,#0x1c
+    mov 0x4d,#0x1d
+    mov 0x4e,#0x1e
+    mov 0x4f,#0x1f
+    mov 0x50,#0x20
+    mov 0x51,#0x21
+    mov 0x52,#0x22
+    mov 0x53,#0x23
+    mov 0x54,#0x24
+    mov 0x55,#0x25
+    mov 0x56,#0x26
+    mov 0x57,#0x27
+    mov 0x58,#0x28
+    mov 0x59,#0x29
+    nop
+00381$:
+    mov a,#0xaa
+    mov 0x93,a
+    ret
+    __endasm;
+}
+
+volatile __xdata __at(0xe600) uint8_t out_reg;
+
+// (w & 1) ? 1 : 0 as a diamond
+void test_1038_select(uint16_t w, uint8_t in) {
+    if (in)
+        return;
+    out_reg = (w & 1) ? 1 : 0;
+}
+
+void test_1038_bank1(void) __naked __using(1) {
+    __asm
+    mov a,0x92
+    jnb acc.0,00383$
+    mov r5,#0x01
+    sjmp 00384$
+00383$:
+    clr a
+    mov r5,a
+00384$:
+    mov a,r5
+    mov 0x93,a
+    ret
+    __endasm;
+}
+
+// A read after the join
+void test_1038_a_live(void) __naked {
+    __asm
+    mov a,0x92
+    jnb acc.0,00385$
+    mov r5,#0x01
+    sjmp 00386$
+00385$:
+    clr a
+    mov r5,a
+00386$:
+    mov 0x93,a
+    mov 0x94,r5
+    ret
+    __endasm;
+}
+
+// P read after the join
+void test_1038_parity(void) __naked {
+    __asm
+    mov a,0x92
+    jnb acc.0,00387$
+    mov r5,#0x01
+    sjmp 00388$
+00387$:
+    clr a
+    mov r5,a
+00388$:
+    mov c,p
+    mov 0x90,c
+    mov a,r5
+    mov 0x93,a
+    ret
+    __endasm;
+}
+
+// 00389$ is entered from elsewhere with an arbitrary A
+void test_1038_other_entry(void) __naked {
+    __asm
+    mov a,0x91
+    jz 00389$
+    mov a,0x92
+    jnb acc.0,00389$
+    mov r5,#0x01
+    sjmp 00390$
+00389$:
+    clr a
+    mov r5,a
+00390$:
+    mov a,r5
+    mov 0x93,a
+    ret
+    __endasm;
+}
+
+// arms write different registers
+void test_1038_other_register(void) __naked {
+    __asm
+    mov a,0x92
+    jnb acc.0,00391$
+    mov r5,#0x01
+    sjmp 00392$
+00391$:
+    clr a
+    mov r6,a
+00392$:
+    mov a,r5
+    mov 0x93,a
+    mov 0x94,r6
+    ret
+    __endasm;
+}
+
+// =====================================================================
+// Bounded shifts (1040a/b)
+// =====================================================================
+
+__xdata uint8_t ring4[32][4];
+__xdata uint8_t ring2[128][2];
+__xdata uint8_t ring_wide[128][4];
+__xdata uint16_t count;
+
+// index scaled by 4 after a 0x1f mask
+__xdata uint8_t *test_1040a_two(void) { return ring4[count % 32]; }
+
+__xdata uint8_t *test_1040a_using1(void) __using(1) { return ring4[count % 32]; }
+
+// index scaled by 2 after a 0x7f mask
+__xdata uint8_t *test_1040b_one(void) { return ring2[count % 128]; }
+
+// results leave through DPL/DPH, outside the in-place register shape
+uint16_t test_1040_high_mask(void) { return (count & 0xc0) << 1; }
+
+uint16_t test_1040_low_mask(void) { return (count & 0x7f) << 1; }
+
+uint16_t test_1040_three(void) { return (count & 0x1f) << 3; }
+
+volatile __xdata uint16_t vcount;
+
+// volatile source is read before the window
+__xdata uint8_t *test_1040a_volatile(void) { return ring4[vcount % 32]; }
+
+// 0x7f mask: the second doubling may carry into the high byte
+__xdata uint8_t *test_1040_wide(void) { return ring_wide[count % 128]; }
+
+// mask reaches bit 7
+void test_1040_mask_0x80(void) __naked {
+    __asm
+    anl ar6,#0x80
+    clr a
+    mov r7,a
+    mov a,r6
+    add a,r6
+    mov r6,a
+    mov a,r7
+    rlc a
+    mov r7,a
+    mov 0x93,r6
+    mov 0x94,r7
+    ret
+    __endasm;
+}
+
+// symbolic mask
+void test_1040_symbol_mask(void) __naked {
+    __asm
+    anl ar6,#_count
+    clr a
+    mov r7,a
+    mov a,r6
+    add a,r6
+    mov r6,a
+    mov a,r7
+    rlc a
+    mov r7,a
+    mov 0x93,r6
+    mov 0x94,r7
+    ret
+    __endasm;
+}
+
+// numeric parsers disagree on the radix
+void test_1040_radix(void) __naked {
+    __asm
+    anl ar6,#077
+    clr a
+    mov r7,a
+    mov a,r6
+    add a,r6
+    mov r6,a
+    mov a,r7
+    rlc a
+    mov r7,a
+    mov 0x93,r6
+    mov 0x94,r7
+    ret
+    __endasm;
+}
+
+// high and low byte registers coincide
+void test_1040_same_register(void) __naked {
+    __asm
+    anl ar6,#0x1f
+    clr a
+    mov r6,a
+    mov a,r6
+    add a,r6
+    mov r6,a
+    mov a,r6
+    rlc a
+    mov r6,a
+    mov 0x93,r6
+    ret
+    __endasm;
+}
+
+// 00396$ enters the shift with an unbounded r6
+void test_1040_entry(void) __naked {
+    __asm
+    mov a,0x91
+    jnz 00396$
+    anl ar6,#0x1f
+    clr a
+    mov r7,a
+00396$:
+    mov a,r6
+    add a,r6
+    mov r6,a
+    mov a,r7
+    rlc a
+    mov r7,a
+    mov 0x93,r6
+    mov 0x94,r7
+    ret
+    __endasm;
+}
+
+// =====================================================================
+// Compare and mask through A (1041a/b, 1042a/b)
+// =====================================================================
+
+volatile __xdata uint8_t copy_input, copy_output;
+
+// copy dead on both edges
+void test_1041a_dead(void) __naked {
+    __asm
+    mov r5,a
+    cjne r5,#0xff,01028$
+    mov 0x90,a
+01028$:
+    mov r5,#0x55
+    mov 0x91,r5
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+void test_1041a_bank1(void) __naked __using(1) {
+    __asm
+    mov r5,a
+    cjne r5,#0x7f,01034$
+    mov 0x90,a
+01034$:
+    mov r5,#0x55
+    mov 0x91,r5
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+// copy read on both edges
+void test_1041a_live(void) __naked {
+    __asm
+    mov r5,a
+    cjne r5,#0xff,01026$
+    mov 0x90,r5
+01026$:
+    mov 0x91,r5
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+// branch target reads the copy
+void test_1041a_target(void) __naked {
+    __asm
+    mov r5,a
+    cjne r5,#0xff,01030$
+    mov r5,#0x55
+01030$:
+    mov 0x91,r5
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+// fall-through reads the copy
+void test_1041a_fallthrough(void) __naked {
+    __asm
+    mov r5,a
+    cjne r5,#0xff,01032$
+    mov 0x90,r5
+01032$:
+    mov r5,#0x55
+    mov 0x91,r5
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+// A changes after the copy
+void test_1041_changed(void) __naked {
+    __asm
+    mov r5,a
+    inc a
+    cjne r5,#0xff,01040$
+01040$:
+    mov 0x91,r5
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+// compare has another entry
+void test_1041_entry(void) __naked {
+    __asm
+    sjmp 01043$
+    mov r5,a
+01043$:
+    cjne r5,#0xff,01042$
+01042$:
+    mov 0x91,r5
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+// location-dependent immediate
+void test_1041_location(void) __naked {
+    __asm
+    mov r5,a
+    cjne r5,#<.,01044$
+01044$:
+    mov 0x91,r5
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+// A reloaded from memory before the compare
+void test_1041_read(void) __naked {
+    __asm
+    mov r5,a
+    mov dptr,#_copy_input
+    movx a,@dptr
+    cjne r5,#0xff,01046$
+01046$:
+    mov 0x91,r5
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+// copy masked, another register masked, copy reloaded into A
+void test_1042a_pair(void) __naked {
+    __asm
+    mov r5,a
+    anl ar5,#0x07
+    anl ar6,#0x03
+    mov a,r5
+    mov 0x91,r5
+    mov 0x92,r6
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+void test_1042a_bank1(void) __naked __using(1) {
+    __asm
+    mov r5,a
+    anl ar5,#0x07
+    anl ar6,#0x03
+    mov a,r5
+    mov 0x91,r5
+    mov 0x92,r6
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+// second mask hits the same register
+void test_1042a_alias(void) __naked {
+    __asm
+    mov r5,a
+    anl ar5,#0x07
+    anl ar5,#0x03
+    mov a,r5
+    mov 0x91,r5
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+// PSW read between the masks
+void test_1042a_psw(void) __naked {
+    __asm
+    mov r5,a
+    anl ar5,#0x07
+    mov 0x90,psw
+    anl ar6,#0x03
+    mov a,r5
+    mov 0x91,r5
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+// P read between the masks
+void test_1042a_parity(void) __naked {
+    __asm
+    mov r5,a
+    anl ar5,#0x07
+    mov c,p
+    anl ar6,#0x03
+    mov a,r5
+    mov 0x98,c
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+// second mask has another entry
+void test_1042a_entry(void) __naked {
+    __asm
+    sjmp 01058$
+    mov r5,a
+    anl ar5,#0x07
+01058$:
+    anl ar6,#0x03
+    mov a,r5
+    mov 0x91,r5
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+// register bank switched before the masks
+void test_1042a_bank_change(void) __naked {
+    __asm
+    mov r5,a
+    mov psw,#0x08
+    anl ar5,#0x07
+    anl ar6,#0x03
+    mov a,r5
+    mov 0x91,r5
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+// first mask names the register by numeric address
+void test_1042a_numeric_alias(void) __naked {
+    __asm
+    mov r5,a
+    anl 0x05,#0x07
+    anl ar6,#0x03
+    mov a,r5
+    mov 0x91,r5
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
+// location-dependent mask
+void test_1042a_location(void) __naked {
+    __asm
+    mov r5,a
+    anl ar5,#<.
+    anl ar6,#0x03
+    mov a,r5
+    mov 0x91,r5
+    mov 0x93,a
+    mov 0x94,psw
+    mov 0x95,dpl
+    ret
+    __endasm;
+}
+
 // sentinel
 void test_end(void) __naked { __asm ret __endasm; }
