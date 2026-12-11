@@ -12,9 +12,9 @@ rest of the line when // is seen during the token scan.
 Part of a series splitting a larger mcs51 peephole set into independent
 pieces.
 
---- SDCCpeeph.c	2026-03-11 09:20:48.000000000 +0100
-+++ SDCCpeeph.c	2026-03-12 17:00:00.000000000 +0100
-@@ -2945,6 +2945,9 @@
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -3022,6 +3022,9 @@
       start of a rule */
    while (*bp && strncmp (bp, "replace", 7))
      {

@@ -25,7 +25,7 @@ No new peephole rules.
 +  AC_IDX, OV_IDX,
    END_IDX
  };
-
+ 
 --- mcs51/ralloc.c
 +++ mcs51/ralloc.c
 @@ -79,10 +79,13 @@
@@ -40,7 +40,7 @@ No new peephole rules.
 +  {REG_CND, AC_IDX,  REG_CND, "ac",      "ac",      "0xd0", 6, 1},
 +  {REG_CND, OV_IDX,  REG_CND, "ov",      "ov",      "0xd0", 2, 1},
  };
-
+ 
  static const char* alt_regnames[] = {
 @@ -102,11 +105,14 @@
    NULL, /* B5_IDX */
@@ -56,7 +56,7 @@ No new peephole rules.
 +  NULL, /* AC_IDX */
 +  NULL, /* OV_IDX */
  };
-
+ 
  int mcs51_nRegs = 16;
 --- mcs51/main.c
 +++ mcs51/main.c
@@ -132,7 +132,7 @@ No new peephole rules.
      *bit_sep = '\0';
    else if (bit_sep = strchr (op, '['))
 @@ -734,6 +762,81 @@
-                    sizeof(mcs51operandDataTable)/sizeof(mcs51operanddata),
+                    NELEM (mcs51operandDataTable),
                     sizeof(mcs51operanddata), mcs51operandCompare);
  
 +  int flag = -1;
@@ -257,10 +257,10 @@ No new peephole rules.
    return aln;
 --- mcs51/gen.c
 +++ mcs51/gen.c
-@@ -5429,6 +5429,9 @@
+@@ -5437,6 +5437,9 @@
        regsUsed = bitVectSetBit (regsUsed, CND_IDX);
      }
-
+ 
 +  if (bitVectBitValue (regsUsed, PSW_IDX) || bitVectBitValue (regsUsed, AC_IDX) || bitVectBitValue (regsUsed, OV_IDX))
 +    regsUsed = bitVectSetBit (regsUsed, CND_IDX);
 +
@@ -272,19 +272,19 @@ No new peephole rules.
 @@ -171,9 +171,9 @@
    /* In each mcs51 jumping opcode the label is at the end of the opcode */
    p = strlen (pl->line) - 1 + pl->line;
-
+ 
 -  /* scan backward until ',' or '\t' */
 +  /* scan backward until ',', '\t' or ' ' */
    for (; p > pl->line; p--)
 -    if (*p == ',' || *p == '\t')
 +    if (*p == ',' || *p == '\t' || *p == ' ')
        break;
-
+ 
    /* sanity check */
-@@ -229,12 +229,27 @@
+@@ -230,12 +230,27 @@
    sym_link *ftype;
    bool banked_reg = (rIdx == R0_IDX) || (rIdx == R1_IDX) || (rIdx == R2_IDX);
-
+ 
 +  if (rIdx == PSW_IDX || rIdx == AC_IDX || rIdx == OV_IDX)
 +    return S4O_ABORT;
 +
@@ -310,7 +310,7 @@ No new peephole rules.
    ftype = OP_SYM_TYPE(IC_LEFT(pl->ic));
    if (IS_FUNCPTR (ftype))
      ftype = ftype->next;
-@@ -242,6 +257,8 @@
+@@ -243,6 +258,8 @@
      return S4O_ABORT;
    if (mcs51IsParmInCall (ftype, regs8051[rIdx].name))
      return S4O_ABORT;
@@ -319,10 +319,10 @@ No new peephole rules.
    if (FUNC_CALLEESAVES(ftype))
      return S4O_CONTINUE;
    if (FUNC_ISNAKED(ftype))
-@@ -342,9 +359,17 @@
+@@ -343,8 +360,16 @@
              }
          }
-
+ 
 +      if (!(*pl)->isLabel && (rIdx == CND_IDX || rIdx == PSW_IDX || rIdx == AC_IDX || rIdx == OV_IDX))
 +        {
 +          if (bitVectBitValue (port->peep.getRegsRead ((*pl)), rIdx))
@@ -337,34 +337,33 @@ No new peephole rules.
        if (p)
          {
            /* skip '\t' */
-           p++;
-@@ -353,14 +378,15 @@
+@@ -354,14 +379,15 @@
            if (findPushPop && strstr (p, "sp"))
              return S4O_ABORT;
-
+ 
 -          /* course search */
 -          if (strstr (p, pReg + 1))
+-            {
+-              /* ok, let's have a closer look */
 +          /* Check regsRead unconditionally: handles implicit reads that don't appear
 +             in operand text (jz/jnz read A, lcall/acall read DPL/DPH/B,
 +             addc/subb/rlc read CY, movc/movx read DPL/DPH). */
 +          if (bitVectBitValue (port->peep.getRegsRead ((*pl)), rIdx))
 +            return S4O_RD_OP;
-+
-+          const char *searchName = (pReg[0] == 'a' && pReg[1] == 'r' && isdigit((unsigned char)pReg[2])) ? pReg + 1 : pReg;
-+          if (strstr (p, searchName))
-             {
--              /* ok, let's have a closer look */
--
+ 
 -              /* does opcode read from pReg? */
 -              if (bitVectBitValue (port->peep.getRegsRead ((*pl)), rIdx))
 -                return S4O_RD_OP;
++          const char *searchName = (pReg[0] == 'a' && pReg[1] == 'r' && isdigit((unsigned char)pReg[2])) ? pReg + 1 : pReg;
++          if (strstr (p, searchName))
++            {
                /* does opcode write to pReg? */
                if (bitVectBitValue (port->peep.getRegsWritten ((*pl)), rIdx))
                  return S4O_WR_OP;
-@@ -891,22 +917,26 @@
+@@ -892,22 +918,26 @@
    if (!strcmp (what, "acc"))
      return (mcs51notUsed ("a", endPl, head));
-
+ 
 -  // If we don't know what it is, assume it might be used.
 -  // todo: allow a, and support it in removeDeadMove.
 -  // todo: allow dpl, dph, and support it in removeDeadMove.
@@ -378,15 +377,15 @@ No new peephole rules.
 +  if (!strcmp (what, "psw"))
 +    // return (mcs51notUsed ("c", endPl, head) && mcs51notUsed ("ov", endPl, head));
 +    return FALSE;
-
+ 
    _G.head = head;
 -
    unvisitLines (_G.head);
    cleanLabelRef();
-
+ 
    char pReg[32];
    canonicalizeRegName (pReg, sizeof (pReg), what);
-
+ 
 +  // If we don't know what it is, assume it might be used.
 +  // todo: allow a, and support it in removeDeadMove.
 +  // todo: allow dpl, dph, and support it in removeDeadMove.

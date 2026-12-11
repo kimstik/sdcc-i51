@@ -30,9 +30,9 @@ Implementation:
 Part of a series splitting a larger mcs51 peephole set into
 independent pieces.
 
---- port.h	2026-03-11 09:20:48.000000000 +0100
-+++ port.h	2026-03-12 17:00:00.000000000 +0100
-@@ -357,6 +357,9 @@
+--- port.h
++++ port.h
+@@ -359,6 +359,9 @@
    /** Try to keep track of register contents. */
    bool (*rtrackUpdate)(const char* line);
  
@@ -42,8 +42,8 @@ independent pieces.
    /* list of keywords that are used by this
       target (used by lexer) */
    char **keywords;
---- SDCCpeeph.h	2026-03-11 09:20:48.000000000 +0100
-+++ SDCCpeeph.h	2026-03-12 17:00:00.000000000 +0100
+--- SDCCpeeph.h
++++ SDCCpeeph.h
 @@ -35,6 +35,7 @@
      unsigned int restart:1;
      unsigned int barrier:1;
@@ -52,9 +52,9 @@ independent pieces.
      char *cond;
      hTab *vars;
      struct peepRule *next;
---- SDCCpeeph.c	2026-03-11 09:20:48.000000000 +0100
-+++ SDCCpeeph.c	2026-03-12 17:00:00.000000000 +0100
-@@ -2971,7 +2971,8 @@
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -3064,7 +3064,8 @@
               char *cond,
               int restart,
               int barrier,
@@ -64,7 +64,7 @@ independent pieces.
  {
    peepRule *pr;
  
-@@ -2981,6 +2982,7 @@
+@@ -3074,6 +3075,7 @@
    pr->restart = restart;
    pr->barrier = barrier;
    pr->tail = tail;
@@ -72,7 +72,7 @@ independent pieces.
  
    if (cond && *cond)
      {
-@@ -3079,7 +3081,7 @@
+@@ -3170,7 +3172,7 @@
  static void
  readRules (const char *bp)
  {
@@ -81,7 +81,7 @@ independent pieces.
    char lines[MAX_PATTERN_LEN];
    size_t safetycounter;
    char *lp;
-@@ -3094,6 +3096,7 @@
+@@ -3185,6 +3187,7 @@
    restart = 0;
    barrier = 0;
    tail = 0;
@@ -89,7 +89,7 @@ independent pieces.
  
    /* look for the token "replace" that is the
       start of a rule */
-@@ -3111,14 +3114,14 @@
+@@ -3202,14 +3205,14 @@
    if (!*bp)
      return;
  
@@ -107,7 +107,7 @@ independent pieces.
        return;
      }
  
-@@ -3130,6 +3133,11 @@
+@@ -3221,6 +3224,11 @@
            restart++;
            bp += 7;
          }
@@ -119,7 +119,7 @@ independent pieces.
        else if (!strncmp (bp, "tail", 4))
          {
            tail = 1;
-@@ -3199,7 +3207,7 @@
+@@ -3290,7 +3298,7 @@
          }
        *lp = '\0';
  
@@ -128,7 +128,7 @@ independent pieces.
      }
    else
      {
-@@ -3227,7 +3235,7 @@
+@@ -3318,7 +3326,7 @@
            fprintf (stderr, "%s\nexpected '} if ...'\n", strbuff);
            return;
          }
@@ -137,7 +137,7 @@ independent pieces.
      }
    goto top;
  
-@@ -4001,6 +4009,10 @@
+@@ -4099,6 +4107,10 @@
    else
      replaceRule (spl, mtail, pr);
  
@@ -148,8 +148,8 @@ independent pieces.
    /* if restart rule type then
       start at the top again */
    if (pr->restart)
---- mcs51/rtrack.h	2026-03-11 09:20:48.000000000 +0100
-+++ mcs51/rtrack.h	2026-03-12 17:00:00.000000000 +0100
+--- mcs51/rtrack.h
++++ mcs51/rtrack.h
 @@ -19,6 +19,7 @@
  -------------------------------------------------------------------------*/
  
@@ -158,8 +158,8 @@ independent pieces.
  
  char * rtrackGetLit(const char *x);
  
---- mcs51/rtrack.c	2026-03-11 09:20:48.000000000 +0100
-+++ mcs51/rtrack.c	2026-03-12 17:00:00.000000000 +0100
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
 @@ -943,6 +943,97 @@
  }
  
@@ -258,9 +258,9 @@ independent pieces.
  /* expects f.e. "#0x01" and returns either "#0x01"
     if the value is not known to be within registers
     or "a" or "r0".."r7".
---- mcs51/main.c	2026-03-11 09:20:48.000000000 +0100
-+++ mcs51/main.c	2026-03-12 17:00:00.000000000 +0100
-@@ -1085,6 +1085,7 @@
+--- mcs51/main.c
++++ mcs51/main.c
+@@ -1266,6 +1266,7 @@
    _mcs51_getRegName,
    0,
    _mcs51_rtrackUpdate,
@@ -268,9 +268,9 @@ independent pieces.
    _mcs51_keywords,
    _mcs51_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
---- ds390/main.c	2026-03-11 09:20:48.000000000 +0100
-+++ ds390/main.c	2026-03-12 17:00:00.000000000 +0100
-@@ -1257,6 +1257,7 @@
+--- ds390/main.c
++++ ds390/main.c
+@@ -1291,6 +1291,7 @@
    _ds390_getRegName,
    0,
    NULL,
@@ -278,7 +278,7 @@ independent pieces.
    _ds390_keywords,
    _ds390_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -1610,6 +1611,7 @@
+@@ -1644,6 +1645,7 @@
    _ds390_getRegName,
    0,
    NULL,
@@ -286,7 +286,7 @@ independent pieces.
    _tininative_keywords,
    _tininative_genAssemblerStart,
    _tininative_genAssemblerEnd,
-@@ -1870,6 +1872,7 @@
+@@ -1902,6 +1904,7 @@
    _ds390_getRegName,
    0,
    NULL,
@@ -294,9 +294,9 @@ independent pieces.
    _ds390_keywords,
    _ds390_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
---- f8/main.c	2026-03-11 09:20:48.000000000 +0100
-+++ f8/main.c	2026-03-12 17:00:00.000000000 +0100
-@@ -532,6 +532,7 @@
+--- f8/main.c
++++ f8/main.c
+@@ -541,6 +541,7 @@
    f8_getRegName,
    0,
    NULL,
@@ -304,7 +304,7 @@ independent pieces.
    f8_keywords,
    f8_genAssemblerStart,
    f8_genAssemblerEnd,
-@@ -703,6 +704,7 @@
+@@ -710,6 +711,7 @@
    f8_getRegName,
    0,
    NULL,
@@ -312,8 +312,8 @@ independent pieces.
    f8_keywords,
    f8_genAssemblerStart,
    f8_genAssemblerEnd,
---- hc08/port_hc08.c	2026-03-11 09:20:48.000000000 +0100
-+++ hc08/port_hc08.c	2026-03-12 17:00:00.000000000 +0100
+--- hc08/port_hc08.c
++++ hc08/port_hc08.c
 @@ -175,6 +175,7 @@
    hc08_getRegName,              /* Returns the register name of a symbol */
    NULL,                         /* getRegByName */
@@ -322,8 +322,8 @@ independent pieces.
    hc08_keywords,                /* list of keywords that are used by this target */
    hc08_genAssemblerStart,       /* genAssemblerStart */
    hc08_genAssemblerEnd,         /* genAssemblerEnd */
---- hc08/port_s08.c	2026-03-11 09:20:48.000000000 +0100
-+++ hc08/port_s08.c	2026-03-12 17:00:00.000000000 +0100
+--- hc08/port_s08.c
++++ hc08/port_s08.c
 @@ -175,6 +175,7 @@
    hc08_getRegName,              /* Returns the register name of a symbol */
    NULL,                         /* getRegByName */
@@ -332,8 +332,8 @@ independent pieces.
    hc08_keywords,                /* list of keywords that are used by this target */
    hc08_genAssemblerStart,       /* genAssemblerStart */
    hc08_genAssemblerEnd,         /* genAssemblerEnd */
---- mos6502/port_mos6502.c	2026-03-11 09:20:48.000000000 +0100
-+++ mos6502/port_mos6502.c	2026-03-12 17:00:00.000000000 +0100
+--- mos6502/port_mos6502.c
++++ mos6502/port_mos6502.c
 @@ -195,6 +195,7 @@
      m6502_getRegName,           /* Returns the register name of a symbol */
      NULL,                       /* getRegByName */
@@ -342,8 +342,8 @@ independent pieces.
      m6502_keywords,             /* list of keywords that are used by this target */
      _genAssemblerStart,         /* genAssemblerStart */
      m6502_genAssemblerEnd,      /* genAssemblerEnd */
---- mos6502/port_mos65c02.c	2026-03-11 09:20:48.000000000 +0100
-+++ mos6502/port_mos65c02.c	2026-03-12 17:00:00.000000000 +0100
+--- mos6502/port_mos65c02.c
++++ mos6502/port_mos65c02.c
 @@ -195,6 +195,7 @@
      m6502_getRegName,           /* Returns the register name of a symbol */
      NULL,                       /* getRegByName */
@@ -352,8 +352,8 @@ independent pieces.
      m6502_keywords,             /* list of keywords that are used by this target */
      _genAssemblerStart,         /* genAssemblerStart */
      m6502_genAssemblerEnd,      /* genAssemblerEnd */
---- mos6502/port_huc6280.c	2026-03-11 09:20:48.000000000 +0100
-+++ mos6502/port_huc6280.c	2026-03-12 17:00:00.000000000 +0100
+--- mos6502/port_huc6280.c
++++ mos6502/port_huc6280.c
 @@ -195,6 +195,7 @@
      m6502_getRegName,           /* Returns the register name of a symbol */
      NULL,                       /* getRegByName */
@@ -362,8 +362,8 @@ independent pieces.
      m6502_keywords,             /* list of keywords that are used by this target */
      _genAssemblerStart,         /* genAssemblerStart */
      m6502_genAssemblerEnd,      /* genAssemblerEnd */
---- pdk/main.c	2026-03-11 09:20:48.000000000 +0100
-+++ pdk/main.c	2026-03-12 17:00:00.000000000 +0100
+--- pdk/main.c
++++ pdk/main.c
 @@ -392,6 +392,7 @@
    pdk_getRegName,
    0,
@@ -372,7 +372,7 @@ independent pieces.
    pdk_keywords,
    pdk_genAssemblerStart,
    pdk_genAssemblerEnd,
-@@ -564,6 +565,7 @@
+@@ -562,6 +563,7 @@
    pdk_getRegName,
    0,
    0,
@@ -380,7 +380,7 @@ independent pieces.
    pdk_keywords,
    pdk_genAssemblerStart,
    pdk_genAssemblerEnd,
-@@ -736,6 +738,7 @@
+@@ -732,6 +734,7 @@
    pdk_getRegName,
    0,
    0,
@@ -388,9 +388,9 @@ independent pieces.
    pdk_keywords,
    pdk_genAssemblerStart,
    pdk_genAssemblerEnd,
---- pic14/main.c	2026-03-11 09:20:48.000000000 +0100
-+++ pic14/main.c	2026-03-12 17:00:00.000000000 +0100
-@@ -453,6 +453,7 @@
+--- pic14/main.c
++++ pic14/main.c
+@@ -492,6 +492,7 @@
    _pic14_getRegName,
    0,
    NULL,
@@ -398,9 +398,9 @@ independent pieces.
    _pic14_keywords,
    _pic14_genAssemblerStart,
    NULL,         /* no genAssemblerEnd */
---- pic16/main.c	2026-03-11 09:20:48.000000000 +0100
-+++ pic16/main.c	2026-03-12 17:00:00.000000000 +0100
-@@ -1400,6 +1400,7 @@
+--- pic16/main.c
++++ pic16/main.c
+@@ -1392,6 +1392,7 @@
    _pic16_getRegName,
    0,
    NULL,
@@ -408,9 +408,9 @@ independent pieces.
    _pic16_keywords,
    _pic16_genAssemblerStart,
    NULL,             /* no genAssemblerEnd */
---- stm8/main.c	2026-03-11 09:20:48.000000000 +0100
-+++ stm8/main.c	2026-03-12 17:00:00.000000000 +0100
-@@ -589,6 +589,7 @@
+--- stm8/main.c
++++ stm8/main.c
+@@ -590,6 +590,7 @@
    stm8_getRegName,
    0,
    NULL,
@@ -418,9 +418,9 @@ independent pieces.
    stm8_keywords,
    NULL,
    stm8_genAssemblerEnd,
---- z80/main.c	2026-03-11 09:20:48.000000000 +0100
-+++ z80/main.c	2026-03-12 17:00:00.000000000 +0100
-@@ -1398,6 +1398,7 @@
+--- z80/main.c
++++ z80/main.c
+@@ -1424,6 +1424,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -428,7 +428,7 @@ independent pieces.
    _keywords,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -1535,6 +1536,7 @@
+@@ -1561,6 +1562,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -436,7 +436,7 @@ independent pieces.
    _keywords,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -1672,6 +1674,7 @@
+@@ -1698,6 +1700,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -444,7 +444,7 @@ independent pieces.
    _keywords,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -1808,6 +1811,7 @@
+@@ -1834,6 +1837,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -452,7 +452,7 @@ independent pieces.
    _keywordsrab,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -1945,6 +1949,7 @@
+@@ -1971,6 +1975,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -460,7 +460,7 @@ independent pieces.
    _keywordsrab,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -2082,6 +2087,7 @@
+@@ -2108,6 +2113,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -468,7 +468,7 @@ independent pieces.
    _keywordsrab,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -2219,6 +2225,7 @@
+@@ -2245,6 +2251,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -476,7 +476,7 @@ independent pieces.
    _keywordsrab,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -2356,6 +2363,7 @@
+@@ -2382,6 +2389,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -484,7 +484,7 @@ independent pieces.
    _keywordsrab,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -2493,6 +2501,7 @@
+@@ -2519,6 +2527,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -492,7 +492,7 @@ independent pieces.
    _keywordsrab,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -2632,6 +2641,7 @@
+@@ -2658,6 +2667,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -500,7 +500,7 @@ independent pieces.
    _keywordsgb,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -2769,6 +2779,7 @@
+@@ -2795,6 +2805,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -508,7 +508,7 @@ independent pieces.
    _keywordstlcs90,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -2906,6 +2917,7 @@
+@@ -2932,6 +2943,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -516,7 +516,7 @@ independent pieces.
    _keywordsez80,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -3043,6 +3055,7 @@
+@@ -3069,6 +3081,7 @@
    _getRegName,
    _getRegByName,
    NULL,

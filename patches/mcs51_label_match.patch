@@ -19,7 +19,7 @@ the colon.
          {
            return cpl;
          }
-@@ -1023,7 +1024,7 @@
+@@ -919,7 +920,7 @@
  mcs51notUsedFrom (const char *what, const char *label, lineNode *head)
  {
    for (lineNode *cpl = head; cpl; cpl = cpl->next)

@@ -17,9 +17,9 @@ whose FUNC_REGBANK is non-zero.
 	Also emit W_FIXED_REGBANK_USING when --fixed-regbank is combined
 	with any function that uses a non-default register bank.
 
---- SDCCglobl.h	2026-03-11 09:20:48.000000000 +0100
-+++ SDCCglobl.h	2026-03-12 17:00:00.000000000 +0100
-@@ -288,6 +288,7 @@
+--- SDCCglobl.h
++++ SDCCglobl.h
+@@ -291,6 +291,7 @@
      int tini_libid;             /* library ID for TINI */
      int protect_sp_update;      /* DS390 - will disable interrupts during ESP:SP updates */
      int parms_in_bank1;         /* DS390 - use reg bank1 to pass parameters */
@@ -27,9 +27,9 @@ whose FUNC_REGBANK is non-zero.
      int stack_size;             /* MCS51/DS390 - Tells the linker to allocate this space for stack */
      int acall_ajmp;             /* MCS51 - Use acall/ajmp instead of lcall/ljmp */
      int no_ret_without_call;    /* MCS51 - Do not use ret independent of acall/lcall */
---- SDCCmain.c	2026-03-11 09:20:48.000000000 +0100
-+++ SDCCmain.c	2026-03-12 17:00:00.000000000 +0100
-@@ -223,6 +223,7 @@
+--- SDCCmain.c
++++ SDCCmain.c
+@@ -230,6 +230,7 @@
    {0,   OPTION_OPT_CODE_SIZE, NULL, "Optimize for code size rather than speed"},
    {0,   OPTION_MAX_ALLOCS_PER_NODE, &options.max_allocs_per_node, "Maximum number of register assignments considered at each node of the tree decomposition", CLAT_INTEGER},
    {0,   "--no-reg-params", &options.noRegParams, "On some ports, disable passing some parameters in registers"},
@@ -37,29 +37,29 @@ whose FUNC_REGBANK is non-zero.
    {0,   "--nostdlibcall", &optimize.noStdLibCall, "Disable optimization of calls to standard library"},
    {0,   "--nooverlay", &options.noOverlay, "Disable overlaying leaf function auto variables"},
    {0,   OPTION_NO_PURITY, NULL, "Disable optimizations of pure functions"},
---- SDCCerr.h	2026-03-11 09:20:48.000000000 +0100
-+++ SDCCerr.h	2026-03-12 17:00:00.000000000 +0100
-@@ -407,6 +407,7 @@
-   E_SIZEOF_FUNCTION            = 376, // sizeof applied to a function type
-   E_CONSTEXPR_INTEGER          = 377, // constexpr integer requires integer constant expression
-   W_NULL_TO_NONOPTIONAL        = 378, // null pointer constant converted to a pointer whose referenced type is not '_Optional'-qualified
-+  W_FIXED_REGBANK_USING         = 379, // --fixed-regbank active but function uses a non-default register bank (__using)
+--- SDCCerr.h
++++ SDCCerr.h
+@@ -410,6 +410,7 @@
  
+   E_ARRAY_INCOMPLETE_ELEMENT    = 379, // array element has incomplete type
+   E_ARRAY_FUNCTION_ELEMENT      = 380, // array element has function type
++  W_FIXED_REGBANK_USING         = 381, // --fixed-regbank active but function uses a non-default register bank (__using)
    // If you get a merge conflict here, some #pragma disable_warning in support/valdiag and support/regression will likely need to be adapted to the resolution. Check there!
  
---- SDCCerr.c	2026-03-11 09:20:48.000000000 +0100
-+++ SDCCerr.c	2026-03-12 17:00:00.000000000 +0100
-@@ -821,6 +821,8 @@
-      "initialiser for constexpr integer object is not an integer constant expression", 0},
-   {W_NULL_TO_NONOPTIONAL, ERROR_LEVEL_WARNING,
-      "null pointer constant converted to a pointer whose referenced type is not '_Optional'-qualified", 1},
+   // don't touch this!
+--- SDCCerr.c
++++ SDCCerr.c
+@@ -823,6 +823,8 @@
+      "array '%s' has an incomplete element type", 0},
+   {E_ARRAY_FUNCTION_ELEMENT, ERROR_LEVEL_ERROR,
+      "array '%s' has a function element type", 0},
 +  {W_FIXED_REGBANK_USING, ERROR_LEVEL_WARNING,
 +     "--fixed-regbank is active but function '%s' uses a non-default register bank (__using); this combination can corrupt registers", 0},
  };
  
  /* -------------------------------------------------------------------------------
---- mcs51/gen.c	2026-03-11 09:20:48.000000000 +0100
-+++ mcs51/gen.c	2026-03-12 17:00:00.000000000 +0100
+--- mcs51/gen.c
++++ mcs51/gen.c
 @@ -3617,7 +3617,8 @@
        if (newBank >= 0)
          {
@@ -78,7 +78,7 @@ whose FUNC_REGBANK is non-zero.
 +          if (!options.fixedRegbank || newBank)
 +            emitcode ("mov", "psw,#!constbyte", (unsigned)(newBank << 3) & 0x00ffu);
          }
-
+ 
        if (bank >= 0)
 @@ -4603,6 +4605,11 @@
    char *freereg = NULL;
@@ -92,7 +92,7 @@ whose FUNC_REGBANK is non-zero.
    /* create the function header */
    emitcode (";", "-----------------------------------------");
    emitcode (";", " function %s", sym->name);
-@@ -4683,8 +4690,9 @@
+@@ -4683,7 +4690,8 @@
                if (!switchedPSW)
                  {
                    emitpush ("psw");
@@ -101,5 +101,4 @@ whose FUNC_REGBANK is non-zero.
 +                    emitcode ("mov", "psw,#!constbyte", (FUNC_REGBANK (ftype) << 3) & 0x00ffu);
                  }
                switchedPSW = true;
-
-               /* if any registers used */
+ 

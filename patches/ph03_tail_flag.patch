@@ -30,8 +30,8 @@ Implementation:
 Part of a series splitting a larger mcs51 peephole set into
 independent pieces.
 
---- SDCCpeeph.h	2026-03-11 09:20:48.000000000 +0100
-+++ SDCCpeeph.h	2026-03-12 17:00:00.000000000 +0100
+--- SDCCpeeph.h
++++ SDCCpeeph.h
 @@ -34,6 +34,7 @@
      lineNode *replace;
      unsigned int restart:1;
@@ -40,9 +40,9 @@ independent pieces.
      char *cond;
      hTab *vars;
      struct peepRule *next;
---- SDCCpeeph.c	2026-03-11 09:20:48.000000000 +0100
-+++ SDCCpeeph.c	2026-03-12 17:00:00.000000000 +0100
-@@ -2970,7 +2970,8 @@
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -3063,7 +3063,8 @@
               lineNode * replace,
               char *cond,
               int restart,
@@ -52,7 +52,7 @@ independent pieces.
  {
    peepRule *pr;
  
-@@ -2979,6 +2980,7 @@
+@@ -3072,6 +3073,7 @@
    pr->replace = replace;
    pr->restart = restart;
    pr->barrier = barrier;
@@ -60,7 +60,7 @@ independent pieces.
  
    if (cond && *cond)
      {
-@@ -3077,7 +3079,7 @@
+@@ -3168,7 +3170,7 @@
  static void
  readRules (const char *bp)
  {
@@ -69,7 +69,7 @@ independent pieces.
    char lines[MAX_PATTERN_LEN];
    size_t safetycounter;
    char *lp;
-@@ -3091,6 +3093,7 @@
+@@ -3182,6 +3184,7 @@
  top:
    restart = 0;
    barrier = 0;
@@ -77,7 +77,7 @@ independent pieces.
  
    /* look for the token "replace" that is the
       start of a rule */
-@@ -3108,29 +3111,42 @@
+@@ -3199,29 +3202,42 @@
    if (!*bp)
      return;
  
@@ -133,7 +133,7 @@ independent pieces.
    /* skip thru all the blank space */
    SKIP_SPACE (bp, "unexpected end of rule\n");
  
-@@ -3183,7 +3199,7 @@
+@@ -3274,7 +3290,7 @@
          }
        *lp = '\0';
  
@@ -142,7 +142,7 @@ independent pieces.
      }
    else
      {
-@@ -3211,7 +3227,7 @@
+@@ -3302,7 +3318,7 @@
            fprintf (stderr, "%s\nexpected '} if ...'\n", strbuff);
            return;
          }
@@ -151,7 +151,7 @@ independent pieces.
      }
    goto top;
  
-@@ -3967,6 +3983,41 @@
+@@ -4065,6 +4081,41 @@
  */
  
  /*-----------------------------------------------------------------*/
@@ -193,7 +193,7 @@ independent pieces.
  /* peepHole - matches & substitutes rules                          */
  /*-----------------------------------------------------------------*/
  void
-@@ -3975,6 +4026,7 @@
+@@ -4073,6 +4124,7 @@
    lineNode *spl;
    peepRule *pr;
    lineNode *mtail = NULL;
@@ -201,7 +201,7 @@ independent pieces.
    bool restart, replaced;
    unsigned long rule_application_counter = 0ul;
  
-@@ -3996,6 +4048,8 @@
+@@ -4098,6 +4150,8 @@
            if (restart && pr->barrier)
              break;
  
@@ -210,7 +210,7 @@ independent pieces.
            for (spl = *pls; spl; spl = replaced ? spl : spl->next)
              {
                replaced = false;
-@@ -4023,25 +4077,19 @@
+@@ -4125,25 +4179,19 @@
                /* if it matches */
                if (matchRule (spl, &mtail, pr, *pls))
                  {
@@ -245,7 +245,7 @@ independent pieces.
                      }
                  }
  
-@@ -4054,6 +4102,12 @@
+@@ -4156,6 +4204,12 @@
  
                freeTrace (&_G.values);
              }

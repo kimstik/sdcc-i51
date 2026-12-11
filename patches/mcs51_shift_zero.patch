@@ -7,7 +7,10 @@ from the low byte.
 
 --- mcs51/gen.c
 +++ mcs51/gen.c
-@@ -10316,6 +10316,32 @@
+@@ -10324,6 +10324,32 @@
+   emitcode ("; shift left ", "result %d, left %d", size, AOP_SIZE (left));
+ #endif
+ 
 +  if (shCount == 3 && size == 2 && IS_ITEMP (left) && IS_ITEMP (result) &&
 +      IS_INTEGRAL (operandType (left)) && bitsForType (operandType (left)) == 16 &&
 +      IS_INTEGRAL (resulttype) && bitsForType (resulttype) == 16 &&
@@ -37,10 +40,7 @@ from the low byte.
    switch (size)
      {
      case 1:
-     case 2:
-     case 4:
-     case 8:
-@@ -10335,6 +10361,7 @@
+@@ -10343,6 +10369,7 @@
        emitcode ("anl", "a,#!constbyte", topbytemask);
        opPut (result, "a", AOP_SIZE (result) - 1);
      }

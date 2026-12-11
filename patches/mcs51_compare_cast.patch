@@ -13,7 +13,10 @@ cross blocks.
 
 --- mcs51/ralloc.c
 +++ mcs51/ralloc.c
-@@ -3261,3 +3261,52 @@
+@@ -3260,6 +3260,55 @@
+           sym_link *fromType = operandType (IC_RIGHT (ic));
+           sym_link *toType = operandType (IC_LEFT (ic));
+ 
 +          // Move the only use of the bit-preserving unsigned CAST into the adjacent compare.
 +          iCode *use = ic->next;
 +          if (ic->prev && use && use->seq >= ebp->fSeq && use->seq <= ebp->lSeq &&

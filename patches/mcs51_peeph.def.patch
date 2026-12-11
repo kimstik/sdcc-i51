@@ -19,9 +19,9 @@ labelRefCountChange() is not a condition: it changes the count as a
 side effect.  The new guards are placed before it, so a rejected match
 cannot leave a referenced label with a zero count.
 
---- mcs51/peeph.def	2026-07-02 19:21:44.795923900 +0200
-+++ mcs51/peeph.def	2026-07-02 19:22:00.972764900 +0200
-@@ -402,7 +402,7 @@
+--- mcs51/peeph.def
++++ mcs51/peeph.def
+@@ -478,7 +478,7 @@
  	cjne	%1,%2,%3
  	setb	%4
  %3:
@@ -30,7 +30,7 @@ cannot leave a referenced label with a zero count.
  
  replace {
  	clr	a
-@@ -1004,7 +1004,7 @@
+@@ -1129,7 +1129,7 @@
  } by {
  	;	Peephole 143.a	converted rlc to rl
  	rl	a
@@ -39,7 +39,7 @@ cannot leave a referenced label with a zero count.
  
  replace {
  	rrc	a
-@@ -1012,7 +1012,7 @@
+@@ -1137,7 +1137,7 @@
  } by {
  	;	Peephole 143.b	converted rrc to rr
  	rr	a
@@ -48,7 +48,7 @@ cannot leave a referenced label with a zero count.
  
  replace {
  	clr	c
-@@ -1264,7 +1264,7 @@
+@@ -1389,7 +1389,7 @@
  } by {
  	;	Peephole 167	removed redundant bit moves (c not set to %1)
  	cpl	%1
@@ -57,7 +57,7 @@ cannot leave a referenced label with a zero count.
  
  replace {
  	jnb	%1,%2
-@@ -1356,7 +1356,7 @@
+@@ -1481,7 +1481,7 @@
  	mov	r%1,%2
  	;	Peephole 174.a	optimized decrement (acc not set to %2, flags undefined)
  	dec	%2
@@ -66,7 +66,7 @@ cannot leave a referenced label with a zero count.
  
  replace {
  	mov	r%1,%2
-@@ -1367,7 +1367,7 @@
+@@ -1492,7 +1492,7 @@
  	mov	r%1,%2
  	;	Peephole 174.b	optimized increment (acc not set to %2, flags undefined)
  	inc	%2
@@ -75,7 +75,7 @@ cannot leave a referenced label with a zero count.
  
  replace {
  	mov	%1,@r%2
-@@ -4006,7 +4006,7 @@
+@@ -4131,7 +4131,7 @@
  } by {
  	;	Peephole 253.b	optimized decrement with compare
  	djnz	%1,%2
@@ -84,7 +84,7 @@ cannot leave a referenced label with a zero count.
  
  
  // applies to f.e. funptrs.c
-@@ -4912,7 +4912,7 @@
+@@ -5044,7 +5044,7 @@
  	;	Peephole 264	jump optimization (acc not set)
  	cjne	%1,%2,%4
  %3:
@@ -93,7 +93,7 @@ cannot leave a referenced label with a zero count.
  
  
  replace {
-@@ -4922,7 +4922,7 @@
+@@ -5054,7 +5054,7 @@
  	;	Peephole 265	optimized mov/cpl sequence (carry differs)
  	cpl	c
  	mov	%1,c
@@ -102,7 +102,7 @@ cannot leave a referenced label with a zero count.
  
  replace {
  	mov	%1,c
-@@ -5009,7 +5009,7 @@
+@@ -5151,7 +5151,7 @@
  %1:
  	mov	%2,a
  %3:

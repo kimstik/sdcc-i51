@@ -16,9 +16,9 @@ Document three new mcs51 peephole optimizer features in the SDCC manual
 Both modifiers are added to the rule grammar next to restart. Only the
 peephole documentation is touched; no other manual text is changed.
 
---- doc/sdccman.lyx	2026-03-11 09:20:48.000000000 +0100
-+++ doc/sdccman.lyx	2026-03-12 17:00:00.000000000 +0100
-@@ -78921,7 +78921,7 @@
+--- doc/sdccman.lyx
++++ doc/sdccman.lyx
+@@ -79296,7 +79296,7 @@
  \begin_layout Verse
  
  \family typewriter
@@ -27,7 +27,7 @@ peephole documentation is touched; no other manual text is changed.
  \backslash
  n'
  \begin_inset Newline newline
-@@ -79251,6 +79251,26 @@
+@@ -79626,6 +79626,26 @@
  \end_layout
  
  \begin_layout Standard
@@ -54,7 +54,7 @@ peephole documentation is touched; no other manual text is changed.
  A conditional function can be attached to a rule.
   Attaching rules are somewhat more involved,
   let's illustrate this with an example.
-@@ -79360,7 +79380,8 @@
+@@ -79735,7 +79755,8 @@
   operandsLiteral,
   labelIsUncondJump,
   deadMove,
@@ -64,7 +64,7 @@ peephole documentation is touched; no other manual text is changed.
  \emph default
   and 
  \emph on
-@@ -79368,6 +79389,16 @@
+@@ -79743,6 +79764,16 @@
  \end_layout
  
  \begin_layout Standard

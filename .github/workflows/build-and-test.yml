@@ -19,7 +19,7 @@ on:
         default: false
 
 env:
-  SDCC_REVISION: '17322'
+  SDCC_REVISION: '17431'
 
 jobs:
   build:

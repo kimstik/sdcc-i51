@@ -16,9 +16,9 @@ before a boolean rlc) to fire.
 	(mcs51notUsed): Fall back to it for non-register operands instead of
 	assuming used.
 
---- mcs51/peep.c	2026-03-11 09:21:16.000000000 +0100
-+++ mcs51/peep.c	2026-03-12 17:00:00.000000000 +0100
-@@ -892,6 +892,80 @@
+--- mcs51/peep.c
++++ mcs51/peep.c
+@@ -905,6 +905,80 @@
  /*-----------------------------------------------------------------*/
  /* mcs51notUsed - Check that 'what' is never read after 'endPl'.   */
  /*-----------------------------------------------------------------*/
@@ -99,7 +99,7 @@ before a boolean rlc) to fire.
  bool
  mcs51notUsed (const char *what, lineNode *endPl, lineNode *head)
  {
-@@ -923,7 +997,7 @@
+@@ -936,7 +1010,7 @@
    // todo: allow a, and support it in removeDeadMove.
    // todo: allow dpl, dph, and support it in removeDeadMove.
    if (mcs51_regname_to_idx (pReg) < 0)

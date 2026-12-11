@@ -335,7 +335,7 @@ dpl/dph and the register copies that become dead after them.
        if (!strncmp (line, "mov\tdptr,#0x", 12))
 @@ -498,6 +593,8 @@
          {
-           char* argument = strstr (line, ",") + 1;
+           const char* argument = strstr (line, ",") + 1;
  
 +          rtrack_direct_write (line + 4);
 +

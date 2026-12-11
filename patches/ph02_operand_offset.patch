@@ -27,17 +27,18 @@ Implementation:
 Part of a series splitting a larger mcs51 peephole set into independent
 pieces.
 
---- SDCCpeeph.c	2026-03-11 09:20:48.000000000 +0100
-+++ SDCCpeeph.c	2026-03-12 17:00:00.000000000 +0100
-@@ -22,5 +22,7 @@
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -21,6 +21,8 @@
+ 
  #include "common.h"
  #include "dbuf_string.h"
 +#include <errno.h>
 +#include <limits.h>
-
+ 
  #define ISCHARDIGIT(c) isdigit((unsigned char)c)
  #define ISCHARSPACE(c) isspace((unsigned char)c)
-@@ -2602,6 +2604,166 @@
+@@ -2681,6 +2683,166 @@
    return (currPl->ic && currPl->ic->op != JUMPTABLE);
  }
  
@@ -204,7 +205,7 @@ pieces.
  static const struct ftab
  {
    const char *fname;
-@@ -2708,6 +2870,9 @@
+@@ -2787,6 +2949,9 @@
    {
      "notInJumpTable", notInJumpTable
    },
