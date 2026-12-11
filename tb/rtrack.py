@@ -9,6 +9,7 @@ import sys
 # sources go through --c1mode, which takes preprocessed code on stdin.
 SOURCE = """__xdata unsigned char aa[4], bb[4];
 __sfr __at (0x82) dpl_sfr;
+__data __at (0x07) unsigned char r7_alias;
 void external(void);
 void test(void) __naked { __asm
 %s
@@ -32,6 +33,17 @@ CASES = [
     ('div by zero', 'mov\ta,#0x07\nmov\tb,#0x00\ndiv\tab\nmov\tb,#0x02\nmov\t0x90,b', 'mov\tb,#0x02', True),
     # the byte after DPL is DPH
     ('sfr offset', 'mov\tdph,#0x01\nmov\t(_dpl_sfr + 1),#0x02\nmov\tdph,#0x01\nmov\t0x90,dph', 'mov\tdph,#0x01', True),
+    # in bank 0, address 7 is r7
+    ('indirect write', 'mov\tr7,#0x05\nmov\tr0,#0x07\ninc\t@r0\nmov\tr7,#0x05\nmov\t0x90,r7', 'mov\tr7,#0x05', True),
+    ('direct address', 'mov\tr7,#0x05\ninc\t0x07\nmov\tr7,#0x05\nmov\t0x90,r7', 'mov\tr7,#0x05', True),
+    ('absolute variable', 'mov\tr7,#0x05\ndec\t_r7_alias\nmov\tr7,#0x05\nmov\t0x90,r7', 'mov\tr7,#0x05', True),
+    # a register bank switch
+    ('inc psw', 'mov\tpsw,#0x07\nmov\tr7,#0x05\ninc\tpsw\nmov\tr7,#0x05\nmov\t0x90,r7', 'mov\tr7,#0x05', True),
+    ('dec psw', 'mov\tpsw,#0x08\nmov\tr7,#0x05\ndec\tpsw\nmov\tr7,#0x05\nmov\t0x90,r7', 'mov\tr7,#0x05', True),
+    ('xch psw', 'mov\tr7,#0x05\nmov\ta,#0x08\nxch\ta,psw\nmov\tr7,#0x05\nmov\t0x90,r7', 'mov\tr7,#0x05', True),
+    # an expression, not the literal 1
+    ('literal expression', 'mov\ta,#0x01+0x02\nmov\ta,#0x01\nmov\t0x90,a', 'mov\ta,#0x01', True),
+    ('literal', 'mov\ta,#0x01\nmov\ta,#0x01\nmov\t0x90,a', 'mov\ta,#0x01', False),
 ]
 
 
