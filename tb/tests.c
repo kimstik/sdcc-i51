@@ -1202,7 +1202,7 @@ void test_1012g_plain(uint8_t b, uint16_t w) {
 extern void sink(void);
 uint8_t gate, level;
 
-// spill bits are not resolved and may alias P, so A stays live
+// a spill bit is resolved through the iCode operand: not a PSW bit, so A is dead
 bool test_1037_spill_and(uint8_t x, uint8_t y) { return (x & 1) && y; }
 
 bool test_1037_spill_or(uint8_t x, uint8_t y) { return (x & 1) || y; }
@@ -1213,6 +1213,9 @@ void test_1037b_and(uint8_t x) { if ((bool)(x & 1) && gate) sink(); }
 void test_1037a_or(uint8_t x) { if ((bool)(x & 1) || gate) level = 3; }
 
 uint8_t test_1037b_return(uint8_t x) { if ((bool)(x & 1)) return 3; return gate; }
+
+// the memory parameter is a renamed symbol: resolved through the iCode, not a PSW alias
+void test_1037b_parm(uint8_t x, uint8_t y) { if ((bool)(x & 1)) gate = y; }
 
 void test_1037b_using1(uint8_t x) __using(1) { if ((bool)(x & 1)) level = 3; else level = 5; }
 

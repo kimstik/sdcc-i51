@@ -2,8 +2,10 @@ mcs51: track PSW flags and harden peephole liveness analysis
 
 Track AC and OV separately from the conservative residual PSW group.
 Resolve explicit PSW byte/bit operands, numeric addresses and known C
-SFR/sbit aliases locally; uncertain aliases and unknown instructions
-read flags without claiming a kill. Arithmetic writes AC/OV, MUL/DIV
+SFR/sbit aliases locally; a renamed symbol (a static local, a parameter
+in memory, a spill location) is found among the operands of the line's
+iCode. Uncertain aliases and unknown instructions read flags without
+claiming a kill. Arithmetic writes AC/OV, MUL/DIV
 write OV only, and DA reads AC. Partial residual writes do not kill
 the entire group. Calls keep PSW/AC/OV live, including runtime helpers.
 Keep the operand tables, PORT interface and allocation count unchanged.
@@ -84,27 +86,55 @@ No new peephole rules.
    {"r0",      R0_IDX,  -1},
    {"r1",      R1_IDX,  -1},
    {"r2",      R2_IDX,  -1},
-@@ -691,7 +691,7 @@
+@@ -690,8 +690,35 @@
+   return strcmp((const char *)key, ((mcs51operanddata *)member)->name);
  }
-
+ 
++/* the symbol a direct operand names: a global by its name, otherwise an
++   operand of the line's iCode by its renamed form (static locals and
++   parameters in memory) */
++static const symbol *
++operandSymbol (const char *rname, const iCode *ic)
++{
++  const symbol *sym = findSym (SymbolTab, NULL, rname + 1);
++  if (sym && !strcmp (sym->rname, rname))
++    return sym;
++  if (ic)
++    {
++      operand *ops[] = { IC_LEFT (ic), IC_RIGHT (ic), IC_RESULT (ic) };
++      unsigned i;
++      for (i = 0; i < 3; i++)
++        {
++          if (!ops[i] || !IS_SYMOP (ops[i]))
++            continue;
++          sym = OP_SYMBOL (ops[i]);
++          if (!strcmp (sym->rname, rname))
++            return sym;
++          if (sym->isspilt && SPIL_LOC (ops[i]) && !strcmp (SPIL_LOC (ops[i])->rname, rname))
++            return SPIL_LOC (ops[i]);
++        }
++    }
++  return NULL;
++}
++
  static void
 -updateOpRW (asmLineNode *aln, const char *op_in, const char *optype)
-+updateOpRW (asmLineNode *aln, const char *op_in, const char *optype, bool bitop)
++updateOpRW (asmLineNode *aln, const char *op_in, const char *optype, bool bitop, const iCode *ic)
  {
    mcs51operanddata *opdat;
-
-@@ -723,6 +723,7 @@
+ 
+@@ -723,6 +750,7 @@
      }
-
+ 
    char *bit_sep;
 +  bool bit_bracket = strchr (op, '[') != NULL;
    if (bit_sep = strchr (op, '.'))
      *bit_sep = '\0';
    else if (bit_sep = strchr (op, '['))
-@@ -734,6 +735,81 @@
+@@ -734,6 +762,81 @@
                     sizeof(mcs51operandDataTable)/sizeof(mcs51operanddata),
                     sizeof(mcs51operanddata), mcs51operandCompare);
-
+ 
 +  int flag = -1;
 +  bool full_psw = false, uncertain = false;
 +  if (opdat && opdat->regIdx2 == PSW_IDX)
@@ -119,8 +149,8 @@ No new peephole rules.
 +      bool bitaddr = bitop && !bit_sep;
 +      if (!resolved && *op == '_' && strlen (op_in) < sizeof(op))
 +        {
-+          const symbol *sym = findSym (SymbolTab, NULL, op + 1);
-+          if (sym && !strcmp (sym->rname, op) && IS_SPEC (sym->etype))
++          const symbol *sym = operandSymbol (op, ic);
++          if (sym && IS_SPEC (sym->etype))
 +            {
 +              if (SPEC_ABSA (sym->etype) && (SPEC_SCLS (sym->etype) == S_SFR || SPEC_SCLS (sym->etype) == S_SBIT))
 +                {
@@ -183,8 +213,8 @@ No new peephole rules.
    if (opdat && strchr(optype, 'r'))
      {
        if (opdat->regIdx1 == B0_IDX)
-@@ -929,14 +1005,39 @@
-
+@@ -929,14 +1032,39 @@
+ 
    if (opdat)
      {
 -      updateOpRW (aln, op1, opdat->op1type);
@@ -192,8 +222,8 @@ No new peephole rules.
 +      bool bitop = !strcmp (inst, "clr") || !strcmp (inst, "setb") || !strcmp (inst, "cpl") ||
 +        !strcmp (inst, "jb") || !strcmp (inst, "jnb") || !strcmp (inst, "jbc") ||
 +        !strcmp (op1, "c") || !strcmp (op1, "cy") || !strcmp (op2, "c") || !strcmp (op2, "cy");
-+      updateOpRW (aln, op1, opdat->op1type, bitop);
-+      updateOpRW (aln, op2, opdat->op2type, bitop);
++      updateOpRW (aln, op1, opdat->op1type, bitop, ln->ic);
++      updateOpRW (aln, op2, opdat->op2type, bitop, ln->ic);
        if (!strcmp (inst, "jnz") || !strcmp (inst, "jz"))
          aln->regsRead = bitVectSetBit (aln->regsRead, A_IDX);
        if (strchr(opdat->pswtype, 'r'))
@@ -223,7 +253,7 @@ No new peephole rules.
 +      aln->regsWritten = bitVectSetBit (aln->regsWritten, AC_IDX);
 +      aln->regsWritten = bitVectSetBit (aln->regsWritten, OV_IDX);
      }
-
+ 
    return aln;
 --- mcs51/gen.c
 +++ mcs51/gen.c
