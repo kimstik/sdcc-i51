@@ -64,6 +64,15 @@ dpl/dph and the register copies that become dead after them.
  directOperandSymbol (const char *operand)
  {
    char name[SDCC_NAME_MAX + 1];
+@@ -2690,7 +2690,7 @@
+ /* For a purely numeric operand sym is set to the empty string.    */
+ /* Returns true on success, false on parse failure.                */
+ /*-----------------------------------------------------------------*/
+-static bool
++bool
+ parseSymAddr (const char *addr, char *sym, size_t symSz, int *off)
+ {
+   const char *p = addr;
 @@ -4225,6 +4225,15 @@
          }
      } while (restart);
@@ -82,11 +91,12 @@ dpl/dph and the register copies that become dead after them.
      {
 --- SDCCpeeph.h
 +++ SDCCpeeph.h
-@@ -57,6 +57,7 @@
+@@ -57,6 +57,8 @@
  
  extern hTab *labelHash;
  labelHashEntry *getLabelRef (const char *label, lineNode *head);
 +const symbol *directOperandSymbol (const char *operand);
++bool parseSymAddr (const char *addr, char *sym, size_t symSz, int *off);
  
  void initPeepHole (void);
  void peepHole (lineNode **);
@@ -120,6 +130,21 @@ dpl/dph and the register copies that become dead after them.
  }
 --- mcs51/rtrack.c
 +++ mcs51/rtrack.c
+@@ -24,11 +24,11 @@
+     - only active if environment variable SDCC_REGTRACK is set
+ 
+   Missed opportunities:
+-    - does not track offsets to symbols as in "mov dptr,#(_my_int + 2)"
++    - offsets to symbols are tracked for dptr only, not for r0/r1 (idata/pdata)
+     - only used for moves to acc or dptr so chances to use:
+       "inc r2", "mov r2,a" would not be taken
+-    - a label causes loss of tracking (no handling of information of blocks
+-      known to follow/preceed the current block)
++    - during generation a label causes loss of tracking; only the pass after
++      the peephole rules carries the state of a jump to its single-entry label
+     - not used in aopGet or genRet
+     - SFRX (__xdata volatile unsigned char __at(addr)) not handled as value
+     - does not track which registers are known to be unchanged within
 @@ -53,6 +53,7 @@
  /* move this (or rtrackGetLit() and rtrackMoveALit()
     elsewhere? stealing emitcode from gen.c */
@@ -144,7 +169,7 @@ dpl/dph and the register copies that become dead after them.
  
    /* eventually free a previous symbol */
    if (regs8051[idx].rtrack.symbol)
-@@ -141,7 +144,72 @@
+@@ -141,7 +144,129 @@
  }
  
  
@@ -153,6 +178,63 @@ dpl/dph and the register copies that become dead after them.
 +static bool rtrack_is_byte_reg (const unsigned int idx)
 +{
 +  return idx <= R0_IDX || idx == DPL_IDX || idx == DPH_IDX || idx == B_IDX || idx == A_IDX;
++}
++
++
++/* "_sym" or "(_sym + 0x0003)" as the symbol and its offset */
++static bool rtrack_sym_offset (const char *x, char *name, unsigned int *offset)
++{
++  int off;
++
++  if (!parseSymAddr (x, name, SDCC_NAME_MAX + 1, &off) || name[0] != '_' || off < 0 || off > 0xffff)
++    return false;
++  *offset = off;
++  return true;
++}
++
++/* the symbol dptr holds: dpl "x", dph "(x >> 8)" */
++static bool rtrack_dptr_holds (const char *x)
++{
++  const char *dpl = regs8051[DPL_IDX].rtrack.symbol, *dph = regs8051[DPH_IDX].rtrack.symbol;
++  size_t len = strlen (x);
++
++  return dpl && dph && !strcmp (dpl, x) && *dph == '(' && !strncmp (dph + 1, x, len) && !strcmp (dph + 1 + len, " >> 8)");
++}
++
++/* the symbol and offset dptr holds, if any */
++static bool rtrack_dptr_symbol (char *name, unsigned int *offset)
++{
++  const char *dpl = regs8051[DPL_IDX].rtrack.symbol;
++
++  return dpl && rtrack_dptr_holds (dpl) && rtrack_sym_offset (dpl, name, offset);
++}
++
++static void rtrack_dptr_set_symbol (const char *x)
++{
++  char *s = Safe_alloc (strlen (x) + sizeof ("( >> 8)"));
++
++  sprintf (s, "(%s >> 8)", x);
++  rtrack_data_set_symbol (DPH_IDX, s);
++  rtrack_data_set_symbol (DPL_IDX, x);
++  Safe_free (s);
++}
++
++/* dptr held "_sym + offset" and was incremented */
++static void rtrack_dptr_inc_symbol (void)
++{
++  char name[SDCC_NAME_MAX + 1], x[SDCC_NAME_MAX + sizeof ("( + 0xffff)")];
++  unsigned int offset;
++
++  if (rtrack_dptr_symbol (name, &offset) && offset < 0xffff)
++    {
++      sprintf (x, "(%s + 0x%04x)", name, offset + 1);
++      rtrack_dptr_set_symbol (x);
++    }
++  else
++    {
++      rtrack_data_unset (DPL_IDX);
++      rtrack_data_unset (DPH_IDX);
++    }
 +}
 +
 +
@@ -218,7 +300,7 @@ dpl/dph and the register copies that become dead after them.
  {
    assert (idxdst >= 0);
    assert (idxdst < END_IDX);
-@@ -167,7 +235,21 @@
+@@ -167,7 +292,21 @@
  
    /* mov a, acc */
    if (idxsrc == idxdst)
@@ -241,7 +323,7 @@ dpl/dph and the register copies that become dead after them.
  
    regs8051[idxdst].rtrack.valueKnown = regs8051[idxsrc].rtrack.valueKnown;
    regs8051[idxdst].rtrack.value      = regs8051[idxsrc].rtrack.value;
-@@ -184,6 +266,7 @@
+@@ -184,6 +323,7 @@
      {
        regs8051[idxdst].rtrack.symbol = Safe_strdup(regs8051[idxsrc].rtrack.symbol);
      }
@@ -249,7 +331,7 @@ dpl/dph and the register copies that become dead after them.
  }
  
  
-@@ -219,7 +302,7 @@
+@@ -219,7 +359,7 @@
  }
  
  
@@ -258,7 +340,7 @@ dpl/dph and the register copies that become dead after them.
  {
    unsigned int i;
    for (i = 0; i <= 7; i++)
-@@ -275,6 +358,13 @@
+@@ -275,6 +415,13 @@
  
    dumpAll ();
  
@@ -272,7 +354,7 @@ dpl/dph and the register copies that become dead after them.
    if (!strncmp (line, "mov", 3))
      {
        if (!strncmp (line, "movc\ta", 6) ||
-@@ -284,6 +374,13 @@
+@@ -284,6 +431,13 @@
            return false;
          }
  
@@ -286,7 +368,7 @@ dpl/dph and the register copies that become dead after them.
        /* mov to register (r0..r7, dpl, dph, a, b)*/
        if (!strncmp (line, "mov\t", 4))
          {
-@@ -306,7 +403,7 @@
+@@ -306,7 +460,7 @@
                    if (regs8051[regIdx].rtrack.valueKnown && (value == regs8051[regIdx].rtrack.value))
                      {
                        D(emitcode (";", "genFromRTrack removed\t%s", line));
@@ -295,7 +377,7 @@ dpl/dph and the register copies that become dead after them.
                      }
                    if (regs8051[A_IDX].rtrack.valueKnown && (value == regs8051[A_IDX].rtrack.value) &&
                        (regIdx != A_IDX) && (regIdx != DPL_IDX) && (regIdx != DPH_IDX))
-@@ -314,8 +411,9 @@
+@@ -314,8 +468,9 @@
                      {
                        /* occurs in regression test mcs51-small */
                        D(emitcode (";", "genFromRTrack-1 replaced\t%s", line));
@@ -306,7 +388,7 @@ dpl/dph and the register copies that become dead after them.
                      }
                    else if (regs8051[regIdx].rtrack.valueKnown && (value == regs8051[regIdx].rtrack.value + 1) &&
                             ((regIdx != A_IDX) || (0xff != regs8051[regIdx].rtrack.value)))
-@@ -345,7 +443,11 @@
+@@ -345,7 +500,11 @@
                /* check mov from register to register */
                else if (0 <= mcs51_regname_to_idx (argument))
                  {
@@ -319,7 +401,7 @@ dpl/dph and the register copies that become dead after them.
                  }
                else
                  {
-@@ -356,13 +458,6 @@
+@@ -356,13 +515,6 @@
              }
          }
  
@@ -333,7 +415,53 @@ dpl/dph and the register copies that become dead after them.
        /* tracking dptr */
        /* literal number 16 bit */
        if (!strncmp (line, "mov\tdptr,#0x", 12))
-@@ -498,6 +593,8 @@
+@@ -472,16 +624,36 @@
+       /* literal symbol 16 bit */
+       else if (!strncmp (line, "mov\tdptr,#", 10))
+         {
+-          char* s = Safe_alloc (strlen (line) + strlen ("( >> 8)"));
+-
+-          strcat (s, "(");
+-          strcat (s, &line[10]);
+-          strcat (s, " >> 8)");
+-
+-          rtrack_data_set_symbol (DPH_IDX, s);
+-          rtrack_data_set_symbol (DPL_IDX, &line[10]);
++          const char *x = line + 10;
++          char name[SDCC_NAME_MAX + 1], previous[SDCC_NAME_MAX + 1];
++          unsigned int offset, have;
+ 
+-          Safe_free (s);
++          /* other expressions, e.g. with the location counter, may differ between equal lines */
++          if (!rtrack_sym_offset (x, name, &offset))
++            {
++              rtrack_data_unset (DPL_IDX);
++              rtrack_data_unset (DPH_IDX);
++              return false;
++            }
++          if (rtrack_dptr_holds (x))
++            {
++              D(emitcode (";", "genFromRTrack removed\t%s", line));
++              return true;
++            }
++          /* the same symbol: equal offsets need nothing, one or two inc dptr reach a higher one */
++          if (rtrack_dptr_symbol (previous, &have) && !strcmp (name, previous) && offset >= have && offset - have <= 2)
++            {
++              if (offset == have)
++                {
++                  D(emitcode (";", "genFromRTrack removed\t%s", line));
++                  return true;
++                }
++              D(emitcode (";", "genFromRTrack-7 replaced\t%s", line));
++              for (; have < offset; have++)
++                emitcode ("inc", "dptr");
++              return true;
++            }
++          rtrack_dptr_set_symbol (x);
+           return false;
+         }
+       else if (!strncmp (line, "mov\tdptr", 8))
+@@ -498,6 +670,8 @@
          {
            const char* argument = strstr (line, ",") + 1;
  
@@ -342,7 +470,7 @@ dpl/dph and the register copies that become dead after them.
            if (argument && !strncmp (argument, "#0x", 3))
              {
                char s[8] = {0};
-@@ -541,7 +638,7 @@
+@@ -541,7 +715,7 @@
      }
  
    /* no tracking of SP */
@@ -351,7 +479,7 @@ dpl/dph and the register copies that become dead after them.
      return false;
  
    if (!strncmp (line, "pop\t", 4))
-@@ -551,10 +648,15 @@
+@@ -551,10 +725,15 @@
          {
            rtrack_data_unset (regIdx);
          }
@@ -368,7 +496,25 @@ dpl/dph and the register copies that become dead after them.
      {
        if (!strcmp (line, "inc\tdptr"))
          {
-@@ -593,6 +695,7 @@
+@@ -567,16 +746,7 @@
+               rtrack_data_set_val (DPH_IDX, (unsigned char) (val >> 8));
+             }
+           else
+-            {
+-              /* not yet handling offset to a symbol. Invalidating. So no inc dptr for:
+-                 __xdata char array[4]; array[0] = 0; array[1] = 0; array[2] = 0;
+-                 (If an offset to the respective linker segment would be
+-                 available then additionally
+-                 __xdata int a = 123; __xdata int b = 456; __xdata c= 'a';
+-                 could be 4 bytes shorter) */
+-              rtrack_data_unset (DPL_IDX);
+-              rtrack_data_unset (DPH_IDX);
+-            }
++            rtrack_dptr_inc_symbol ();
+           return false;
+         }
+       if (!strncmp (line, "inc\t", 4))
+@@ -593,6 +763,7 @@
  
                return false;
              }
@@ -376,7 +522,7 @@ dpl/dph and the register copies that become dead after them.
          }
        return false;
      }
-@@ -604,6 +707,11 @@
+@@ -604,6 +775,11 @@
        rtrack_data_unset (A_IDX);
        return false;
      }
@@ -388,7 +534,7 @@ dpl/dph and the register copies that become dead after them.
    /* some bit in B is cleared
       MB: I'm too lazy to find out which right now */
    if (!strncmp (line, "jbc\tb.", 6))
-@@ -787,6 +895,21 @@
+@@ -787,6 +963,21 @@
          }
      }
  
@@ -410,7 +556,7 @@ dpl/dph and the register copies that become dead after them.
    if (!strncmp (line, "dec\t", 4))
      {
        int regIdx = mcs51_regname_to_idx (line + 4);
-@@ -794,13 +917,13 @@
+@@ -794,13 +985,13 @@
          {
            if (regs8051[regIdx].rtrack.valueKnown)
              rtrack_data_set_val (regIdx, (unsigned char) (regs8051[regIdx].rtrack.value - 1));
@@ -427,7 +573,22 @@ dpl/dph and the register copies that become dead after them.
        return false;
      }
  
-@@ -943,6 +1066,115 @@
+@@ -872,10 +1063,11 @@
+ 
+   if (!strncmp (line, "div\t", 4))
+     {
+-      if (regs8051[A_IDX].rtrack.valueKnown && regs8051[B_IDX].rtrack.valueKnown)
++      if (regs8051[A_IDX].rtrack.valueKnown && regs8051[B_IDX].rtrack.valueKnown && regs8051[B_IDX].rtrack.value)
+         {
+-           rtrack_data_set_val (A_IDX, (unsigned char) (regs8051[A_IDX].rtrack.value / regs8051[B_IDX].rtrack.value));
+-           rtrack_data_set_val (B_IDX, (unsigned char) (regs8051[A_IDX].rtrack.value % regs8051[B_IDX].rtrack.value));
++           const unsigned char a = regs8051[A_IDX].rtrack.value, b = regs8051[B_IDX].rtrack.value;
++           rtrack_data_set_val (A_IDX, a / b);
++           rtrack_data_set_val (B_IDX, a % b);
+         }
+       else
+         {
+@@ -943,6 +1135,115 @@
  }
  
  
@@ -543,7 +704,7 @@ dpl/dph and the register copies that become dead after them.
  /*-----------------------------------------------------------------*/
  /* _mcs51_retrack - re-run register tracking on lineNodes at *head  */
  /*-----------------------------------------------------------------*/
-@@ -969,14 +1201,21 @@
+@@ -969,14 +1270,21 @@
        if (!*p || *p == ';' || pl->isComment || pl->isDebug)
          { pl = next; continue; }
  
@@ -572,7 +733,7 @@ dpl/dph and the register copies that become dead after them.
  
        /* capture genLine state before rtrackUpdate */
        lineNode *saved = genLine.lineCurr;
-@@ -995,11 +1234,19 @@
+@@ -995,11 +1303,19 @@
               into the peephole list, replacing the original line. */
            lineNode *first_new = saved->next;
            lineNode *last_new = genLine.lineCurr;
@@ -592,7 +753,7 @@ dpl/dph and the register copies that become dead after them.
            /* splice chain in place of pl */
            first_new->prev = pl->prev;
            if (pl->prev)
-@@ -1029,6 +1276,13 @@
+@@ -1029,6 +1345,13 @@
          }
      }
  
@@ -606,3 +767,25 @@ dpl/dph and the register copies that become dead after them.
    /* the state of this pass must not leak into later code generation */
    invalidateAll ();
  }
+@@ -1239,18 +1562,10 @@
+       return;
+     }
+ 
+-  if (regs8051[DPL_IDX].rtrack.symbol &&
+-      regs8051[DPH_IDX].rtrack.symbol)
++  if (rtrack_dptr_holds (x))
+     {
+-      /* rtrack.symbol for dph should look like "(something >> 8)" */
+-      if ((!strcmp  (x, regs8051[DPL_IDX].rtrack.symbol) &&
+-           !strncmp (x, regs8051[DPH_IDX].rtrack.symbol + 1, strlen (x) ) &&
+-           !strncmp (" >> 8)", regs8051[DPH_IDX].rtrack.symbol + 1 + strlen (x), 6)))
+-        {
+-          /* dptr already holds the symbol */
+-          D(emitcode (";", "genFromRTrack dptr==#%s",x));
+-          return;
+-        }
++      D(emitcode (";", "genFromRTrack dptr==#%s",x));
++      return;
+     }
+ 
+   emitcode ("mov", "dptr,#%s", x);

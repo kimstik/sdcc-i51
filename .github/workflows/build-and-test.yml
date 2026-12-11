@@ -162,6 +162,7 @@ jobs:
           sdas8051 -plosgff tb/tmp/flags/shift/no-middle-prop.asm
           python3 tb/retrack.py sdcc-test/src/sdcc tb/tmp/flags/retrack
           sdas8051 -plosgff tb/tmp/flags/retrack/retrack.asm
+          python3 tb/rtrack.py sdcc-test/src/sdcc tb/tmp/flags/rtrack
           sdcc-test/src/sdcc -mmcs51 --model-huge -S -o tb/tmp/flags/labels.asm tb/labels.c
           sdas8051 -plosgff tb/tmp/flags/labels.asm
 

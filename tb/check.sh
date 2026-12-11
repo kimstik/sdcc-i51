@@ -49,8 +49,8 @@ check test_1012_expression_tail KEEP "1012: unsupported address expression" '<ru
 
 echo ""
 echo "=== Plain C tests ==="
-check test_1013_plain            FIRE "1012: plain C zero-fill" '<rule 1012'
-check test_1012_plain            FIRE "1012: plain C sequential DPTR" '<rule 1012'
+check test_1013_plain            FIRE "rtrack: plain C zero-fill" 'genFromRTrack-7 '
+check test_1012_plain            FIRE "rtrack: plain C sequential DPTR" 'genFromRTrack-7 '
 
 echo ""
 echo "=== Idata post-decrement ==="
@@ -170,7 +170,7 @@ echo ""
 echo "=== Sequential DPTR store with register load ==="
 check test_1012g_reg               FIRE "1012g: register load between stores"         '<rule 1012g '
 check test_1012g_volatile          FIRE "1012g: volatile target, same accesses"       '<rule 1012g '
-check test_1012g_plain             FIRE "1012g: plain C byte split"                   '<rule 1012g '
+check test_1012g_plain             FIRE "rtrack: plain C byte split"                  'genFromRTrack-7 '
 check test_1012g_dpl               KEEP "1012g: load writes DPL"                      '<rule 1012g '
 check test_1012g_direct            KEEP "1012g: direct destination may be DPL"        '<rule 1012g '
 check test_1012g_psw               KEEP "1012g: bank switch"                          '<rule 1012g '
