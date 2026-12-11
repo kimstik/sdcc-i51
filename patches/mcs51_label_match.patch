@@ -1,0 +1,30 @@
+mcs51 peephole: match the whole label name when resolving a jump target
+
+findLabel and mcs51notUsedFrom compared the jump target as a prefix of the
+label line, so a jump to 'tgt' resolved to a label 'tgtx:' defined
+earlier, and notUsed/notUsedFrom then checked the liveness at the wrong
+place.  Generated labels have a fixed width and cannot collide; labels
+written in inline assembler can.  The character after the name must be
+the colon.
+
+--- mcs51/peep.c
++++ mcs51/peep.c
+@@ -194,7 +194,8 @@
+   for (cpl = _G.head; cpl; cpl = cpl->next)
+     {
+       if (cpl->isLabel
+-          && strncmp (p, cpl->line, strlen(p)) == 0)
++          && strncmp (p, cpl->line, strlen(p)) == 0
++          && cpl->line[strlen (p)] == ':')
+         {
+           return cpl;
+         }
+@@ -1023,7 +1024,7 @@
+ mcs51notUsedFrom (const char *what, const char *label, lineNode *head)
+ {
+   for (lineNode *cpl = head; cpl; cpl = cpl->next)
+-    if (cpl->isLabel && !strncmp (label, cpl->line, strlen(label)))
++    if (cpl->isLabel && !strncmp (label, cpl->line, strlen(label)) && cpl->line[strlen (label)] == ':')
+       return (mcs51notUsed (what, cpl, head));
+ 
+   return false;
