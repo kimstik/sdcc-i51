@@ -977,5 +977,110 @@ void test_1036_join_entry(void) __naked {
     __endasm;
 }
 
+// =====================================================================
+// Register copy tracking: rtrack copy classes and the final retrack pass.
+// rtrack reads generated code only (inline asm loses its tabs in the
+// preprocessor), so these are plain C tests checked by the absence of
+// the instruction that becomes redundant.
+// =====================================================================
+
+__data uint8_t dbyte;
+uint8_t copy_callee(uint8_t v) { return v ^ 0x5a; }
+
+// the return value is tested through a copy and written back to DPL unchanged
+uint8_t test_copy_restore(void) {
+    uint8_t r = copy_callee(5);
+    if (r) return r;
+    return copy_callee(6);
+}
+
+// same, with a live register saved and restored around the call
+uint8_t test_copy_restore_pop(uint8_t v) {
+    uint8_t w = v + 3;
+    uint8_t r = copy_callee(dbyte);
+    if (r) return r;
+    xbuf[0] = w;
+    return 0;
+}
+
+// A still equals its copy on the fall-through edge of the zero test
+void test_copy_acc_reload(void) {
+    uint8_t r = copy_callee(5);
+    if (r) xbuf[1] = r;
+}
+
+// DPL is overwritten by a second call before the return
+uint8_t test_copy_dpl_changed(void) {
+    uint8_t r = copy_callee(5);
+    xbuf[0] = copy_callee(6);
+    if (r) return r;
+    return 0;
+}
+
+// a second path reaches the return with another value
+uint8_t test_copy_join(uint8_t v) {
+    uint8_t r = copy_callee(dbyte);
+    if (v) r = 5;
+    return r;
+}
+
+// the final pass sees the inverted jump: A is zero where "clr a" was generated
+void test_copy_final_zero(uint16_t v) {
+    if (v == 0) xbuf[0] = 0;
+}
+
+// A is nonzero on the fall-through edge, so the clear stays
+void test_copy_final_live(uint8_t v) {
+    if (v) xbuf[0] = 0;
+}
+
+// a direct write to acc through its own symbol breaks the copy
+__sfr __at(0xE0) copy_acc;
+void test_copy_sfr_acc(uint8_t v) {
+    xbuf[0] = v;
+    copy_acc = 0x55;
+    xbuf[1] = v;
+}
+
+// a direct write to dpl through its own symbol forgets the known DPTR
+__sfr __at(0x82) copy_dpl;
+#define copy_port (*(volatile __xdata uint8_t *)0x1234)
+void test_copy_sfr_dpl(uint8_t v) {
+    copy_port = v;
+    copy_dpl = 0x55;
+    copy_port = v;
+}
+
+// a direct write to psw may switch the register bank
+__sfr __at(0xD0) copy_psw;
+void test_copy_sfr_psw(uint8_t v) {
+    xbuf[0] = v;
+    copy_psw = 0x08;
+    xbuf[1] = v;
+}
+
+// the write touches another sfr: A still holds the copy
+__sfr __at(0x90) copy_p1;
+void test_copy_sfr_other(uint8_t v) {
+    xbuf[0] = v;
+    copy_p1 = 0x55;
+    xbuf[1] = v;
+}
+
+// the non-null path and the else arm are each entered by one jump: DPTR
+// still holds the returned pointer there
+__xdata uint8_t *dget(uint8_t n);
+
+uint8_t test_copy_label_restore(uint8_t n, uint8_t mode) {
+    __xdata uint8_t *p = dget(n);
+    if (!p)
+        return 0;
+    if (mode == 2)
+        *p = 0x80;
+    else if (n & 0x07)
+        *p = 0x7f;
+    return 1;
+}
+
 // sentinel
 void test_end(void) __naked { __asm ret __endasm; }

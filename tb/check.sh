@@ -152,6 +152,21 @@ check test_1036_location        KEEP "1036: location-dependent table address" '<
 check test_1036_join_entry      FIRE "1036: preserve external entry to join" '<rule 1036 '
 
 echo ""
+echo "=== Register copy tracking ==="
+check test_copy_restore          KEEP "copy: DPL restore after zero test"      $'mov\tdpl,a'
+check test_copy_restore_pop      KEEP "copy: DPL restore after pop"            $'mov\tdpl,a'
+check test_copy_acc_reload       KEEP "copy: A reload on fall-through"         $'mov\ta,r'
+check test_copy_dpl_changed      FIRE "copy: DPL rewritten by a call"          $'mov\tdpl, r'
+check test_copy_join             FIRE "copy: second path into the return"      $'mov\tdpl, r'
+check test_copy_final_zero       KEEP "final pass: clr a with A known zero"    $'\tclr\ta'
+check test_copy_final_live       FIRE "final pass: clr a with A unknown"       $'\tclr\ta'
+check test_copy_sfr_acc          KEEP "copy: acc written through its sfr"      $'removed	mov	a,r7'
+check test_copy_sfr_dpl          KEEP "copy: dpl written through its sfr"      $'removed	mov	dptr,#0x1234'
+check test_copy_sfr_psw          KEEP "copy: psw written through its sfr"      $'removed	mov	a,r7'
+check test_copy_sfr_other        FIRE "copy: unrelated sfr written"            $'removed	mov	a,r7'
+check test_copy_label_restore    KEEP "copy: DPTR restore at single-entry label" $'\tmov\tdpl,r'
+
+echo ""
 total=$((pass + fail))
 echo "==============================="
 echo "$pass/$total passed, $fail failed"
