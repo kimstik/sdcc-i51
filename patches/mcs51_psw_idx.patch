@@ -11,7 +11,8 @@ write OV only, and DA reads AC. Partial residual writes do not kill
 the entire group. Calls keep PSW/AC/OV live, including runtime helpers.
 Keep the operand tables, PORT interface and allocation count unchanged.
 
-Also preserve helper argument and indirect-call target reads, terminate
+Also preserve helper argument and indirect-call target reads, stop a
+scan at an opcode that is not in lower case, terminate
 a _Noreturn call after checking arguments, and accept spaces in findLabel.
 No new peephole rules.
 
@@ -333,7 +334,24 @@ No new peephole rules.
    if (FUNC_CALLEESAVES(ftype))
      return S4O_CONTINUE;
    if (FUNC_ISNAKED(ftype))
-@@ -343,8 +360,16 @@
+@@ -250,6 +267,16 @@
+   return S4O_TERM;
+ }
+ 
++/* is the opcode of an instruction in lower case, as the scans expect? */
++static bool
++lowerOpcode (const char *line)
++{
++  for (; *line && !isspace ((unsigned char) *line); line++)
++    if (isupper ((unsigned char) *line))
++      return false;
++  return true;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* scan4op - "executes" and examines the assembler opcodes,        */
+ /* follows conditional and un-conditional jumps.                   */
+@@ -343,8 +370,16 @@
              }
          }
  
@@ -351,7 +369,7 @@ No new peephole rules.
        if (p)
          {
            /* skip '\t' */
-@@ -354,14 +379,15 @@
+@@ -354,14 +389,15 @@
            if (findPushPop && strstr (p, "sp"))
              return S4O_ABORT;
  
@@ -374,7 +392,18 @@ No new peephole rules.
                /* does opcode write to pReg? */
                if (bitVectBitValue (port->peep.getRegsWritten ((*pl)), rIdx))
                  return S4O_WR_OP;
-@@ -892,22 +918,26 @@
+@@ -400,6 +436,10 @@
+           continue;
+         }
+ 
++      /* the opcodes below are matched in lower case: "JZ" may be a jump too */
++      if (!lowerOpcode ((*pl)->line))
++        return S4O_ABORT;
++
+       /* branch or terminate? */
+       isConditionalJump = FALSE;
+       switch ((*pl)->line[0])
+@@ -892,22 +932,26 @@
    if (!strcmp (what, "acc"))
      return (mcs51notUsed ("a", endPl, head));
  

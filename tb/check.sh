@@ -198,6 +198,7 @@ check test_alias_acc_bit           KEEP "notUsed: acc bit read as 0xe0"         
 check test_alias_b                 KEEP "notUsed: b read as 0xf0"                     'removed dead'
 check test_alias_dpl               KEEP "notUsed: dpl read as 0x82"                   'removed dead'
 check test_alias_r7                KEEP "notUsed: r7 read as 0x07"                    'removed dead'
+check test_upper_case_jump         KEEP "notUsed: upper case JZ is a jump"           'removed dead'
 check test_1037a_target_a        KEEP "1037a: target reads A"                       '<rule 1037'
 check test_1037b_fallthrough_a     KEEP "1037b: fall-through reads A"                 '<rule 1037'
 check test_1037a_parity            KEEP "1037a: target reads P"                       '<rule 1037'

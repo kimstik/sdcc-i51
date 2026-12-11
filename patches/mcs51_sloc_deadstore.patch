@@ -19,7 +19,7 @@ before a boolean rlc) to fire.
 
 --- mcs51/peep.c
 +++ mcs51/peep.c
-@@ -905,6 +905,77 @@
+@@ -919,6 +919,81 @@
  /*-----------------------------------------------------------------*/
  /* mcs51notUsed - Check that 'what' is never read after 'endPl'.   */
  /*-----------------------------------------------------------------*/
@@ -63,6 +63,10 @@ before a boolean rlc) to fire.
 +      while (isspace ((unsigned char) *p))
 +        p++;
 +
++      /* an opcode the checks below do not recognize */
++      if (!lowerOpcode (p))
++        return false;
++
 +      /* function return: a function-local spill store is dead here */
 +      if (!strncmp (p, "ret", 3))
 +        return true;
@@ -97,7 +101,7 @@ before a boolean rlc) to fire.
  bool
  mcs51notUsed (const char *what, lineNode *endPl, lineNode *head)
  {
-@@ -936,7 +1007,7 @@
+@@ -950,7 +1025,7 @@
    // todo: allow a, and support it in removeDeadMove.
    // todo: allow dpl, dph, and support it in removeDeadMove.
    if (mcs51_regname_to_idx (pReg) < 0)

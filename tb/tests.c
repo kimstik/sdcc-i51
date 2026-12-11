@@ -1261,6 +1261,20 @@ void test_alias_dpl(void) __naked {
     __endasm;
 }
 
+// an upper case jump is still a jump: r7 is read at its target
+void test_upper_case_jump(void) __naked {
+    __asm
+    mov  r7,#0x05
+    JZ   00031$
+    mov  r7,#0x06
+    mov  0x90,r7
+    ret
+00031$:
+    mov  0x90,r7
+    ret
+    __endasm;
+}
+
 // in bank 0, address 7 is r7
 void test_alias_r7(void) __naked {
     __asm
