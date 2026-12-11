@@ -3,7 +3,8 @@ mcs51 peephole: let notUsed() prove a dead store to a spill location
 The mcs51 peephole liveness check (mcs51notUsed -> scan4op/removeDeadMove)
 is register-index based and rejects any operand that is not a machine
 register, conservatively reporting it as used.  A compiler-generated
-spill location (name contains "sloc") is a function-local temporary, so
+spill location (found in the allocator's set of stack spill locations,
+not guessed from its name) is a function-local temporary, so
 a store to it is dead once the function returns.  Add a small, self
 contained forward scan for that case only: it is gated on spill
 locations (for globals/SFRs "dead at return" would be wrong) and is
@@ -18,7 +19,7 @@ before a boolean rlc) to fire.
 
 --- mcs51/peep.c
 +++ mcs51/peep.c
-@@ -905,6 +905,80 @@
+@@ -905,6 +905,77 @@
  /*-----------------------------------------------------------------*/
  /* mcs51notUsed - Check that 'what' is never read after 'endPl'.   */
  /*-----------------------------------------------------------------*/
@@ -38,15 +39,12 @@ before a boolean rlc) to fire.
 +  size_t whatLen;
 +  lineNode *pl;
 +
-+  /* Only compiler-generated spill locations qualify: their name has the
-+     form "..._slocN_...".  A store to a spill location (a function-local
-+     temporary) is dead once the function returns; for a global or SFR that
-+     would be wrong, so anything else stays conservatively "used". */
-+  {
-+    const char *s = strstr (what, "sloc");
-+    if (!s || !isdigit ((unsigned char) s[4]))
-+      return false;
-+  }
++  /* Only compiler-generated spill locations qualify.  A store to a spill
++     location (a function-local temporary) is dead once the function returns;
++     for a global or SFR that would be wrong, so anything else stays
++     conservatively "used". */
++  if (!mcs51_isSpillLocation (what))
++    return false;
 +
 +  whatLen = strlen (what);
 +
@@ -99,7 +97,7 @@ before a boolean rlc) to fire.
  bool
  mcs51notUsed (const char *what, lineNode *endPl, lineNode *head)
  {
-@@ -936,7 +1010,7 @@
+@@ -936,7 +1007,7 @@
    // todo: allow a, and support it in removeDeadMove.
    // todo: allow dpl, dph, and support it in removeDeadMove.
    if (mcs51_regname_to_idx (pReg) < 0)
@@ -108,3 +106,34 @@ before a boolean rlc) to fire.
  
    bool r = removeDeadMove (pReg, endPl);
    dbglog_deadmove (printf ("  -> %d\n", r));
+--- mcs51/ralloc.h
++++ mcs51/ralloc.h
+@@ -91,5 +91,8 @@
+    returns -1 if not found.  */
+ int mcs51_regname_to_idx (const char* name);
+ 
++/* is 'rname' a spill location of the function being generated? */
++bool mcs51_isSpillLocation (const char *rname);
++
+ 
+ #endif
+--- mcs51/ralloc.c
++++ mcs51/ralloc.c
+@@ -2120,6 +2120,17 @@
+   return 0;
+ }
+ 
++bool
++mcs51_isSpillLocation (const char *rname)
++{
++  symbol *sloc;
++
++  for (sloc = setFirstItem (_G.stackSpil); sloc; sloc = setNextItem (_G.stackSpil))
++    if (!strcmp (sloc->rname, rname))
++      return true;
++  return false;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* farSpacePackable - returns the packable icode for far variables */
+ /*-----------------------------------------------------------------*/

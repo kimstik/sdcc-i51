@@ -1202,6 +1202,22 @@ bool test_1037_spill_and(uint8_t x, uint8_t y) { return (x & 1) && y; }
 
 bool test_1037_spill_or(uint8_t x, uint8_t y) { return (x & 1) || y; }
 
+// a carry store to a spill location is dead at return
+__xdata uint8_t spill_step;
+bool test_spill_store_dead(void) { return spill_step != 0; }
+
+// a user bit named like a spill location is a port pin: the store stays
+__sbit __at (0x90) sloc1_port;
+uint8_t test_spill_name_sbit(void) __naked {
+    __asm
+    mov  _sloc1_port,c
+    clr  a
+    rlc  a
+    mov  dpl,a
+    ret
+    __endasm;
+}
+
 // mask result dead on both edges
 void test_1037b_and(uint8_t x) { if ((bool)(x & 1) && gate) sink(); }
 
