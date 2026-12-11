@@ -849,7 +849,6 @@ void test_1036_crc(void) __naked {
     __asm
     mov a,r4
     jnb acc.0,00980$
-    mov a,r4
     clr c
     rrc a
     mov dptr,#0x1234
@@ -876,7 +875,6 @@ void test_1036_entry(void) __naked {
     jb 0x90,00978$
     mov a,r4
     jnb acc.0,00978$
-    mov a,r4
     clr c
     rrc a
     mov dptr,#0x1234
@@ -902,7 +900,6 @@ void test_1036_carry(void) __naked {
     __asm
     mov a,r4
     jnb acc.0,00976$
-    mov a,r4
     setb c
     rrc a
     mov dptr,#0x1234
@@ -928,7 +925,6 @@ void test_1036_location(void) __naked {
     __asm
     mov a,r4
     jnb acc.0,00974$
-    mov a,r4
     clr c
     rrc a
     mov dptr,#.
@@ -955,7 +951,6 @@ void test_1036_join_entry(void) __naked {
     jb 0x90,00971$
     mov a,r4
     jnb acc.0,00972$
-    mov a,r4
     clr c
     rrc a
     mov dptr,#0x1234
@@ -1623,7 +1618,7 @@ void test_1040_entry(void) __naked {
 }
 
 // =====================================================================
-// Compare and mask through A (1041a/b, 1042a/b)
+// Compare through A (1041a), mask through A (upstream 139b)
 // =====================================================================
 
 volatile __xdata uint8_t copy_input, copy_output;
@@ -1766,8 +1761,10 @@ void test_1041_read(void) __naked {
     __endasm;
 }
 
+// upstream 139b masks through A when A is dead; it is live only through this
+// port's notUsed('a'), which must see PSW and P reads
 // copy masked, another register masked, copy reloaded into A
-void test_1042a_pair(void) __naked {
+void test_139b_pair(void) __naked {
     __asm
     mov r5,a
     anl ar5,#0x07
@@ -1782,7 +1779,7 @@ void test_1042a_pair(void) __naked {
     __endasm;
 }
 
-void test_1042a_bank1(void) __naked __using(1) {
+void test_139b_bank1(void) __naked __using(1) {
     __asm
     mov r5,a
     anl ar5,#0x07
@@ -1790,21 +1787,6 @@ void test_1042a_bank1(void) __naked __using(1) {
     mov a,r5
     mov 0x91,r5
     mov 0x92,r6
-    mov 0x93,a
-    mov 0x94,psw
-    mov 0x95,dpl
-    ret
-    __endasm;
-}
-
-// second mask hits the same register
-void test_1042a_alias(void) __naked {
-    __asm
-    mov r5,a
-    anl ar5,#0x07
-    anl ar5,#0x03
-    mov a,r5
-    mov 0x91,r5
     mov 0x93,a
     mov 0x94,psw
     mov 0x95,dpl
@@ -1813,7 +1795,7 @@ void test_1042a_alias(void) __naked {
 }
 
 // PSW read between the masks
-void test_1042a_psw(void) __naked {
+void test_139b_psw(void) __naked {
     __asm
     mov r5,a
     anl ar5,#0x07
@@ -1829,7 +1811,7 @@ void test_1042a_psw(void) __naked {
 }
 
 // P read between the masks
-void test_1042a_parity(void) __naked {
+void test_139b_parity(void) __naked {
     __asm
     mov r5,a
     anl ar5,#0x07
@@ -1837,69 +1819,6 @@ void test_1042a_parity(void) __naked {
     anl ar6,#0x03
     mov a,r5
     mov 0x98,c
-    mov 0x93,a
-    mov 0x94,psw
-    mov 0x95,dpl
-    ret
-    __endasm;
-}
-
-// second mask has another entry
-void test_1042a_entry(void) __naked {
-    __asm
-    sjmp 01058$
-    mov r5,a
-    anl ar5,#0x07
-01058$:
-    anl ar6,#0x03
-    mov a,r5
-    mov 0x91,r5
-    mov 0x93,a
-    mov 0x94,psw
-    mov 0x95,dpl
-    ret
-    __endasm;
-}
-
-// register bank switched before the masks
-void test_1042a_bank_change(void) __naked {
-    __asm
-    mov r5,a
-    mov psw,#0x08
-    anl ar5,#0x07
-    anl ar6,#0x03
-    mov a,r5
-    mov 0x91,r5
-    mov 0x93,a
-    mov 0x94,psw
-    mov 0x95,dpl
-    ret
-    __endasm;
-}
-
-// first mask names the register by numeric address
-void test_1042a_numeric_alias(void) __naked {
-    __asm
-    mov r5,a
-    anl 0x05,#0x07
-    anl ar6,#0x03
-    mov a,r5
-    mov 0x91,r5
-    mov 0x93,a
-    mov 0x94,psw
-    mov 0x95,dpl
-    ret
-    __endasm;
-}
-
-// location-dependent mask
-void test_1042a_location(void) __naked {
-    __asm
-    mov r5,a
-    anl ar5,#<.
-    anl ar6,#0x03
-    mov a,r5
-    mov 0x91,r5
     mov 0x93,a
     mov 0x94,psw
     mov 0x95,dpl

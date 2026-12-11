@@ -229,15 +229,10 @@ check test_1041_changed            KEEP "1041: A changed after copy"            
 check test_1041_entry              KEEP "1041: alternate entry to compare"            '<rule 1041'
 check test_1041_location           KEEP "1041: location-dependent immediate"          '<rule 1041'
 check test_1041_read               KEEP "1041: A reloaded before compare"             '<rule 1041'
-check test_1042a_pair              FIRE "1042a: mask pair"                            '<rule 1042a '
-check test_1042a_bank1             FIRE "1042a: register bank 1"                      '<rule 1042a '
-check test_1042a_alias             KEEP "1042a: same register masked twice"           '<rule 1042a '
-check test_1042a_psw               KEEP "1042a: PSW read between masks"               '<rule 1042a '
-check test_1042a_parity            KEEP "1042a: P read between masks"                 '<rule 1042a '
-check test_1042a_entry             KEEP "1042a: alternate entry to second mask"       '<rule 1042a '
-check test_1042a_bank_change       KEEP "1042a: bank switch before masks"             '<rule 1042a '
-check test_1042a_numeric_alias     KEEP "1042a: numeric register address"             '<rule 1042a '
-check test_1042a_location          KEEP "1042a: location-dependent mask"              '<rule 1042a '
+check test_139b_pair               FIRE "139b: mask through dead A"                   'Peephole 139b'
+check test_139b_bank1              FIRE "139b: register bank 1"                       'Peephole 139b'
+check test_139b_psw                KEEP "139b: PSW read after the mask"               'Peephole 139b'
+check test_139b_parity             KEEP "139b: P read after the mask"                 'Peephole 139b'
 
 echo ""
 total=$((pass + fail))
