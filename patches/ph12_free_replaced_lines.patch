@@ -1,0 +1,104 @@
+peephole: free the lines replaced by a rule
+
+replaceRule unlinked the matched lines and never freed them.  Nothing
+else refers to them: rule variables and the label hash hold copies, the
+port scans keep no line beyond a call, and the code generator holds
+only genLine.lineHead and lineCurr.  lineCurr is the end of the list
+where the mcs51 register tracker appends its replacements; it now moves
+to the new last line when the replaced lines end there.
+
+destroy_line_list walks from lineHead instead of lineCurr, since lines
+unlinked by the tracker or the push/pop removal may leave lineCurr
+outside the list.
+
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -3736,6 +3736,7 @@
+      e.g. "mov dptr,((fie_var>>8)<<8)+fie_var" */
+   struct dbuf_s lb;
+   lineNode *comment = NULL;
++  lineNode *ohead = *shead;
+ 
+   bool mightBeVolatileAccess = false;
+   for (const lineNode *line = *shead; line != stail->next; line = line->next)
+@@ -3843,6 +3844,21 @@
+         stail->next->prev = (*shead)->prev;
+       *shead = stail->next;
+     }
++
++  /* the replaced lines are referenced from nowhere else, but the line
++     list ends at genLine.lineCurr, where the port may still append */
++  if (stail == genLine.lineCurr)
++    genLine.lineCurr = lhead ? cl : ohead->prev;
++  for (;;)
++    {
++      lineNode *next = ohead->next;
++      bool last = (ohead == stail);
++
++      freeLineNode (ohead);
++      if (last)
++        break;
++      ohead = next;
++    }
+ }
+ 
+ /* Returns true if this line is a label definition.
+--- SDCCgen.c
++++ SDCCgen.c
+@@ -59,26 +59,37 @@
+   return pl2;
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* freeLineNode - frees a peep line                                */
++/*-----------------------------------------------------------------*/
++void
++freeLineNode (lineNode * pl)
++{
++  if (pl->line)
++    Safe_free (pl->line);
++
++  if (pl->aln)
++    Safe_free (pl->aln);
++
++  Safe_free (pl);
++}
++
+ void
+ destroy_line_list (void)
+ {
+   lineNode *pl;
+ 
+-  pl = genLine.lineCurr;
++  /* walk from the head: lines unlinked by the peephole optimizer can
++     leave lineCurr outside the list */
++  pl = genLine.lineHead;
+ 
+   while (pl)
+     {
+       lineNode *p;
+ 
+-      if (pl->line)
+-        Safe_free (pl->line);
+-
+-      if (pl->aln)
+-        Safe_free (pl->aln);
+-
+       p = pl;
+-      pl = pl->prev;
+-      Safe_free (p);
++      pl = pl->next;
++      freeLineNode (p);
+     }
+   genLine.lineHead = genLine.lineCurr = NULL;
+ }
+--- SDCCgen.h
++++ SDCCgen.h
+@@ -106,6 +106,7 @@
+ 
+ lineNode *newLineNode (const char *line);
+ lineNode *connectLine (lineNode * pl1, lineNode * pl2);
++void freeLineNode (lineNode * pl);
+ void destroy_line_list (void);
+ const char *format_opcode (const char *inst, const char *fmt, va_list ap);
+ void emit_raw (const char *line);
