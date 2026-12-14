@@ -1,15 +1,15 @@
 peephole: free the lines replaced by a rule
 
-replaceRule unlinked the matched lines and never freed them.  Nothing
-else refers to them: rule variables and the label hash hold copies, the
-port scans keep no line beyond a call, and the code generator holds
-only genLine.lineHead and lineCurr.  lineCurr is the end of the list
-where the mcs51 register tracker appends its replacements; it now moves
-to the new last line when the replaced lines end there.
+replaceRule unlinked the matched lines and never freed them, and so did
+the mcs51 register tracker with the lines it replaced or deleted.
+Nothing else refers to them: rule variables and the label hash hold
+copies, the port scans keep no line beyond a call, and the code
+generator holds only genLine.lineHead and lineCurr.  lineCurr is the end
+of the list where the mcs51 register tracker appends its replacements;
+it now moves to the new last line when the replaced lines end there.
 
 destroy_line_list walks from lineHead instead of lineCurr, since lines
-unlinked by the tracker or the push/pop removal may leave lineCurr
-outside the list.
+unlinked by the push/pop removal may leave lineCurr outside the list.
 
 --- SDCCpeeph.c
 +++ SDCCpeeph.c
@@ -102,3 +102,25 @@ outside the list.
  void destroy_line_list (void);
  const char *format_opcode (const char *inst, const char *fmt, va_list ap);
  void emit_raw (const char *line);
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -1364,6 +1364,9 @@
+             pl->next->prev = last_new;
+           if (pl == *head)
+             *head = first_new;
++          if (pl == genLine.lineCurr)
++            genLine.lineCurr = last_new;
++          freeLineNode (pl);
+ 
+           pl = last_new->next;
+         }
+@@ -1376,6 +1379,9 @@
+             pl->next->prev = pl->prev;
+           if (pl == *head)
+             *head = pl->next;
++          if (pl == genLine.lineCurr)
++            genLine.lineCurr = pl->prev;
++          freeLineNode (pl);
+           pl = next;
+         }
+       else
