@@ -63,7 +63,7 @@ def run(command, *, input=None):
 
 
 def main():
-    if len(sys.argv) < 5:
+    if len(sys.argv) < 5 or not all(sys.argv[1:5]):
         raise SystemExit(__doc__)
     compiler, assembler, linker, simulator = [str(Path(x).resolve()) for x in sys.argv[1:5]]
     output = Path(sys.argv[5] if len(sys.argv) > 5 else 'tb/tmp/bank').resolve()
