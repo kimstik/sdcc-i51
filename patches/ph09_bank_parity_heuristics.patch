@@ -1,0 +1,179 @@
+mcs51: unproven bank heuristics that restore code size (research)
+
+Research only, not proven correct.  The conservative bank tracking of
+the previous patch loses some optimizations in compiler code.  These
+heuristics recover them; each rests on an assumption about code the
+compiler generates that has not been proven and is marked in the
+source with what needs proving:
+
+- "(_name + k)" destinations of functions without inline assembly are
+  bytes of relocatable objects, never PSW;
+- a register is dead at a return reached through lines that touch no
+  register byte, such as the "pop psw" epilogue of a critical function;
+- inline assembly made only of nop lines keeps a function free of
+  inline assembly;
+- in functions without inline assembly, a computed jump or a
+  dispatching ret keeps the bank, so its bank is joined into every
+  line, label offsets do not make all lines unknown, and .db/.dw jump
+  table lines are data that is never executed.
+
+The only evidence is parity: on the compiled test corpus the code is
+instruction for instruction the same as without bank tracking, and
+the bank tests still pass.
+
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -211,6 +211,20 @@
+     }
+ }
+ 
++// Parity heuristic: unproven assumption. Inline assembly of only "nop" (delay macros), blank and comment lines
++// neither selects a bank nor takes code addresses. To prove: such iCode emits exactly these lines and no label.
++static bool bank_asm_neutral (const char *s)
++{
++  if (!s) return false;
++  while (*s) {
++    s += strspn (s, " \t\r\n");
++    if (*s == ';') s += strcspn (s, "\n");
++    else if (!strncmp (s, "nop", 3) && (!s[3] || strchr (" \t\r\n;", s[3]))) s += 3;
++    else if (*s) return false;
++  }
++  return true;
++}
++
+ void mcs51BankBegin (const iCode *lic)
+ {
+   // Absolute objects among the operands, for local ones directOperandSymbol cannot find.
+@@ -218,7 +232,7 @@
+   bank_env_clear (&bankAbsolute);
+   bankPswC = false;
+   for (; lic; lic = lic->next) {
+-    if (lic->op == INLINEASM) asmFree = false;
++    if (lic->op == INLINEASM && !bank_asm_neutral (IC_INLINE (lic))) asmFree = false; // parity heuristic
+     bank_absolute (lic->left); bank_absolute (lic->right); bank_absolute (lic->result);
+   }
+   bankAsmFree = asmFree;
+@@ -284,7 +298,9 @@
+       strcmp (dst, "a") && strcmp (dst, "b") && strcmp (dst, "dptr") && strcmp (dst, "c") && strcmp (dst, "cy") && !bank_other_sfr (dst)) {
+     const symbol *sym = directOperandSymbol (dst);
+     // Without inline assembly every other C name is a relocatable object: direct DATA addresses below 0x80, never PSW.
+-    if (!sym && !(bankAsmFree && dst[0] == '_')) { *barrier = true; return 15; }
++    // Parity heuristic: unproven assumption. "(_name + k)" is a byte of such an object.
++    // To prove: an unresolved compiler name plus offset never reaches 0xd0 (objects end below 0x80).
++    if (!sym && !(bankAsmFree && (dst[0] == '_' || (dst[0] == '(' && dst[1] == '_')))) { *barrier = true; return 15; }
+   }
+   if (!writes || !((!bit && addr == 0xd0) || (bit && (addr == 0xd3 || addr == 0xd4)))) return in;
+   *barrier = true;
+@@ -361,7 +377,7 @@
+   bankCache.lineSlot = Safe_alloc (sizeof (size_t) * bankCache.slots);
+   bankCache.labelSlot = Safe_alloc (sizeof (size_t) * bankCache.slots);
+   for (size_t k = 0; k < bankEntryCount; k++) bank_env_push (&bankCache.env, bankAliases.item[k].name, bankAliases.item[k].address);
+-  bool unknownLabels = false, unknownAll = false;
++  bool unknownLabels = false, unknownAll = false, computed = false;
+   size_t i = 0;
+   for (lineNode *p = head; p; p = p->next, i++) {
+     bankFact *f = &bankCache.fact[i];
+@@ -384,7 +400,13 @@
+       continue;
+     }
+     // Computed control flow and code addresses held as data can reach any local label.
+-    if (*text == '.') { unknownLabels |= bank_label_ref (text, text + strlen (text)); continue; }
++    if (*text == '.') {
++      unknownLabels |= bank_label_ref (text, text + strlen (text));
++      // Parity heuristic: unproven assumption. A jump table of compiler code is data, never executed; data in inline
++      // assembly may be code. To prove: compiler .db/.dw lines are only reached as movc operands.
++      f->plain = bankAsmFree && (!strncmp (text, ".db", 3) || !strncmp (text, ".dw", 3)) && isspace ((unsigned char)text[3]);
++      continue;
++    }
+     for (int n = 0; n < 3; n++) {
+       const char *arg = lineArg (&t, n);
+       while (arg && isspace ((unsigned char)*arg)) arg++;
+@@ -392,10 +414,11 @@
+       const char *end = argEnd (arg);
+       if (!bank_label_ref (arg, end)) continue;
+       unknownLabels = true;
+-      // An offset from a label may reach a line without label.
+-      for (const char *s = arg + 1; s < end; s++) if (*s == '+' || *s == '-') unknownAll = true;
+-    }
+-    if (lineIsInst (&t, "jmp")) unknownLabels = true;
++      // An offset from a label may reach a line without label; in compiler code the dispatch join below covers every line
++      // (parity heuristic).
++      for (const char *s = arg + 1; s < end && !bankAsmFree; s++) if (*s == '+' || *s == '-') unknownAll = true;
++    }
++    computed |= lineIsInst (&t, "jmp");
+     if ((lineIsInst (&t, "lcall") || lineIsInst (&t, "acall")) && strchr (text, '$')) { unknownLabels = true; f->target = -2; }
+     bool jump = lineIsInst (&t, "sjmp") || lineIsInst (&t, "ajmp") || lineIsInst (&t, "ljmp");
+     bool cond = lineIsInst (&t, "jb") || lineIsInst (&t, "jnb") || lineIsInst (&t, "jbc") || lineIsInst (&t, "jc") || lineIsInst (&t, "jnc") ||
+@@ -413,19 +436,29 @@
+     // Only a jump to another module's symbol leaves the function; anything else unresolved may land on any line.
+     if (!t && (!bank_symbol (s, len) || s[len - 1] == '$')) unknownAll = true;
+   }
++  // Parity heuristic: unproven assumption. A computed jump, or a return to a pushed code address, keeps the bank:
++  // wherever it lands, the bank is its own. Compiler code names such addresses only as local labels, so the join over
++  // the function covers every target. Inline assembly may form code addresses otherwise: its labels stay unknown.
++  // To prove: compiler code reaches jmp @a+dptr and dispatching ret only with code addresses of its own function.
++  bool joinAll = bankAsmFree && (computed || unknownLabels);
++  if (!bankAsmFree && computed) unknownLabels = true;
+   for (i = 0; i < count; i++) {
+     bankFact *f = &bankCache.fact[i];
+     if (unknownAll) f->in = 15;
+     else if (!i) f->in = bankEntry;
+-    else if (f->label && (unknownLabels || !memchr (f->label, '$', f->labelLen)))
++    else if (f->label && ((unknownLabels && !bankAsmFree) || !memchr (f->label, '$', f->labelLen)))
+       f->in = currFunc && strlen (currFunc->rname) == f->labelLen && !strncmp (f->label, currFunc->rname, f->labelLen) ? bankEntry : 15;
+   }
+   bool changed;
++  unsigned dispatch = 0;
+   do {
+     changed = false;
+     for (i = 0; i < count; i++) {
+       bankFact *f = &bankCache.fact[i];
++      if (joinAll && (f->in | dispatch) != f->in) { f->in |= dispatch; changed = true; }
+       if (!f->in) continue;
++      if (joinAll && !f->plain && (lineIsInst (f->line, "jmp") || lineIsInst (f->line, "ret") || lineIsInst (f->line, "reti")) && (dispatch | f->in) != dispatch)
++        { dispatch |= f->in; changed = true; }
+       bankView v = {bankCache.env.item, f->env};
+       f->barrier = false;
+       f->out = f->plain ? f->in : bank_transfer (f->in, f->line->line, v, &f->barrier);
+@@ -498,6 +531,31 @@
+   return true;
+ }
+ 
++// Parity heuristic: unproven assumption. Lines up to a return that reach no register byte, e.g. the "pop psw" epilogue
++// of a critical function: whatever bank they select, a register is dead at the return as it is in any bank.
++// To prove: scan4op treats ret/reti as the end of every register's life and the listed lines reach no IRAM below 0x20.
++static bool bank_exit (const lineNode *p)
++{
++  bankView none = {NULL, 0};
++  for (; p; p = p->next) {
++    if (!p->line || p->isComment || p->isDebug) continue;
++    const char *text = p->line + strspn (p->line, " \t");
++    if (!*text || *text == ';') continue;
++    lineNode t = *p; t.line = (char *)text;
++    if (lineIsInst (&t, "ret") || lineIsInst (&t, "reti")) return true;
++    bool any = false;
++    bank_regs_match (text, 0, none, &any);
++    if (any) return false;
++    // Bit operations reach the bit-addressable area, SFRs, A or C, never 0x00-0x1f; push and pop of an SFR.
++    char src[4];
++    if (lineIsInst (&t, "setb") || lineIsInst (&t, "clr") || lineIsInst (&t, "cpl")) continue;
++    if (lineIsInst (&t, "mov") && bank_operand (lineArg (&t, 1), src, sizeof (src)) && !strcmp (src, "c")) continue;
++    if ((lineIsInst (&t, "pop") || lineIsInst (&t, "push")) && bank_address (lineArg (&t, 0), none, false) >= 0x80) continue;
++    return false;
++  }
++  return false;
++}
++
+ // scan4op may follow a register only through lines that keep one known bank naming it.
+ bool mcs51BankScan (lineNode *head, lineNode *line)
+ {
+@@ -505,7 +563,8 @@
+   int b = f ? bank_number (f->in) : -1;
+   bool any = false;
+   bankView v = f ? (bankView){bankCache.env.item, f->env} : (bankView){NULL, 0};
+-  return b >= 0 && (f->plain || (f->out == f->in && !f->barrier)) && bank_regs_match (line->line, b, v, &any);
++  return (b >= 0 && (f->plain || (f->out == f->in && !f->barrier)) && bank_regs_match (line->line, b, v, &any)) ||
++    bank_exit (line); // parity heuristic
+ }
+ 
+ static int bank_reg_index (const char *operand)
