@@ -800,11 +800,10 @@ rule-level normalization checks for known and unknown banks.
        if (0 <= regIdx)
          {
            void* swap = Safe_malloc (sizeof regs8051[A_IDX].rtrack);
-@@ -1159,6 +1658,73 @@
-   return false;
+@@ -1160,6 +1659,73 @@
  }
  
-+
+ 
 +
 +// Track one line in bankCurrent with the equates of bankScope.  A register byte reached through a direct address
 +// of another or an unknown bank is no tracked register: forget only what the line may change.
@@ -871,9 +870,19 @@ rule-level normalization checks for known and unknown banks.
 +  }
 +  return bank_update (line);
 +}
- 
++
  /* The state a jump carries to its label.  A local label with that one
     reference that no code falls into resumes from it instead of from
+    nothing; the state of every other label is unknown. */
+@@ -1177,7 +1743,7 @@
+ static const char *rtrack_jump_label (const char *line, size_t *len)
+ {
+   const char *s = strrchr (line, ',');
+-  s = s ? s + 1 : line + strcspn (line, "\t");
++  s = s ? s + 1 : line + strcspn (line, " \t");
+   while (isblank ((unsigned char) *s))
+     s++;
+   *len = strcspn (s, " \t;");
 @@ -1279,6 +1845,10 @@
  
    assert (genLine.lineCurr);
