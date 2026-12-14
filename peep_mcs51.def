@@ -249,90 +249,6 @@ replace {
 // so 'N' %base %target yields op[0]=target, op[1]=base, op[2]=N.
 // ---------------------------------------------------------------------------
 
-// sequential xdata access - collapse mov dptr to inc dptr
-// movx %3,%4 matches both @dptr,a (write) and a,@dptr (read).
-// movx never modifies dptr on any 8051 variant.
-// 24 hits, 5/17 projects. Chains up to 5 deep (USB descriptor writes)
-replace tail restart {
-	mov	dptr,%1
-	movx	%3,%4
-	mov	dptr,%2
-} by {
-	;	<rule 1012 sequential dptr collapsed to inc>
-	mov	dptr,%1
-	movx	%3,%4
-	inc	dptr
-} if operandOffset('1' %1 %2)
-
-// sequential xdata read with register save
-// mov dptr / movx a,@dptr / mov Rn,a / mov dptr -> inc dptr
-// 1 hit, 1/17 projects (multi-byte struct reads)
-replace tail restart {
-	mov	dptr,%1
-	movx	a,@dptr
-	mov	%3,a
-	mov	dptr,%2
-} by {
-	;	<rule 1012d sequential dptr read+reg collapsed to inc>
-	mov	dptr,%1
-	movx	a,@dptr
-	mov	%3,a
-	inc	dptr
-} if operandOffset('1' %1 %2), same(%3 'r0' 'r1' 'r2' 'r3' 'r4' 'r5' 'r6' 'r7' 'b')
-
-// sequential xdata write from register or immediate
-// mov dptr / mov a,%3 / movx @dptr,a / mov dptr -> inc dptr
-// %3 matches both Rn and #imm
-// 14 hits, 4/17 projects. %3 captures r0-r7 and #imm uniformly
-replace tail restart {
-	mov	dptr,%1
-	mov	a,%3
-	movx	@dptr,a
-	mov	dptr,%2
-} by {
-	;	<rule 1012e sequential dptr reg+write collapsed to inc>
-	mov	dptr,%1
-	mov	a,%3
-	movx	@dptr,a
-	inc	dptr
-} if operandOffset('1' %1 %2)
-
-// sequential xdata zero-fill (clr a between mov dptr and movx)
-// Base 1012 doesn't match: clr a between mov dptr and movx breaks 3-line pattern.
-// 1012e doesn't match: clr a is not mov a,%3.
-// 12 hits, 7/17 projects. Chains benefit from rule 1005b after 1012f.
-replace tail restart {
-	mov	dptr,%1
-	clr	a
-	movx	@dptr,a
-	mov	dptr,%2
-} by {
-	;	<rule 1012f sequential dptr zero-fill collapsed to inc>
-	mov	dptr,%1
-	clr	a
-	movx	@dptr,a
-	inc	dptr
-} if operandOffset('1' %1 %2)
-
-// sequential xdata write with a register load before the next address
-// mov dptr / mov a,%3 / movx @dptr,a / mov Rn,%5 / mov dptr -> inc dptr
-// Extends 1012e: the load writes only Rn or B, never DPL/DPH. A direct
-// destination is rejected because it may be DPL, DPH or DPS.
-replace tail restart {
-	mov	dptr,%1
-	mov	a,%3
-	movx	@dptr,a
-	mov	%4,%5
-	mov	dptr,%2
-} by {
-	;	<rule 1012g sequential dptr write+load collapsed to inc>
-	mov	dptr,%1
-	mov	a,%3
-	movx	@dptr,a
-	mov	%4,%5
-	inc	dptr
-} if operandOffset('1' %1 %2), same(%4 'r0' 'r1' 'r2' 'r3' 'r4' 'r5' 'r6' 'r7' 'b')
-
 // ---------------------------------------------------------------------------
 // CANDIDATE RULES (not yet implemented)
 // ---------------------------------------------------------------------------
@@ -461,39 +377,6 @@ replace {
 	%9	%2,%3
 	movx	@dptr,a
 } if same(%9 'orl' 'anl' 'xrl'), notSame(%2 'dpl' 'dph')
-
-// ---------------------------------------------------------------------------
-// Redundant DPTR reload after read + save + modify
-// mov dptr / movx a,@dptr / mov Rn,a / dec Rn / mov dptr (same)
-// dptr unchanged through mov+dec. 3 hits, 1/17 projects.
-// ---------------------------------------------------------------------------
-
-replace {
-	mov	dptr,%1
-	movx	a,@dptr
-	mov	%2,a
-	dec	%2
-	mov	dptr,%1
-} by {
-	;	<rule 1017a redundant dptr reload after read+save+dec removed>
-	mov	dptr,%1
-	movx	a,@dptr
-	mov	%2,a
-	dec	%2
-} if notSame(%2 'dpl' 'dph')
-
-// read + orl variant. 3 hits in ch552_usb_knob.
-replace {
-	mov	dptr,%1
-	movx	a,@dptr
-	orl	%2,a
-	mov	dptr,%1
-} by {
-	;	<rule 1017b redundant dptr reload after read+orl removed>
-	mov	dptr,%1
-	movx	a,@dptr
-	orl	%2,a
-} if notSame(%2 'dpl' 'dph')
 
 // ---------------------------------------------------------------------------
 // mul ab by power-of-2 strength reduction

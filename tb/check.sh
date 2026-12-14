@@ -29,6 +29,11 @@ check() {
     fi
 }
 
+# Optional checks for the separately loaded superseded rules.
+if [ "${2:-}" = "--obsolete" ]; then
+    source "$(dirname "$0")/check_obsolete.sh"
+fi
+
 echo "=== SHOULD FIRE ==="
 check test_1001_bool_test        FIRE "1001: cjne/cpl -> add"
 check test_1013_zero_pair        FIRE "1013: consecutive zero-load" '<rule 1013 '
@@ -42,10 +47,8 @@ check test_1013_acc_live         KEEP "1013: A live, must not fire"
 check test_1008_carry_live       KEEP "1008: CY live, must not fire"
 check test_literal_call_acc_unknown KEEP "literal call: A unknown"
 check test_1010_pointer_dependency KEEP "1010: source uses temporary as pointer" '<rule 1010 '
-check test_1012d_dpl_write        KEEP "1012d: save modifies DPTR" '<rule 1012d '
 check test_1013_word_destination KEEP "1013: destination is 16-bit" '<rule 1013 '
 check test_1013_parity_live      KEEP "1013: parity remains live" '<rule 1013 '
-check test_1012_expression_tail KEEP "1012: unsupported address expression" '<rule 1012'
 
 echo ""
 echo "=== Plain C tests ==="
@@ -168,14 +171,7 @@ check test_copy_label_restore    KEEP "copy: DPTR restore at single-entry label"
 
 echo ""
 echo "=== Sequential DPTR store with register load ==="
-check test_1012g_reg               FIRE "1012g: register load between stores"         '<rule 1012g '
-check test_1012g_volatile          FIRE "1012g: volatile target, same accesses"       '<rule 1012g '
 check test_1012g_plain             FIRE "rtrack: plain C byte split"                  'genFromRTrack-7 '
-check test_1012g_dpl               KEEP "1012g: load writes DPL"                      '<rule 1012g '
-check test_1012g_direct            KEEP "1012g: direct destination may be DPL"        '<rule 1012g '
-check test_1012g_psw               KEEP "1012g: bank switch"                          '<rule 1012g '
-check test_1012g_offset            KEEP "1012g: offset is not one"                    '<rule 1012g '
-check test_1012g_label             KEEP "1012g: alternate entry"                      '<rule 1012g '
 
 echo ""
 echo "=== Single-bit tests ==="

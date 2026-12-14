@@ -181,6 +181,9 @@ jobs:
           sdcc-test/src/sdcc -mmcs51 --peep-asm --fverbose-asm -I sdcc-test/device/include -S -o tb/tmp/tests.asm tb/tests.c
           bash tb/check.sh tb/tmp/tests.asm
           sdas8051 -plosgff tb/tmp/tests.asm
+          sdcc-test/src/sdcc -mmcs51 --peep-asm --fverbose-asm --peep-file peep_mcs51_obsolete.def -I sdcc-test/device/include -S -o tb/tmp/tests-obsolete.asm tb/tests.c
+          bash tb/check.sh tb/tmp/tests-obsolete.asm --obsolete
+          sdas8051 -plosgff tb/tmp/tests-obsolete.asm
 
   cross-win64:
     if: ${{ !inputs.flags_only }}
