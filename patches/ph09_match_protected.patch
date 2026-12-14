@@ -1,0 +1,27 @@
+peephole: a rule match must not extend into a protected line
+
+peepHole checks the protected flag (isInline) only on the line where a
+match starts, so a rule can continue into inline assembler or into the
+lines mcs51 code generation protects (lcall sdcc_xpush_regs and
+sdcc_xpop_regs).  Without --peep-asm,
+
+    if (x) { __asm sjmp .+4 __endasm; }
+
+became "jnz .+4": rule 108.b took the inline sjmp as its second line and
+the position relative jump moved two bytes, landing elsewhere.
+
+matchRule now fails when a further matched line is protected.
+
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -3499,6 +3499,10 @@
+           continue;
+         }
+ 
++      /* a match must not extend into a protected line, e.g. inline assembler */
++      if (spl->isInline)
++        return false;
++
+       if (!matchLine (spl->line, rpl->line, &pr->vars))
+         return false;
+ 
