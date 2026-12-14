@@ -1,4 +1,4 @@
-mcs51: stop liveness scans at a call in inline asm
+mcs51: stop liveness scans at a call or return in inline asm
 
 With --peep-asm the liveness scans walk through inline assembler.  An
 lcall there has no CALL iCode, so termScanAtFunc took it for a runtime
@@ -8,14 +8,20 @@ helper and continued; in
 
 rule 303 removed "mov r6,#5" although the callee may read r6.  An
 "lcall N$" in inline asm was followed as a jump, and the ret of that
-subroutine ended the scan as if the function returned.
+subroutine ended the scan as if the function returned.  A ret in inline
+asm, typically in a naked helper with its own register convention like
+_gptrput, was taken as a return under the calling convention, so the
+restore of a saved register before it was removed.
 
-The scans now stop at an lcall or acall from inline assembler: neither
-the registers the callee reads nor the place it returns to are known.
+The scans now stop at an lcall or acall from inline assembler, where
+neither the registers the callee reads nor the place it returns to are
+known, and at a ret or reti from inline assembler.  A call line without
+iCode is treated like one from inline asm: a peephole replacement
+spanning inline asm and generated code may leave the line without one.
 
 --- mcs51/peep.c
 +++ mcs51/peep.c
-@@ -201,6 +201,15 @@
+@@ -201,6 +201,26 @@
          }
      }
    return NULL;
@@ -28,19 +34,30 @@ the registers the callee reads nor the place it returns to are known.
 +isInlineAsm (const lineNode *pl)
 +{
 +  return pl->ic && pl->ic->op == INLINEASM;
++}
++
++/*-----------------------------------------------------------------*/
++/* isCompilerCall - returns TRUE if a call line is known to come   */
++/* from code generation: a peephole replacement spanning iCodes    */
++/* may leave a line without iCode, which hides its origin          */
++/*-----------------------------------------------------------------*/
++static bool
++isCompilerCall (const lineNode *pl)
++{
++  return pl->ic && pl->ic->op != INLINEASM;
  }
  
  /*-----------------------------------------------------------------*/
-@@ -448,6 +457,8 @@
+@@ -448,6 +468,8 @@
              if (strncmp ("acall", (*pl)->line, 5) == 0)
                {
                  /* for comments see 'lcall' */
-+                if (isInlineAsm (*pl))
++                if (!isCompilerCall (*pl))
 +                  return S4O_ABORT;
                  ret = termScanAtFunc (*pl, rIdx);
                  if (ret != S4O_CONTINUE)
                    return ret;
-@@ -498,6 +509,12 @@
+@@ -498,6 +520,12 @@
              if (strncmp ("lcall", (*pl)->line, 5) == 0)
                {
                  const char *p = (*pl)->line+5;
@@ -48,8 +65,19 @@ the registers the callee reads nor the place it returns to are known.
 +                /* a call in inline assembler (--peep-asm): neither the
 +                   registers the callee reads nor the place it returns
 +                   to are known */
-+                if (isInlineAsm (*pl))
++                if (!isCompilerCall (*pl))
 +                  return S4O_ABORT;
                  while (*p == ' ' || *p == '\t')
                    p++;
                  while (isdigit (*p))
+@@ -541,6 +569,10 @@
+               return S4O_PUSHPOP;
+             break;
+           case 'r':
++            /* a return in inline assembler (--peep-asm), e.g. in a naked
++               function, need not follow the calling convention */
++            if (isInlineAsm (*pl))
++              return S4O_ABORT;
+             if (strncmp ("reti", (*pl)->line, 4) == 0)
+               return S4O_TERM;
+ 

@@ -14,6 +14,7 @@ _Noreturn void boot_vec(void) __naked { __asm ljmp 0x3800 __endasm; }
 // =====================================================================
 
 // 01: rule 1013 - consecutive zero-load -> clr a / mov Rn,a
+// (a is overwritten before ret: what an inline ret leaves live is unknown)
 void test_1013_zero_pair(void) __naked {
     __asm
     mov  r0,#0x00
@@ -21,6 +22,7 @@ void test_1013_zero_pair(void) __naked {
 00011$:
     mov  0x80,r0
     mov  0x81,r1
+    mov  a,r2
     ret
     __endasm;
 }
@@ -34,9 +36,11 @@ void test_1001_bool_test(void) __naked {
 00022$:
     jc   00023$
     mov  0x80,r0
+    mov  a,r2
     ret
 00023$:
     mov  0x81,r0
+    mov  a,r2
     ret
     __endasm;
 }
