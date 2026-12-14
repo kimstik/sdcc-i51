@@ -15,6 +15,9 @@ unsigned long shift_wide(unsigned char x) { unsigned long y = (unsigned long)x <
 unsigned int shift_bank(unsigned char x) __using(1) { unsigned int y = (unsigned int)x << 3; return y + 1; }
 unsigned int shift_narrow_long(unsigned long x) { return (unsigned int)(x >> 5); }
 unsigned int shift_narrow_one(unsigned long x) { return (unsigned int)(x >> 1); }
+// Reduced arithmetic from sigrok fx2lib/lib/serial.c:sio0_init (not its I/O).
+unsigned int shift_narrow_serial(unsigned long x, unsigned int baud) { x /= baud; x += 1; x /= 2; return 0xffff - (unsigned int)x; }
+unsigned long shift_narrow_serial_full(unsigned long x, unsigned int baud) { x /= baud; x += 1; x /= 2; return x; }
 unsigned int shift_narrow_two(unsigned long x) { return (unsigned int)(x >> 2); }
 unsigned char shift_narrow_byte(unsigned int x) { return (unsigned char)(x >> 3); }
 unsigned char shift_narrow_byte_two(unsigned int x) { return (unsigned char)(x >> 2); }
@@ -58,7 +61,7 @@ def main():
             if name == 'volatile':
                 reads = re.findall(r'^\s*mov\s+(?:a|r[0-7]),\s*_shift_input\s*$', body, re.M)
                 checks.append((f'{mode} volatile: two reads', len(reads) == 2))
-        for name, expected in [('long', 2), ('one', 2), ('two', 2), ('byte', 1), ('byte_two', 0), ('four', 1), ('six', 1), ('seven', 1),
+        for name, expected in [('long', 2), ('one', 2), ('serial', 2), ('serial_full', 0), ('two', 2), ('byte', 1), ('byte_two', 0), ('four', 1), ('six', 1), ('seven', 1),
                                ('signed', 2), ('bank', 2), ('full', 0), ('multi', 0), ('bool', 0), ('volatile', 0), ('eight', 0), ('variable', 0), ('bitint', 0)]:
             match = re.search(rf'^_shift_narrow_{name}:\s*\n(.*?)(?=^_[A-Za-z_]\w*:|\Z)', asm, re.M | re.S)
             body = match[1] if match is not None else ''

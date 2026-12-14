@@ -6,9 +6,53 @@ still supplies bits to the live part; shifts by one or two seed CY from
 that untouched byte on each pass. Other storage and use patterns retain
 the existing lowering. No peephole or new global liveness analysis.
 
+Origin and real-source checks (SDCC r17431, identical flags and peepholes):
+
+- HML_FwLib_STC12, https://github.com/IOsetting/HML_FwLib_STC12
+  revision aa3d1c3e2b2f328d81d15ac92f1347536c2a3c47.
+  src/rcc.c:102 and src/tim.c:375, res = (uint16_t)(256 - max/baud/32).
+  These are the original E075 dead-high-shift observations. Both now use
+  genRightShiftNarrow (5), live 2. Assembled CSEG: rcc 344 -> 328 bytes,
+  tim 1082 -> 1066 bytes. The dead high stage and its input copy disappear.
+  Test with -mmcs51 --model-small --fverbose-asm -I<project>/inc, compiling
+  the original translation units with and without this patch.
+  Both builds warn that the unspecified clock defaults to 11.0592 MHz.
+
+- sigrok-firmware-fx2lafw, https://github.com/sigrokproject/sigrok-firmware-fx2lafw
+  revision 0f2d3242ffb5582e5b9a018ed9ae9812d517a56e.
+  fx2lib/lib/serial.c:52-54, tmp /= 2; hl = 0xFFFF - (WORD)tmp.
+  This is the original E072 carry-chain observation. The refined use
+  check covers it: serial CSEG 227 -> 225 bytes.
+  Test with -mmcs51 --model-small --fverbose-asm and include paths for
+  the project's include and fx2lib/include directories.
+
+CSEG figures are assembled translation-unit sizes, not linked firmware
+sizes or hardware execution results. The hand-written reduced examples
+and generated arithmetic tests supplement, not replace, these checks.
+
+The result use set can retain the defining shift after live-range
+splitting replaces its input. Ignore that self-entry only when neither
+input reads the result; require the adjacent cast as the sole other use.
+Do not change global def/use metadata in this backend specialization.
+
+Additional real-source check: sigrok fx2lib/lib/setupdat.c, signed 16-bit
+right shift by 3 narrowed to a byte, CSEG 919 -> 912 bytes. Across all
+102 C units of the two revisions above, 96 compile with both compilers:
+four shrink by 41 bytes total, none grow. Six scope firmware units fail
+with both compilers (error 379: incomplete samplerates element type).
+This is translation-unit coverage, not a full firmware build.
+
+The four changed units also compile and assemble in medium, large, huge
+and small --stack-auto configurations. Total CSEG savings are 41 bytes
+per configuration except huge (44 bytes, including downstream layout
+and peephole effects). Do not add savings across configurations.
+HML_FwLib_8051 revision f15ad51f93a8c5f62a492b74d20545fe4e8e7000 is a
+negative cross-project check: all six library units compile with the
+project's size-oriented flags, with unchanged CSEG sizes.
+
 --- mcs51/gen.c
 +++ mcs51/gen.c
-@@ -10735,6 +10735,74 @@
+@@ -10735,6 +10735,84 @@
      }
  }
  
@@ -20,9 +64,19 @@ the existing lowering. No peephole or new global liveness analysis.
 +  int size = AOP_SIZE (result);
 +  int liveSize, i, j, pass;
 +
++  if (!IS_ITEMP (result) || !IS_ITEMP (left))
++    return false;
++
++  // Live-range splitting may leave the defining instruction in the use set.
++  // Ignore only that entry, and only when neither input reads the result.
++  int uses = bitVectnBitsOn (OP_USES (result));
++  if (bitVectBitValue (OP_USES (result), ic->key) &&
++      !isOperandEqual (left, result) && !isOperandEqual (IC_RIGHT (ic), result))
++    uses--;
++
 +  if (!cast || cast->op != CAST || !IS_ITEMP (result) || !IS_ITEMP (left) ||
 +      !isOperandEqual (IC_RIGHT (cast), result) ||
-+      bitVectnBitsOn (OP_USES (result)) != 1 || !bitVectBitValue (OP_USES (result), cast->key) ||
++      uses != 1 || !bitVectBitValue (OP_USES (result), cast->key) ||
 +      !IS_INTEGRAL (operandType (left)) || IS_BITINT (operandType (left)) ||
 +      bitsForType (operandType (left)) != size * 8 ||
 +      !IS_INTEGRAL (operandType (result)) || IS_BITINT (operandType (result)) ||
@@ -83,7 +137,7 @@ the existing lowering. No peephole or new global liveness analysis.
  /*-----------------------------------------------------------------*/
  /* genRightShiftLiteral - right shifting by known count            */
  /*-----------------------------------------------------------------*/
-@@ -10762,7 +10830,9 @@
+@@ -10762,7 +10840,9 @@
    /* I suppose that the left size >= result size */
    wassert ((int)getSize (operandType (left)) >= size);
  
