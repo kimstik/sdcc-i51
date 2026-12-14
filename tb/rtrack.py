@@ -24,9 +24,6 @@ CASES = [
     ('increment carries', 'mov\tdptr,#(_aa + 255)\ninc\tdptr\nmov\tdptr,#(_aa + 256)\nmovx\t@dptr,a', 'mov\tdptr,#(_aa + 256)', False),
     ('different symbol', 'mov\tdptr,#_aa\nmov\tdptr,#(_bb + 1)\nmovx\t@dptr,a', 'mov\tdptr,#(_bb + 1)', True),
     ('unknown high byte', 'mov\tdptr,#_aa\nmov\tdph,r7\nmov\tdptr,#(_aa + 1)\nmovx\t@dptr,a', 'mov\tdptr,#(_aa + 1)', True),
-    ('location counter', 'mov\tdptr,#(_aa + 1 + .)\ninc\tdptr\nmov\tdptr,#(_aa + 2 + .)\nmovx\t@dptr,a', 'mov\tdptr,#(_aa + 2 + .)', True),
-    # "." differs between two equal lines
-    ('location counter repeated', 'mov\tdptr,#(_aa + .)\nmovx\t@dptr,a\nmov\tdptr,#(_aa + .)\nmovx\t@dptr,a', 'mov\tdptr,#(_aa + .)', True),
     ('offset wraps', 'mov\tdptr,#(_aa + 65535)\ninc\tdptr\nmov\tdptr,#_aa\nmovx\t@dptr,a', 'mov\tdptr,#_aa', True),
     ('call', 'mov\tdptr,#_aa\nlcall\t_external\nmov\tdptr,#(_aa + 1)\nmovx\t@dptr,a', 'mov\tdptr,#(_aa + 1)', True),
     # 11 / 3 leaves A = 3, B = 2; a remainder taken from the quotient would claim B = 0
@@ -48,6 +45,17 @@ CASES = [
     ('copy back', 'mov\tr7,a\nmov\ta,r7\nmov\t0x90,a', 'mov\ta,r7', False),
 ]
 
+# inline asm using "." stays protected, so lines with the location counter
+# reach the tracker only from a peephole rule: the rule replaces the line
+# "mov dptr,#_here" by the asm, which the tracker sees after the peephole pass
+RULED = [
+    # shows that the tracker works on the lines of the rule
+    ('ruled same symbol', 'mov\tdptr,#_aa\ninc\tdptr\nmov\tdptr,#(_aa + 1)', 'mov\tdptr,#(_aa + 1)', False),
+    ('location counter', 'mov\tdptr,#(_aa + 1 + .)\ninc\tdptr\nmov\tdptr,#(_aa + 2 + .)', 'mov\tdptr,#(_aa + 2 + .)', True),
+    # "." differs between two equal lines
+    ('location counter repeated', 'mov\tdptr,#(_aa + .)\nmovx\t@dptr,a\nmov\tdptr,#(_aa + .)', 'mov\tdptr,#(_aa + .)', True),
+]
+
 # protected inline asm stays as written, both during generation (--no-peep)
 # and when the peephole pass re-runs the tracker; name, options, asm, line
 PROTECTED = [
@@ -64,10 +72,17 @@ def main():
     passed = 0
     cases = [(name, ['--peep-asm', '--no-peep'], asm, line, keep) for name, asm, line, keep in CASES]
     cases += [(f'{name}{peep}', options + peep.split(), asm, line, True) for name, options, asm, line in PROTECTED for peep in ('', ' --no-peep')]
+    cases += [(name, ['--peep-asm', '--peep-file'], asm, line, keep) for name, asm, line, keep in RULED]
     for i, (name, options, asm, line, keep) in enumerate(cases):
         asmfile = out / f'case{i}.asm'
         asmfile.unlink(missing_ok=True)
-        run = subprocess.run([compiler, '-mmcs51', '--c1mode', *options, '-o', str(asmfile)], input=SOURCE % asm, text=True)
+        source = SOURCE % asm
+        if options[-1:] == ['--peep-file']:
+            rule = out / f'case{i}.def'
+            rule.write_text('replace {\n\tmov\tdptr,#_here\n} by {\n\t%s\n}\n' % asm.replace('\n', '\n\t'), encoding='utf-8')
+            options = options + [str(rule)]
+            source = SOURCE % 'mov\tdptr,#_here\nmovx\t@dptr,a'
+        run = subprocess.run([compiler, '-mmcs51', '--c1mode', *options, '-o', str(asmfile)], input=source, text=True)
         lines = [l.split(';')[0].strip() for l in asmfile.read_text(encoding='utf-8').splitlines()] if asmfile.exists() else []
         written, left = asm.split('\n').count(line), lines.count(line)
         ok = run.returncode == 0 and (left == written if keep else left < written)
