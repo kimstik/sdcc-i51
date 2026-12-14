@@ -22,9 +22,14 @@ Consumers:
 - register tracking indexes Rn and arN by the physical byte of the
   current bank; a write to another bank's byte forgets only the written
   operand, an unknown bank forgets all registers;
-- scan4op stops at a line whose bank is not one known bank;
-- a peephole rule touching registers (matched or replacement text)
-  applies only inside one known bank whose arN equates name that bank.
+- scan4op continues through lines of one known bank, or of an
+  unknown but unchanged bank that name no arN and no direct address
+  of a register byte;
+- a peephole rule naming arN (matched or replacement text) applies
+  only inside one known bank whose arN equates name that bank; a rule
+  naming only Rn, introducing no Rn the matched lines do not name,
+  applies wherever its lines keep the bank, since Rn always names the
+  current bank.
 
 Facts are cached per list version; replaceRule, retrack splices and
 push/pop removal bump the version.
@@ -150,7 +155,7 @@ rule-level normalization checks for known and unknown banks.
        /* remove popPl from list */
 --- mcs51/rtrack.c
 +++ mcs51/rtrack.c
-@@ -70,6 +70,456 @@
+@@ -70,6 +70,505 @@
    return regidx [num & 0x7];
  }
  
@@ -558,6 +563,45 @@ rule-level normalization checks for known and unknown banks.
 +  return true;
 +}
 +
++// Whether line names a register by its direct alias arN (or ar%N in a rule template).
++static bool bank_ar_token (const char *line)
++{
++  for (const char *s = line; s && *s && *s != ';'; s++)
++    if (s[0] == 'a' && bank_reg_token (line, s) >= 0) return true;
++  return false;
++}
++
++// Whether a line of the list keeps the bank it is entered with, whatever that is.
++static bool bank_kept (const bankFact *q, const bankFact *f)
++{
++  return q && q->env == f->env && (q->plain || (q->in == f->in && q->out == f->in && !q->barrier));
++}
++
++// Rn names a register of the current bank: a rule that only names Rn, introduces no Rn the matched lines do not name and
++// keeps the bank over its lines rewrites the same bytes in any bank.  arN names one fixed bank and needs it known.
++static bool bank_guard_relative (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace, const bankFact *f)
++{
++  bool named[8] = {false};
++  for (lineNode *p = first; p; p = p->next) {
++    if (!p->isComment && !p->isDebug) {
++      if (bank_ar_token (p->line) || !bank_kept (bank_fact (head, p), f)) return false;
++      for (const char *s = p->line; *s && *s != ';'; s++) {
++        int n = bank_reg_token (p->line, s);
++        if (n >= 0 && n < 8) named[n] = true;
++      }
++    }
++    if (p == last) break;
++  }
++  for (; replace; replace = replace->next) {
++    if (bank_ar_token (replace->line)) return false;
++    for (const char *s = replace->line; *s && *s != ';'; s++) {
++      int n = bank_reg_token (replace->line, s);
++      if (n >= 0 && n < 8 && !named[n]) return false;
++    }
++  }
++  return true;
++}
++
 +// A rule touching registers must stay within one known bank whose arN equates name its registers, for the matched and the replacement lines.
 +bool mcs51BankGuard (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace)
 +{
@@ -571,7 +615,7 @@ rule-level normalization checks for known and unknown banks.
 +  if (!any) return true;
 +  const bankFact *f = bank_fact (head, first);
 +  int b = f ? bank_number (f->in) : -1;
-+  if (b < 0) return false;
++  if (b < 0) return f && bank_guard_relative (first, last, head, replace, f);
 +  bankView v = {bankCache.env.item, f->env};
 +  for (lineNode *p = first; p; p = p->next) {
 +    const bankFact *q = bank_fact (head, p);
@@ -582,13 +626,23 @@ rule-level normalization checks for known and unknown banks.
 +  return true;
 +}
 +
-+// scan4op may follow a register only through lines that keep one known bank naming it.
++// scan4op may follow a register through lines that keep one known bank naming it, or through lines that keep an unknown
++// bank and name registers only as Rn: no arN and no direct address of a register byte of any bank.
 +bool mcs51BankScan (lineNode *head, lineNode *line)
 +{
 +  const bankFact *f = bank_fact (head, line);
 +  int b = f ? bank_number (f->in) : -1;
 +  bool any = false;
 +  bankView v = f ? (bankView){bankCache.env.item, f->env} : (bankView){NULL, 0};
++  if (f && b < 0 && bank_kept (f, f) && !bank_ar_token (line->line)) {
++    lineNode t = *line; t.line = (char *)line->line + strspn (line->line, " \t");
++    bool low = false;
++    for (int n = 0; n < 3; n++) {
++      int addr = bank_address (lineArg (&t, n), v, false);
++      low |= addr >= 0 && addr < 0x20;
++    }
++    if (!low) return true;
++  }
 +  return b >= 0 && (f->plain || (f->out == f->in && !f->barrier)) && bank_regs_match (line->line, b, v, &any);
 +}
 +
@@ -607,7 +661,7 @@ rule-level normalization checks for known and unknown banks.
  
  static void rtrack_data_unset (const unsigned int idx)
  {
-@@ -420,7 +870,7 @@
+@@ -420,7 +919,7 @@
  /* tracking values within registers by looking
     at the line passed to the assembler.
     Tries to keep regs8051[] up to date */
@@ -616,7 +670,7 @@ rule-level normalization checks for known and unknown banks.
  {
    bool modified = false;
  
-@@ -463,7 +913,7 @@
+@@ -463,7 +962,7 @@
        /* mov to register (r0..r7, dpl, dph, a, b)*/
        if (!strncmp (line, "mov\t", 4))
          {
@@ -625,7 +679,7 @@ rule-level normalization checks for known and unknown banks.
  
            if (0 <= regIdx)
              {
-@@ -490,7 +940,7 @@
+@@ -490,7 +989,7 @@
                        /* occurs in regression test mcs51-small */
                        D(emitcode (";", "genFromRTrack-1 replaced\t%s", line));
                        /* the replacement is tracked as a register copy */
@@ -634,7 +688,7 @@ rule-level normalization checks for known and unknown banks.
                        return true;
                      }
                    else if (regs8051[regIdx].rtrack.valueKnown && (value == regs8051[regIdx].rtrack.value + 1) &&
-@@ -519,9 +969,9 @@
+@@ -519,9 +1018,9 @@
                    rtrack_data_set_symbol (regIdx, argument + 1);
                  }
                /* check mov from register to register */
@@ -647,7 +701,7 @@ rule-level normalization checks for known and unknown banks.
                      {
                        D(emitcode (";", "genFromRTrack removed\t%s", line));
                        return true;
-@@ -740,7 +1190,7 @@
+@@ -740,7 +1239,7 @@
  
    if (!strncmp (line, "pop\t", 4))
      {
@@ -656,7 +710,7 @@ rule-level normalization checks for known and unknown banks.
        if (0 <= regIdx)
          {
            rtrack_data_unset (regIdx);
-@@ -771,7 +1221,7 @@
+@@ -771,7 +1270,7 @@
          }
        if (!strncmp (line, "inc\t", 4))
          {
@@ -665,7 +719,7 @@ rule-level normalization checks for known and unknown banks.
            if (0 <= regIdx)
              {
                /* any change of psw can switch the register bank */
-@@ -824,7 +1274,7 @@
+@@ -824,7 +1323,7 @@
       r2 is known to be 8 */
    if (!strncmp (line, "cjne\t", 5))
      {
@@ -674,7 +728,7 @@ rule-level normalization checks for known and unknown banks.
        if (0 <= regIdx)
          {
            const char *argument = strstr (line, ",") + 1;
-@@ -854,7 +1304,7 @@
+@@ -854,7 +1353,7 @@
  
    if (!strncmp (line, "djnz\t", 5))
      {
@@ -683,7 +737,7 @@ rule-level normalization checks for known and unknown banks.
        if (0 <= regIdx)
          {
            rtrack_data_set_val (regIdx, 0x00); // branch not taken
-@@ -905,7 +1355,7 @@
+@@ -905,7 +1404,7 @@
          {
            if (!strncmp (line, "add\ta,", 6))
              {
@@ -692,7 +746,7 @@ rule-level normalization checks for known and unknown banks.
  
                if (0 <= regIdx && regs8051[regIdx].rtrack.valueKnown)
                  {
-@@ -921,7 +1371,7 @@
+@@ -921,7 +1420,7 @@
  
            if (!strncmp (line, "anl\ta,", 6))
              {
@@ -701,7 +755,7 @@ rule-level normalization checks for known and unknown banks.
  
                if (0 <= regIdx && regs8051[regIdx].rtrack.valueKnown)
                  {
-@@ -937,7 +1387,7 @@
+@@ -937,7 +1436,7 @@
  
            if (!strncmp (line, "orl\ta,", 6))
              {
@@ -710,7 +764,7 @@ rule-level normalization checks for known and unknown banks.
  
                if (0 <= regIdx && regs8051[regIdx].rtrack.valueKnown)
                  {
-@@ -953,7 +1403,7 @@
+@@ -953,7 +1452,7 @@
  
            if (!strncmp (line, "xrl\ta,", 6))
              {
@@ -719,7 +773,7 @@ rule-level normalization checks for known and unknown banks.
  
                if (0 <= regIdx && regs8051[regIdx].rtrack.valueKnown)
                  {
-@@ -988,7 +1438,7 @@
+@@ -988,7 +1487,7 @@
        !strncmp (line, "orl\t", 4) ||
        !strncmp (line, "xrl\t", 4))
      {
@@ -728,7 +782,7 @@ rule-level normalization checks for known and unknown banks.
        if (0 <= regIdx)
          {
            if (regIdx == PSW_IDX)
-@@ -1000,7 +1450,7 @@
+@@ -1000,7 +1499,7 @@
  
    if (!strncmp (line, "dec\t", 4))
      {
@@ -737,7 +791,7 @@ rule-level normalization checks for known and unknown banks.
        if (0 <= regIdx)
          {
            /* any change of psw can switch the register bank */
-@@ -1138,7 +1588,7 @@
+@@ -1138,7 +1637,7 @@
    if (!strncmp (line, "xch\ta,", 6))
      {
        /* handle xch from register (r0..r7, dpl, dph, b) */
@@ -746,7 +800,7 @@ rule-level normalization checks for known and unknown banks.
        if (0 <= regIdx)
          {
            void* swap = Safe_malloc (sizeof regs8051[A_IDX].rtrack);
-@@ -1159,6 +1609,73 @@
+@@ -1159,6 +1658,73 @@
    return false;
  }
  
@@ -820,7 +874,7 @@ rule-level normalization checks for known and unknown banks.
  
  /* The state a jump carries to its label.  A local label with that one
     reference that no code falls into resumes from it instead of from
-@@ -1279,6 +1796,10 @@
+@@ -1279,6 +1845,10 @@
  
    assert (genLine.lineCurr);
  
@@ -831,7 +885,7 @@ rule-level normalization checks for known and unknown banks.
    invalidateAll ();
  
    for (pl = *head; pl; )
-@@ -1296,7 +1817,15 @@
+@@ -1296,7 +1866,15 @@
          { pl = next; continue; }
  
        if (rtrack_label (pl))
@@ -848,7 +902,7 @@ rule-level normalization checks for known and unknown banks.
  
        /* a jump carries the state before it to its label; djnz and jbc
           change a register on the way, jmp @a+dptr names no label */
-@@ -1317,7 +1846,17 @@
+@@ -1317,7 +1895,17 @@
        options.verboseAsm = 0;
        initGenLineElement ();
  
@@ -867,7 +921,7 @@ rule-level normalization checks for known and unknown banks.
  
        options.verboseAsm = saved_verbose;
  
-@@ -1350,6 +1889,9 @@
+@@ -1350,6 +1938,9 @@
              pl->next->prev = last_new;
            if (pl == *head)
              *head = first_new;
@@ -877,7 +931,7 @@ rule-level normalization checks for known and unknown banks.
  
            pl = last_new->next;
          }
-@@ -1362,6 +1904,9 @@
+@@ -1362,6 +1953,9 @@
              pl->next->prev = pl->prev;
            if (pl == *head)
              *head = pl->next;

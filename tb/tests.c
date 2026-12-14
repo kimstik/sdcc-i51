@@ -6,6 +6,9 @@
 // Compile: sdcc -mmcs51 --peep-asm --peep-file peep_mcs51.def -S -o tb/tmp/tests.asm tb/tests.c
 // Verify:  bash tb/check.sh tb/tmp/tests.asm
 
+// A naked function starts in an unknown register bank, and arN names the bank of the last
+// equates (bank 0 here): tests naming arN select their bank first.
+
 // helpers
 _Noreturn void boot_vec(void) __naked { __asm ljmp 0x3800 __endasm; }
 
@@ -44,6 +47,7 @@ void test_1001_bool_test(void) __naked {
 // 03: rule 1009 - dead zero-extend OR
 void test_1009_zero_extend(void) __naked {
     __asm
+    anl psw,#0xe7
     mov  r5,#0x00
     orl  ar6,a
     mov  a,r5
@@ -189,6 +193,7 @@ void test_1020_predecrement(void) {
 
 void test_1020_address_mismatch(void) __naked {
     __asm
+    anl psw,#0xe7
     mov r0,#_post_count
     mov ar5,@r0
     mov r0,#_post_volatile
@@ -203,6 +208,7 @@ void test_1020_address_mismatch(void) __naked {
 
 void test_1020_pointer_temp(void) __naked {
     __asm
+    anl psw,#0xe7
     mov r0,#_post_count
     mov ar0,@r0
     mov r0,#_post_count
@@ -591,6 +597,7 @@ void test_1032_radix(void) __naked {
 
 void test_1023_dead(void) __naked {
     __asm
+    anl psw,#0xe7
     mov ar6,r7
     dec r7
     mov a,r6
@@ -605,6 +612,7 @@ void test_1023_dead(void) __naked {
 
 void test_1023_bank1(void) __naked __using(1) {
     __asm
+    mov psw,#0x08
     mov ar5,r7
     dec r7
     mov a,r5
@@ -619,6 +627,7 @@ void test_1023_bank1(void) __naked __using(1) {
 
 void test_1023_same(void) __naked {
     __asm
+    anl psw,#0xe7
     mov ar7,r7
     dec r7
     mov a,r7
@@ -631,6 +640,7 @@ void test_1023_same(void) __naked {
 
 void test_1023_live_target(void) __naked {
     __asm
+    anl psw,#0xe7
     mov ar6,r7
     dec r7
     mov a,r6
@@ -644,6 +654,7 @@ void test_1023_live_target(void) __naked {
 
 void test_1023_live_fallthrough(void) __naked {
     __asm
+    anl psw,#0xe7
     mov ar6,r7
     dec r7
     mov a,r6
@@ -658,6 +669,7 @@ void test_1023_live_fallthrough(void) __naked {
 
 void test_1031_mask(void) __naked {
     __asm
+    anl psw,#0xe7
     anl a,#0x0f
     mov r4,a
     anl ar4,#0x0f
@@ -669,6 +681,7 @@ void test_1031_mask(void) __naked {
 
 void test_1031_bank1(void) __naked __using(1) {
     __asm
+    mov psw,#0x08
     anl a,#0x0f
     mov r4,a
     anl ar4,#0x0f
@@ -680,6 +693,7 @@ void test_1031_bank1(void) __naked __using(1) {
 
 void test_1031_other_mask(void) __naked {
     __asm
+    anl psw,#0xe7
     anl a,#0x0f
     mov r4,a
     anl ar4,#0x07
@@ -691,6 +705,7 @@ void test_1031_other_mask(void) __naked {
 
 void test_1031_other_register(void) __naked {
     __asm
+    anl psw,#0xe7
     anl a,#0x0f
     mov r4,a
     anl ar5,#0x0f
@@ -741,6 +756,7 @@ void test_1033_acc_source(void) __naked {
 
 void test_1034_zero(void) __naked {
     __asm
+    anl psw,#0xe7
     clr a
     mov r3,a
     mov a,r2
@@ -757,6 +773,7 @@ void test_1034_zero(void) __naked {
 
 void test_1034_live(void) __naked {
     __asm
+    anl psw,#0xe7
     clr a
     mov r3,a
     mov a,r2
@@ -772,6 +789,7 @@ void test_1034_live(void) __naked {
 
 void test_1034_changed(void) __naked {
     __asm
+    anl psw,#0xe7
     clr a
     mov r3,a
     mov a,r2
@@ -1610,6 +1628,7 @@ __xdata uint8_t *test_1040_wide(void) { return ring_wide[count % 128]; }
 // mask reaches bit 7
 void test_1040_mask_0x80(void) __naked {
     __asm
+    anl psw,#0xe7
     anl ar6,#0x80
     clr a
     mov r7,a
@@ -1628,6 +1647,7 @@ void test_1040_mask_0x80(void) __naked {
 // symbolic mask
 void test_1040_symbol_mask(void) __naked {
     __asm
+    anl psw,#0xe7
     anl ar6,#_count
     clr a
     mov r7,a
@@ -1646,6 +1666,7 @@ void test_1040_symbol_mask(void) __naked {
 // numeric parsers disagree on the radix
 void test_1040_radix(void) __naked {
     __asm
+    anl psw,#0xe7
     anl ar6,#077
     clr a
     mov r7,a
@@ -1664,6 +1685,7 @@ void test_1040_radix(void) __naked {
 // high and low byte registers coincide
 void test_1040_same_register(void) __naked {
     __asm
+    anl psw,#0xe7
     anl ar6,#0x1f
     clr a
     mov r6,a
@@ -1681,6 +1703,7 @@ void test_1040_same_register(void) __naked {
 // 00396$ enters the shift with an unbounded r6
 void test_1040_entry(void) __naked {
     __asm
+    anl psw,#0xe7
     mov a,0x91
     jnz 00396$
     anl ar6,#0x1f
@@ -1848,6 +1871,7 @@ void test_1041_read(void) __naked {
 // copy masked, another register masked, copy reloaded into A
 void test_139b_pair(void) __naked {
     __asm
+    anl psw,#0xe7
     mov r5,a
     anl ar5,#0x07
     anl ar6,#0x03
@@ -1863,6 +1887,7 @@ void test_139b_pair(void) __naked {
 
 void test_139b_bank1(void) __naked __using(1) {
     __asm
+    mov psw,#0x08
     mov r5,a
     anl ar5,#0x07
     anl ar6,#0x03
@@ -1879,6 +1904,7 @@ void test_139b_bank1(void) __naked __using(1) {
 // PSW read between the masks
 void test_139b_psw(void) __naked {
     __asm
+    anl psw,#0xe7
     mov r5,a
     anl ar5,#0x07
     mov 0x90,psw
@@ -1895,6 +1921,7 @@ void test_139b_psw(void) __naked {
 // P read between the masks
 void test_139b_parity(void) __naked {
     __asm
+    anl psw,#0xe7
     mov r5,a
     anl ar5,#0x07
     mov c,p
