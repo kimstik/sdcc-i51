@@ -1915,12 +1915,12 @@ void test_asm_location_ret(void) {
     __endasm;
 }
 
-// a match must not extend into protected inline asm: "jnz .+4" lands elsewhere
+// a match must not extend into protected inline asm: "jnz .+5" would land in the middle of mov
 void test_asm_location_match(void) {
     if (dbyte)
     {
         __asm
-        sjmp .+4
+        sjmp .+5
         __endasm;
     }
     dbyte = 5;

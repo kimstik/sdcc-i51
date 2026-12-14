@@ -5,10 +5,11 @@ match starts, so a rule can continue into inline assembler or into the
 lines mcs51 code generation protects (lcall sdcc_xpush_regs and
 sdcc_xpop_regs).  Without --peep-asm,
 
-    if (x) { __asm sjmp .+4 __endasm; }
+    if (x) { __asm sjmp .+5 __endasm; } x = 5;
 
-became "jnz .+4": rule 108.b took the inline sjmp as its second line and
-the position relative jump moved two bytes, landing elsewhere.
+became "jnz .+5": rule 108.b took the inline sjmp as its second line and
+the position relative jump moved two bytes, into the middle of the
+following mov.
 
 matchRule now fails when a further matched line is protected.
 
