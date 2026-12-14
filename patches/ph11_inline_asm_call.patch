@@ -1,0 +1,55 @@
+mcs51: stop liveness scans at a call in inline asm
+
+With --peep-asm the liveness scans walk through inline assembler.  An
+lcall there has no CALL iCode, so termScanAtFunc took it for a runtime
+helper and continued; in
+
+    __asm mov r6,#5 \n lcall _consumer __endasm;
+
+rule 303 removed "mov r6,#5" although the callee may read r6.  An
+"lcall N$" in inline asm was followed as a jump, and the ret of that
+subroutine ended the scan as if the function returned.
+
+The scans now stop at an lcall or acall from inline assembler: neither
+the registers the callee reads nor the place it returns to are known.
+
+--- mcs51/peep.c
++++ mcs51/peep.c
+@@ -201,6 +201,15 @@
+         }
+     }
+   return NULL;
++}
++
++/*-----------------------------------------------------------------*/
++/* isInlineAsm - returns TRUE if the line comes from inline asm    */
++/*-----------------------------------------------------------------*/
++static bool
++isInlineAsm (const lineNode *pl)
++{
++  return pl->ic && pl->ic->op == INLINEASM;
+ }
+ 
+ /*-----------------------------------------------------------------*/
+@@ -448,6 +457,8 @@
+             if (strncmp ("acall", (*pl)->line, 5) == 0)
+               {
+                 /* for comments see 'lcall' */
++                if (isInlineAsm (*pl))
++                  return S4O_ABORT;
+                 ret = termScanAtFunc (*pl, rIdx);
+                 if (ret != S4O_CONTINUE)
+                   return ret;
+@@ -498,6 +509,12 @@
+             if (strncmp ("lcall", (*pl)->line, 5) == 0)
+               {
+                 const char *p = (*pl)->line+5;
++
++                /* a call in inline assembler (--peep-asm): neither the
++                   registers the callee reads nor the place it returns
++                   to are known */
++                if (isInlineAsm (*pl))
++                  return S4O_ABORT;
+                 while (*p == ' ' || *p == '\t')
+                   p++;
+                 while (isdigit (*p))

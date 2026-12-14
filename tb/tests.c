@@ -1926,5 +1926,13 @@ void test_asm_location_match(void) {
     dbyte = 5;
 }
 
+// the callee of an inline asm call may read r6
+void test_asm_call_reads(void) {
+    __asm
+    mov r6,#5
+    lcall _sink
+    __endasm;
+}
+
 // sentinel
 void test_end(void) __naked { __asm ret __endasm; }
