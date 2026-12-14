@@ -135,7 +135,7 @@ the bank tests still pass.
        bankView v = {bankCache.env.item, f->env};
        f->barrier = false;
        f->out = f->plain ? f->in : bank_transfer (f->in, f->line->line, v, &f->barrier);
-@@ -498,6 +531,31 @@
+@@ -537,6 +570,31 @@
    return true;
  }
  
@@ -164,13 +164,13 @@ the bank tests still pass.
 +  return false;
 +}
 +
- // scan4op may follow a register only through lines that keep one known bank naming it.
+ // scan4op may follow a register through lines that keep one known bank naming it, or through lines that keep an unknown
+ // bank and name registers only as Rn: no arN and no direct address of a register byte of any bank.
  bool mcs51BankScan (lineNode *head, lineNode *line)
- {
-@@ -505,7 +563,8 @@
-   int b = f ? bank_number (f->in) : -1;
-   bool any = false;
-   bankView v = f ? (bankView){bankCache.env.item, f->env} : (bankView){NULL, 0};
+@@ -554,7 +612,8 @@
+     }
+     if (!low) return true;
+   }
 -  return b >= 0 && (f->plain || (f->out == f->in && !f->barrier)) && bank_regs_match (line->line, b, v, &any);
 +  return (b >= 0 && (f->plain || (f->out == f->in && !f->barrier)) && bank_regs_match (line->line, b, v, &any)) ||
 +    bank_exit (line); // parity heuristic
