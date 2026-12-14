@@ -7,6 +7,7 @@ import sys
 # The register tracker sees inline asm only when the instruction is separated
 # from its operands by a tab. The preprocessor turns tabs into spaces, so these
 # sources go through --c1mode, which takes preprocessed code on stdin.
+# Inline asm is protected unless --peep-asm is given.
 SOURCE = """__xdata unsigned char aa[4], bb[4];
 __sfr __at (0x82) dpl_sfr;
 __data __at (0x07) unsigned char r7_alias;
@@ -44,6 +45,15 @@ CASES = [
     # an expression, not the literal 1
     ('literal expression', 'mov\ta,#0x01+0x02\nmov\ta,#0x01\nmov\t0x90,a', 'mov\ta,#0x01', True),
     ('literal', 'mov\ta,#0x01\nmov\ta,#0x01\nmov\t0x90,a', 'mov\ta,#0x01', False),
+    ('copy back', 'mov\tr7,a\nmov\ta,r7\nmov\t0x90,a', 'mov\ta,r7', False),
+]
+
+# protected inline asm stays as written, both during generation (--no-peep)
+# and when the peephole pass re-runs the tracker; name, options, asm, line
+PROTECTED = [
+    ('protected', [], 'mov\tr7,a\nmov\ta,r7\nmov\t0x90,a', 'mov\ta,r7'),
+    # --peep-asm keeps a block using the location counter protected
+    ('protected location counter', ['--peep-asm'], 'mov\ta,dpl\nsjmp\t.+3\nmov\tr7,a\nmov\ta,r7\ninc\ta\nmov\tdpl,a', 'mov\ta,r7'),
 ]
 
 
@@ -52,17 +62,19 @@ def main():
     out = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else 'tb/tmp/rtrack')
     out.mkdir(parents=True, exist_ok=True)
     passed = 0
-    for i, (name, asm, line, keep) in enumerate(CASES):
+    cases = [(name, ['--peep-asm', '--no-peep'], asm, line, keep) for name, asm, line, keep in CASES]
+    cases += [(f'{name}{peep}', options + peep.split(), asm, line, True) for name, options, asm, line in PROTECTED for peep in ('', ' --no-peep')]
+    for i, (name, options, asm, line, keep) in enumerate(cases):
         asmfile = out / f'case{i}.asm'
         asmfile.unlink(missing_ok=True)
-        run = subprocess.run([compiler, '-mmcs51', '--c1mode', '--no-peep', '-o', str(asmfile)], input=SOURCE % asm, text=True)
+        run = subprocess.run([compiler, '-mmcs51', '--c1mode', *options, '-o', str(asmfile)], input=SOURCE % asm, text=True)
         lines = [l.split(';')[0].strip() for l in asmfile.read_text(encoding='utf-8').splitlines()] if asmfile.exists() else []
         written, left = asm.split('\n').count(line), lines.count(line)
         ok = run.returncode == 0 and (left == written if keep else left < written)
         passed += ok
         print(f'{"PASS" if ok else "FAIL"} {name}')
-    print(f'{passed}/{len(CASES)} rtrack checks passed')
-    return passed != len(CASES)
+    print(f'{passed}/{len(cases)} rtrack checks passed')
+    return passed != len(cases)
 
 
 if __name__ == '__main__':

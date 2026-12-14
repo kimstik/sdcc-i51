@@ -11,8 +11,9 @@ because ".+2" was bound as a jump target, and the function fell through
 into the next one.
 
 genInline now keeps a block that refers to "." (outside of comments)
-protected also with --peep-asm.  The protection of the block covers
-rules starting before it since the previous patch.
+protected also with --peep-asm.  The protection covers rules starting
+before the block and the register tracker, which both respect protected
+lines now.
 
 --- SDCCgen.c
 +++ SDCCgen.c
