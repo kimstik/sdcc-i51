@@ -9,9 +9,21 @@ helper and continued; in
 rule 303 removed "mov r6,#5" although the callee may read r6.  An
 "lcall N$" in inline asm was followed as a jump, and the ret of that
 subroutine ended the scan as if the function returned.  A ret in inline
-asm, typically in a naked helper with its own register convention like
-_gptrput, was taken as a return under the calling convention, so the
-restore of a saved register before it was removed.
+asm, typically in a naked library function with its own register
+convention, was taken as a return under the calling convention, so
+registers live at it were removed.  With --peep-asm this broke in the
+library:
+
+    printf_fast    the whole printf_get_int body (the fetched argument is
+                   returned in registers) and the r2, r3, r5-r7
+                   accumulators of printf_bcd_add10 and r1 passed to it
+    memset         the save of dpl/dph to r4/r5 and their restore before
+                   ret (mcs51-small, mcs51-large)
+    _divsint       the negated dividend in dpl/dph
+    _divslong      the negated result in dpl, dph, b
+    _gptrget, _gptrgetc
+                   the restore of r0 and dph before ret
+    setjmp         "mov dptr,#0x0000", the return value (--stack-auto)
 
 The scans now stop at an lcall or acall from inline assembler, where
 neither the registers the callee reads nor the place it returns to are
@@ -74,9 +86,9 @@ spanning inline asm and generated code may leave the line without one.
                return S4O_PUSHPOP;
              break;
            case 'r':
-+            /* a return in inline assembler (--peep-asm), e.g. in a naked
-+               function, need not follow the calling convention */
-+            if (isInlineAsm (*pl))
++            /* a ret or reti in inline assembler (--peep-asm), e.g. in a
++               naked function, need not follow the calling convention */
++            if (strncmp ("ret", (*pl)->line, 3) == 0 && isInlineAsm (*pl))
 +              return S4O_ABORT;
              if (strncmp ("reti", (*pl)->line, 4) == 0)
                return S4O_TERM;
