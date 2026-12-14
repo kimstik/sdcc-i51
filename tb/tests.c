@@ -1908,5 +1908,23 @@ void test_139b_parity(void) __naked {
     __endasm;
 }
 
+// location-counter relative inline asm keeps its layout: the jump lands on the ret
+void test_asm_location_ret(void) {
+    __asm
+    sjmp .+2
+    __endasm;
+}
+
+// a match must not extend into protected inline asm: "jnz .+4" lands elsewhere
+void test_asm_location_match(void) {
+    if (dbyte)
+    {
+        __asm
+        sjmp .+4
+        __endasm;
+    }
+    dbyte = 5;
+}
+
 // sentinel
 void test_end(void) __naked { __asm ret __endasm; }
