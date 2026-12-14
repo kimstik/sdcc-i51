@@ -14,6 +14,9 @@ Keep the operand tables, PORT interface and allocation count unchanged.
 Also preserve helper argument and indirect-call target reads, stop a
 scan at an opcode that is not in lower case, terminate
 a _Noreturn call after checking arguments, and accept spaces in findLabel.
+findLabel takes the label before a trailing comment: in 'sjmp L ; a,b'
+it read 'b'. lineCodeEnd finds the comment, skipping ';' in character
+constants.
 No new peephole rules.
 
 --- mcs51/ralloc.h
@@ -284,19 +287,50 @@ No new peephole rules.
    for (lnp = genLine.lineCurr; lnp != linePrologueStart; lnp = lnp->prev)
 --- mcs51/peep.c
 +++ mcs51/peep.c
-@@ -171,9 +171,9 @@
-   /* In each mcs51 jumping opcode the label is at the end of the opcode */
-   p = strlen (pl->line) - 1 + pl->line;
+@@ -163,28 +163,32 @@
+ static lineNode *
+ findLabel (const lineNode *pl)
+ {
+-  char *p;
++  const char *p;
+   lineNode *cpl;
  
+   /* 1. extract label in opcode */
+ 
+-  /* In each mcs51 jumping opcode the label is at the end of the opcode */
+-  p = strlen (pl->line) - 1 + pl->line;
+-
 -  /* scan backward until ',' or '\t' */
-+  /* scan backward until ',', '\t' or ' ' */
-   for (; p > pl->line; p--)
+-  for (; p > pl->line; p--)
 -    if (*p == ',' || *p == '\t')
-+    if (*p == ',' || *p == '\t' || *p == ' ')
++  /* In each mcs51 jumping opcode the label is the last operand, before any comment */
++  const char *end = lineCodeEnd (pl->line), *start;
++  while (end > pl->line && isspace ((unsigned char) end[-1]))
++    end--;
++
++  /* scan backward until ',', '\t' or ' ' */
++  for (start = end; start > pl->line; start--)
++    if (start[-1] == ',' || start[-1] == '\t' || start[-1] == ' ')
        break;
  
    /* sanity check */
-@@ -230,12 +230,27 @@
+-  if (p == pl->line)
++  if (start == pl->line || start == end || end - start > SDCC_NAME_MAX)
+     {
+       DEADMOVEERROR();
+       return NULL;
+     }
+ 
+-  /* skip ',' resp. '\t' */
+-  ++p;
++  char label[SDCC_NAME_MAX + 1];
++  memcpy (label, start, end - start);
++  label[end - start] = '\0';
++  p = label;
+ 
+   /* 2. increment "label jump-to count" */
+   if (!incLabelJmpToCount (p))
+@@ -230,12 +234,27 @@
    sym_link *ftype;
    bool banked_reg = (rIdx == R0_IDX) || (rIdx == R1_IDX) || (rIdx == R2_IDX);
  
@@ -325,7 +359,7 @@ No new peephole rules.
    ftype = OP_SYM_TYPE(IC_LEFT(pl->ic));
    if (IS_FUNCPTR (ftype))
      ftype = ftype->next;
-@@ -243,6 +258,8 @@
+@@ -243,6 +262,8 @@
      return S4O_ABORT;
    if (mcs51IsParmInCall (ftype, regs8051[rIdx].name))
      return S4O_ABORT;
@@ -334,7 +368,7 @@ No new peephole rules.
    if (FUNC_CALLEESAVES(ftype))
      return S4O_CONTINUE;
    if (FUNC_ISNAKED(ftype))
-@@ -250,6 +267,16 @@
+@@ -250,6 +271,16 @@
    return S4O_TERM;
  }
  
@@ -351,7 +385,7 @@ No new peephole rules.
  /*-----------------------------------------------------------------*/
  /* scan4op - "executes" and examines the assembler opcodes,        */
  /* follows conditional and un-conditional jumps.                   */
-@@ -343,8 +370,16 @@
+@@ -343,8 +374,16 @@
              }
          }
  
@@ -369,7 +403,7 @@ No new peephole rules.
        if (p)
          {
            /* skip '\t' */
-@@ -354,14 +389,15 @@
+@@ -354,14 +393,15 @@
            if (findPushPop && strstr (p, "sp"))
              return S4O_ABORT;
  
@@ -392,7 +426,7 @@ No new peephole rules.
                /* does opcode write to pReg? */
                if (bitVectBitValue (port->peep.getRegsWritten ((*pl)), rIdx))
                  return S4O_WR_OP;
-@@ -400,6 +436,10 @@
+@@ -400,6 +440,10 @@
            continue;
          }
  
@@ -403,7 +437,7 @@ No new peephole rules.
        /* branch or terminate? */
        isConditionalJump = FALSE;
        switch ((*pl)->line[0])
-@@ -892,22 +932,26 @@
+@@ -892,22 +936,26 @@
    if (!strcmp (what, "acc"))
      return (mcs51notUsed ("a", endPl, head));
  
@@ -438,3 +472,23 @@ No new peephole rules.
    bool r = removeDeadMove (pReg, endPl);
    dbglog_deadmove (printf ("  -> %d\n", r));
    return r;
+--- SDCCpeeph.h
++++ SDCCpeeph.h
+@@ -67,6 +67,17 @@
+   return (!STRNCASECMP(pl->line, inst, strlen(inst)) && (!pl->line[strlen(inst)] || isspace((unsigned char)(pl->line[strlen(inst)]))));
+ }
+ 
++// Get a pointer to the comment of an asxxxx line, or to its end. A ';' in a character constant ('c or "cc) is not one.
++static inline const char *lineCodeEnd (const char *line)
++{
++  for (; *line && *line != ';'; line++)
++    if (*line == '\'' && line[1])
++      line++;
++    else if (*line == '"' && line[1])
++      line += line[2] ? 2 : 1;
++  return (line);
++}
++
+ // Get a pointer pointing just beyond the argument starting at arg (in an asxxxx syntax line).
+ static inline const char *argEnd (const char *arg)
+ {

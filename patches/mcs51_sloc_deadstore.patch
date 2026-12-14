@@ -19,7 +19,7 @@ before a boolean rlc) to fire.
 
 --- mcs51/peep.c
 +++ mcs51/peep.c
-@@ -919,6 +919,81 @@
+@@ -923,6 +923,81 @@
  /*-----------------------------------------------------------------*/
  /* mcs51notUsed - Check that 'what' is never read after 'endPl'.   */
  /*-----------------------------------------------------------------*/
@@ -101,7 +101,7 @@ before a boolean rlc) to fire.
  bool
  mcs51notUsed (const char *what, lineNode *endPl, lineNode *head)
  {
-@@ -950,7 +1025,7 @@
+@@ -954,7 +1029,7 @@
    // todo: allow a, and support it in removeDeadMove.
    // todo: allow dpl, dph, and support it in removeDeadMove.
    if (mcs51_regname_to_idx (pReg) < 0)

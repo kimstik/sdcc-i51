@@ -46,6 +46,8 @@ rule needed it.  Function labels are excluded: they may be entered from
 another module.  This covers the 'non-null' path of a pointer test,
 whose first use of dpl/dph reloads the registers it was saved from, and
 the else arm of a comparison, which the compiler reaches by one jump.
+The label of a jump is its last operand before any comment, whether a
+tab or a space separates it from the mnemonic.
 
 The sfr resolution shares directOperandSymbol with the generic peephole
 conditions (notVolatileVariable), which is why that function is exported.
@@ -590,7 +592,7 @@ dpl/dph and the register copies that become dead after them.
          }
        else
          {
-@@ -943,6 +1137,115 @@
+@@ -943,6 +1137,122 @@
  }
  
  
@@ -610,11 +612,18 @@ dpl/dph and the register copies that become dead after them.
 +/* the label operand of a jump: the last operand */
 +static const char *rtrack_jump_label (const char *line, size_t *len)
 +{
-+  const char *s = strrchr (line, ',');
-+  s = s ? s + 1 : line + strcspn (line, "\t");
-+  while (isblank ((unsigned char) *s))
++  // the label is the last operand, before any comment
++  const char *end = lineCodeEnd (line), *s = NULL;
++  for (const char *p = line; p < end; p++)
++    if (*p == ',')
++      s = p + 1;
++  if (!s)
++    s = line + strcspn (line, " \t");
++  while (s < end && isblank ((unsigned char) *s))
 +    s++;
 +  *len = strcspn (s, " \t;");
++  if (s + *len > end)
++    *len = end - s;
 +  return s;
 +}
 +
@@ -706,7 +715,7 @@ dpl/dph and the register copies that become dead after them.
  /*-----------------------------------------------------------------*/
  /* _mcs51_retrack - re-run register tracking on lineNodes at *head  */
  /*-----------------------------------------------------------------*/
-@@ -969,14 +1272,21 @@
+@@ -969,14 +1279,21 @@
        if (!*p || *p == ';' || pl->isComment || pl->isDebug)
          { pl = next; continue; }
  
@@ -735,7 +744,7 @@ dpl/dph and the register copies that become dead after them.
  
        /* capture genLine state before rtrackUpdate */
        lineNode *saved = genLine.lineCurr;
-@@ -995,11 +1305,19 @@
+@@ -995,11 +1312,19 @@
               into the peephole list, replacing the original line. */
            lineNode *first_new = saved->next;
            lineNode *last_new = genLine.lineCurr;
@@ -755,7 +764,7 @@ dpl/dph and the register copies that become dead after them.
            /* splice chain in place of pl */
            first_new->prev = pl->prev;
            if (pl->prev)
-@@ -1029,6 +1347,13 @@
+@@ -1029,6 +1354,13 @@
          }
      }
  
@@ -769,7 +778,7 @@ dpl/dph and the register copies that become dead after them.
    /* the state of this pass must not leak into later code generation */
    invalidateAll ();
  }
-@@ -1239,18 +1564,10 @@
+@@ -1239,18 +1571,10 @@
        return;
      }
  

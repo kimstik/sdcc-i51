@@ -127,7 +127,7 @@ rule-level normalization checks for known and unknown banks.
  #include "gen.h"
  
  #define D(x) x
-@@ -348,6 +349,9 @@
+@@ -352,6 +353,9 @@
        if (!(*pl)->line || (*pl)->isDebug || (*pl)->isComment)
          continue;
  
@@ -137,7 +137,7 @@ rule-level normalization checks for known and unknown banks.
        /* don't optimize across inline assembler,
           e.g. isLabel doesn't work there */
        if ((*pl)->isInline)
-@@ -738,6 +742,7 @@
+@@ -742,6 +746,7 @@
      return FALSE;
  
    /* Success! */
@@ -145,7 +145,7 @@ rule-level normalization checks for known and unknown banks.
    if (options.noPeepComments)
      {
        /* remove pushPl from list */
-@@ -795,6 +800,7 @@
+@@ -799,6 +804,7 @@
      return FALSE;
  
    /* Success! */
@@ -155,11 +155,10 @@ rule-level normalization checks for known and unknown banks.
        /* remove popPl from list */
 --- mcs51/rtrack.c
 +++ mcs51/rtrack.c
-@@ -70,6 +70,505 @@
-   return regidx [num & 0x7];
+@@ -71,6 +71,505 @@
  }
  
-+
+ 
 +// Physical bank possibilities (mask of banks 0..3, 15 = unknown) are independent of the lexical assembler alias environment.
 +// Equates are kept in definition order; a lexical scope is a prefix of that array and the newest binding of a name wins.
 +typedef struct { char *name; int address; } bankAlias;
@@ -658,9 +657,10 @@ rule-level normalization checks for known and unknown banks.
 +  if (op[0] == 'a' && op[1] == 'r') return -1;
 +  return mcs51_regname_to_idx (operand);
 +}
- 
++
  static void rtrack_data_unset (const unsigned int idx)
  {
+   assert (idx >= 0);
 @@ -420,7 +919,7 @@
  /* tracking values within registers by looking
     at the line passed to the assembler.
@@ -693,10 +693,9 @@ rule-level normalization checks for known and unknown banks.
                  }
                /* check mov from register to register */
 -              else if (0 <= mcs51_regname_to_idx (argument))
--                {
--                  if (rtrack_data_copy_dst_src (regIdx, mcs51_regname_to_idx (argument)))
 +              else if (0 <= bank_reg_index (argument))
-+                {
+                 {
+-                  if (rtrack_data_copy_dst_src (regIdx, mcs51_regname_to_idx (argument)))
 +                  if (rtrack_data_copy_dst_src (regIdx, bank_reg_index (argument)))
                      {
                        D(emitcode (";", "genFromRTrack removed\t%s", line));
@@ -874,16 +873,7 @@ rule-level normalization checks for known and unknown banks.
  /* The state a jump carries to its label.  A local label with that one
     reference that no code falls into resumes from it instead of from
     nothing; the state of every other label is unknown. */
-@@ -1177,7 +1743,7 @@
- static const char *rtrack_jump_label (const char *line, size_t *len)
- {
-   const char *s = strrchr (line, ',');
--  s = s ? s + 1 : line + strcspn (line, "\t");
-+  s = s ? s + 1 : line + strcspn (line, " \t");
-   while (isblank ((unsigned char) *s))
-     s++;
-   *len = strcspn (s, " \t;");
-@@ -1279,6 +1845,10 @@
+@@ -1286,6 +1852,10 @@
  
    assert (genLine.lineCurr);
  
@@ -894,7 +884,7 @@ rule-level normalization checks for known and unknown banks.
    invalidateAll ();
  
    for (pl = *head; pl; )
-@@ -1296,7 +1866,15 @@
+@@ -1303,7 +1873,15 @@
          { pl = next; continue; }
  
        if (rtrack_label (pl))
@@ -911,7 +901,7 @@ rule-level normalization checks for known and unknown banks.
  
        /* a jump carries the state before it to its label; djnz and jbc
           change a register on the way, jmp @a+dptr names no label */
-@@ -1317,7 +1895,17 @@
+@@ -1324,7 +1902,17 @@
        options.verboseAsm = 0;
        initGenLineElement ();
  
@@ -930,7 +920,7 @@ rule-level normalization checks for known and unknown banks.
  
        options.verboseAsm = saved_verbose;
  
-@@ -1350,6 +1938,9 @@
+@@ -1357,6 +1945,9 @@
              pl->next->prev = last_new;
            if (pl == *head)
              *head = first_new;
@@ -940,7 +930,7 @@ rule-level normalization checks for known and unknown banks.
  
            pl = last_new->next;
          }
-@@ -1362,6 +1953,9 @@
+@@ -1369,6 +1960,9 @@
              pl->next->prev = pl->prev;
            if (pl == *head)
              *head = pl->next;
