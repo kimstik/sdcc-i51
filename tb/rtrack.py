@@ -4,6 +4,8 @@ import pathlib
 import subprocess
 import sys
 
+import sim
+
 # The register tracker sees inline asm only when the instruction is separated
 # from its operands by a tab. The preprocessor turns tabs into spaces, so these
 # sources go through --c1mode, which takes preprocessed code on stdin.
@@ -65,6 +67,55 @@ PROTECTED = [
     ('protected location counter', ['--peep-asm'], 'mov\ta,dpl\nsjmp\t.+3\nmov\tr7,a\nmov\ta,r7\ninc\ta\nmov\tdpl,a', 'mov\ta,r7'),
 ]
 
+# what protected inline asm between two stores of 5 does is followed: the
+# second "mov a,#0x05" goes when A still holds 5 after the block; name,
+# options, asm, how many "mov a,#0x05" are left
+FOLLOWED_SOURCE = """__xdata unsigned char xx, yy;
+void test(void) { xx = 5; __asm
+%s
+__endasm; yy = 5; }
+"""
+
+FOLLOWED = [
+    ('comment only', [], '; only a comment', 1),
+    ('equate', [], 'some_value = 0x10', 1),
+    ('other register', [], 'mov\tr7,#0x01', 1),
+    # the protected load stays, the generated one goes
+    ('same value', [], 'mov\ta,#0x05', 2),
+    ('new value', [], 'mov\ta,#0x60', 2),
+    ('comment only, --peep-asm', ['--peep-asm'], '; only a comment', 1),
+    # a block that may hide control flow is not followed at all: the load
+    # after the line that may hide a jump need not run
+    ('location counter', [], 'sjmp\t.+2\nmov\ta,#0x05', 3),
+    ('location counter, --peep-asm', ['--peep-asm'], 'sjmp\t.+2\nmov\ta,#0x05', 3),
+    ('data byte', [], '.db\t0x00\nmov\ta,#0x05', 3),
+    ('unknown mnemonic', [], 'some_macro\nmov\ta,#0x05', 3),
+    ('upper case', [], 'NOP\nmov\ta,#0x05', 3),
+    # a label is a join of unknown paths
+    ('label', [], 'mov\tr7,#0x01\n00099$:', 2),
+]
+
+# the same at run time; asm strings keep their tabs through the preprocessor
+RUN_SOURCE = """__xdata unsigned char xx, yy[6];
+__data __at (0x30) unsigned char result[6];
+__bit flag;
+void new_value(void) { xx = 5; __asm__ ("mov\\ta,#0x06"); yy[0] = 5; }
+void comment_only(void) { xx = 5; __asm__ ("; only a comment"); yy[1] = 5; }
+void other_register(void) { xx = 5; __asm__ ("mov\\tr7,#0x01"); yy[2] = 5; }
+// the data bytes are "sjmp .+4" over the second load of A
+void data_jump(void) { xx = 5; __asm__ ("mov\\ta,#0x06\\n\\t.db\\t0x80,0x02\\n\\tmov\\ta,#0x05"); yy[3] = 5; }
+void location_jump(void) { xx = 5; __asm__ ("mov\\ta,#0x06\\n\\tsjmp\\t.+4\\n\\tmov\\ta,#0x05"); yy[4] = 5; }
+// with flag clear the label is reached with A = 6
+void label_join(void) { xx = 5; __asm__ ("mov\\ta,#0x06\\n\\tjnb\\t_flag,00090$\\n\\tmov\\ta,#0x05\\n00090$:"); yy[5] = 5; }
+void main(void)
+{
+  unsigned char i;
+  flag = 0;
+  new_value(); comment_only(); other_register(); data_jump(); location_jump(); label_join();
+  for (i = 0; i < 6; i++) result[i] = yy[i];
+}
+"""
+
 
 def main():
     compiler = str(pathlib.Path(sys.argv[1]).resolve())
@@ -89,8 +140,24 @@ def main():
         ok = run.returncode == 0 and (left == written if keep else left < written)
         passed += ok
         print(f'{"PASS" if ok else "FAIL"} {name}')
-    print(f'{passed}/{len(cases)} rtrack checks passed')
-    return passed != len(cases)
+    followed = [(f'{name}{peep}', options + peep.split(), asm, left) for name, options, asm, left in FOLLOWED for peep in ('', ' --no-peep')]
+    for i, (name, options, asm, left) in enumerate(followed):
+        asmfile = out / f'followed{i}.asm'
+        asmfile.unlink(missing_ok=True)
+        run = subprocess.run([compiler, '-mmcs51', '--c1mode', *options, '-o', str(asmfile)], input=FOLLOWED_SOURCE % asm, text=True)
+        lines = [l.split(';')[0].strip() for l in asmfile.read_text(encoding='utf-8').splitlines()] if asmfile.exists() else []
+        ok = run.returncode == 0 and lines.count('mov\ta,#0x05') == left
+        passed += ok
+        print(f'{"PASS" if ok else "FAIL"} followed {name}')
+    for options in ([], ['--no-peep']):
+        iram = sim.run(compiler, out, 'run' + ''.join(options).replace('-', '_'), RUN_SOURCE, options)
+        result = [iram[0x30 + i] for i in range(6)]
+        ok = result == [5] * 6
+        passed += ok
+        print(f'{"PASS" if ok else "FAIL"} run {" ".join(options)}: {result}')
+    total = len(cases) + len(followed) + 2
+    print(f'{passed}/{total} rtrack checks passed')
+    return passed != total
 
 
 if __name__ == '__main__':
