@@ -1,0 +1,84 @@
+mcs51: no storage for a spill location the final code does not name
+
+The register allocator gives a spill location its storage before code
+is generated.  When the peephole pass then removes every store to it
+(a carry stored only to be dropped), the location is named by no line,
+yet its bit or byte stays allocated in BSEG or DSEG.
+
+After the peephole pass of a function, a spill location that no line of
+its code names is marked as requiring no allocation, which keeps it out
+of the data and overlay maps and the debug records.  Only the code of
+its function names it, it is not global, and every spill location of the
+function is released once its code is printed, so no later reference
+can appear.  Locations on the stack are reached through offsets, not
+names, and are left alone.
+
+	* src/mcs51/ralloc.c (mcs51_dropUnusedSpills): New.
+	* src/mcs51/ralloc.h (mcs51_dropUnusedSpills): Declare.
+	* src/mcs51/gen.c (gen51Code): Call it after the peephole pass.
+
+--- mcs51/gen.c
++++ mcs51/gen.c
+@@ -13879,6 +13879,8 @@
+   if (!options.nopeep)
+     peepHole (&genLine.lineHead);
+ 
++  mcs51_dropUnusedSpills (genLine.lineHead);
++
+   /* now do the actual printing */
+   printLine (genLine.lineHead, codeOutBuf);
+ 
+--- mcs51/ralloc.c
++++ mcs51/ralloc.c
+@@ -2120,6 +2120,40 @@
+   return 0;
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* mcs51_dropUnusedSpills - a spill location that no line of the   */
++/*   final code of the function names needs no storage             */
++/*-----------------------------------------------------------------*/
++void
++mcs51_dropUnusedSpills (const lineNode *head)
++{
++  symbol *sloc;
++
++  for (sloc = setFirstItem (_G.stackSpil); sloc; sloc = setNextItem (_G.stackSpil))
++    {
++      const lineNode *pl;
++      size_t len = strlen (sloc->rname);
++
++      // on the stack it is reached through offsets, not its name
++      if (!sloc->allocreq || IN_STACK (sloc->etype) || !len)
++        continue;
++      for (pl = head; pl; pl = pl->next)
++        {
++          const char *m;
++
++          if (!pl->line || pl->isComment)
++            continue;
++          for (m = pl->line; (m = strstr (m, sloc->rname)); m += len)
++            if ((m == pl->line || !(m[-1] == '_' || isalnum ((unsigned char) m[-1]))) && !(m[len] == '_' || isalnum ((unsigned char) m[len])))
++              break;
++          if (m)
++            break;
++        }
++      if (!pl)
++        sloc->allocreq = 0;
++    }
++}
++
+ bool
+ mcs51_isSpillLocation (const char *rname)
+ {
+--- mcs51/ralloc.h
++++ mcs51/ralloc.h
+@@ -95,5 +95,8 @@
+ /* is 'rname' a spill location of the function being generated? */
+ bool mcs51_isSpillLocation (const char *rname);
+ 
++/* no storage for the spill locations the final code does not name */
++void mcs51_dropUnusedSpills (const lineNode *head);
++
+ 
+ #endif

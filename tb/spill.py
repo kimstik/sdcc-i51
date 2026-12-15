@@ -5,6 +5,7 @@
 # fire() leaves its boolean in a register and the carry stored to its spill
 # bit before the call is never read; keep() reads both spill bits after the
 # call, so both stores stay. Checked in the code and in the simulator.
+# A spill location the final code does not name gets no storage.
 
 import pathlib
 import subprocess
@@ -33,8 +34,9 @@ void main(void)
 # (spill_step != 0) + n, then (p > q) ^ (n > 3)
 EXPECTED = [0 + 7, 1 + 2, 1 ^ 0, 1 ^ 1, 0 ^ 1, 0 ^ 0]
 
-# line, how often it must be left
-COUNTS = [('mov\t_fire_sloc0_1_0,c', 0), ('mov\t_keep_sloc0_1_0,c', 1), ('mov\t_keep_sloc1_1_0,c', 1)]
+# line, how often it must be left; a spill location no code names needs no storage
+COUNTS = [('mov\t_fire_sloc0_1_0,c', 0), ('mov\t_keep_sloc0_1_0,c', 1), ('mov\t_keep_sloc1_1_0,c', 1),
+          ('_fire_sloc0_1_0:', 0), ('_keep_sloc0_1_0:', 1), ('_keep_sloc1_1_0:', 1)]
 
 
 def main():
@@ -49,8 +51,12 @@ def main():
         ok = lines.count(line) == left
         passed += ok
         print(f'{"PASS" if ok else "FAIL"} "{line}" {lines.count(line)} left, expected {left}')
-    iram = sim.run(compiler, out, 'run', SOURCE, [])
-    result = [iram[0x30 + i] for i in range(len(EXPECTED))]
+    try:
+        iram = sim.run(compiler, out, 'run', SOURCE, [])
+        result = [iram[0x30 + i] for i in range(len(EXPECTED))]
+    except subprocess.CalledProcessError:
+        # a spill location still named but without storage does not link
+        result = None
     ok = result == EXPECTED
     passed += ok
     print(f'{"PASS" if ok else "FAIL"} run {result} expected {EXPECTED}')
