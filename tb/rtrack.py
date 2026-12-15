@@ -49,8 +49,9 @@ CASES = [
 # reach the tracker only from a peephole rule: the rule replaces the line
 # "mov dptr,#_here" by the asm, which the tracker sees after the peephole pass
 RULED = [
-    # shows that the tracker works on the lines of the rule
-    ('ruled same symbol', 'mov\tdptr,#_aa\ninc\tdptr\nmov\tdptr,#(_aa + 1)', 'mov\tdptr,#(_aa + 1)', False),
+    # shows that the tracker works on the lines of the rule; the movx keeps the
+    # rules run after the tracker from folding "inc dptr" back into the literal
+    ('ruled same symbol', 'mov\tdptr,#_aa\nmovx\t@dptr,a\ninc\tdptr\nmov\tdptr,#(_aa + 1)', 'mov\tdptr,#(_aa + 1)', False),
     ('location counter', 'mov\tdptr,#(_aa + 1 + .)\ninc\tdptr\nmov\tdptr,#(_aa + 2 + .)', 'mov\tdptr,#(_aa + 2 + .)', True),
     # "." differs between two equal lines
     ('location counter repeated', 'mov\tdptr,#(_aa + .)\nmovx\t@dptr,a\nmov\tdptr,#(_aa + .)', 'mov\tdptr,#(_aa + .)', True),

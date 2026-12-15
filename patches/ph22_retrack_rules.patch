@@ -1,0 +1,132 @@
+mcs51 peephole: run the rules once more after the final retrack
+
+The register tracker pass that peepHole runs when the rules are done
+drops a reload such as "mov a,r7" when a still holds r7.  The copy
+"mov r7,a" before it was kept by the rules because the reload read r7,
+and nothing removes it once the reload is gone:
+
+	lcall	_foo
+	mov	a,dpl
+	mov	r7,a		; dead after the tracker removed "mov a,r7"
+	jz	00102$
+	mov	dptr,#(_p + 0x0006)
+	movx	@dptr,a
+
+The retrack hook now returns whether it changed a line, and peepHole
+runs the rules once more if it did, followed by the tracker again.
+The rules see the same kind of code as in any other round; the second
+tracker pass is not followed by more rules, which bounds the work.
+Lines the tracker emits in place of a line now also take its iCode,
+so the rules of that round see their origin, as they do for the lines
+of a replaced rule with a single iCode.
+
+	* src/port.h (PORT): retrack returns bool.
+	* src/SDCCpeeph.c (peepHole): Repeat the rules once when the final
+	retrack changed a line.
+	* src/mcs51/rtrack.h, src/mcs51/rtrack.c (_mcs51_retrack): Return
+	whether a line was replaced or removed.  A replacement takes the
+	iCode of the line it replaces.
+
+--- port.h
++++ port.h
+@@ -361,8 +361,9 @@
+   bool (*rtrackUpdate)(const char* line);
+ 
+   /** Re-run rtrack on the lineNodes from *head: after a peephole
+-      replacement and once more when all rules are done. */
+-  void (*retrack)(lineNode **head);
++      replacement and once more when all rules are done.
++      Returns whether it changed a line. */
++  bool (*retrack)(lineNode **head);
+ 
+   /* list of keywords that are used by this
+      target (used by lexer) */
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -4153,7 +4153,7 @@
+   peepRule *pr;
+   lineNode *mtail = NULL;
+   lineNode *tailSpl = NULL;
+-  bool restart, replaced;
++  bool restart, replaced, retracked = false;
+   unsigned long rule_application_counter = 0ul;
+ 
+ #if !OPT_DISABLE_PIC14 || !OPT_DISABLE_PIC16
+@@ -4168,6 +4168,7 @@
+ 
+   assert(labelHash == NULL);
+ 
++rules:
+   do
+     {
+       restart = false;
+@@ -4247,7 +4248,13 @@
+     {
+       if (!labelHash)
+         buildLabelRefCountHash (*pls);
+-      port->retrack (pls);
++      /* a copy the tracker removed can leave the write before it dead;
++         one more round of the rules removes it */
++      if (port->retrack (pls) && !retracked)
++        {
++          retracked = true;
++          goto rules;
++        }
+     }
+ 
+ end:
+--- mcs51/rtrack.h
++++ mcs51/rtrack.h
+@@ -23,7 +23,7 @@
+ bool mcs51BankScan (lineNode *head, lineNode *line);
+ 
+ bool _mcs51_rtrackUpdate (const char *line);
+-void _mcs51_retrack (lineNode **head);
++bool _mcs51_retrack (lineNode **head);
+ 
+ char * rtrackGetLit(const char *x);
+ 
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -1847,10 +1847,11 @@
+ /*-----------------------------------------------------------------*/
+ /* _mcs51_retrack - re-run register tracking on lineNodes at *head  */
+ /*-----------------------------------------------------------------*/
+-void
++bool
+ _mcs51_retrack (lineNode **head)
+ {
+   lineNode *pl;
++  bool changed = false;
+ 
+   assert (genLine.lineCurr);
+ 
+@@ -1926,6 +1927,7 @@
+         }
+ 
+       options.verboseAsm = saved_verbose;
++      changed |= deleted;
+ 
+       if (deleted && genLine.lineCurr != saved)
+         {
+@@ -1942,7 +1944,10 @@
+ 
+           /* the replacement inherits what the peephole conditions check */
+           for (n = first_new; n; n = n->next)
+-            n->mightBeVolatileAccess = pl->mightBeVolatileAccess;
++            {
++              n->ic = pl->ic;
++              n->mightBeVolatileAccess = pl->mightBeVolatileAccess;
++            }
+ 
+           /* splice chain in place of pl */
+           first_new->prev = pl->prev;
+@@ -1994,6 +1999,8 @@
+ 
+   /* the state of this pass must not leak into later code generation */
+   invalidateAll ();
++
++  return changed;
+ }
+ 
+ 
