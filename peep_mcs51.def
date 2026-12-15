@@ -647,6 +647,41 @@ replace {
 %3:
 } if same(%2 '0' '1' '2' '3' '4' '5' '6' '7'), notSame(%1 %3), labelRefCount(%1 1), notUsed('a'), labelRefCountChange(%3 -1)
 
+// Bit 0 after a one-bit rotation is a neighbour bit of A before it. The
+// rotation changes neither CY nor AC nor OV; A (and thus P) is dead on both
+// edges. After rule 1038, which needs the rotated A.
+replace {
+	rr	a
+	jb	acc.0,%1
+} by {
+	;	<rule 1039a test the bit before the rotation>
+	jb	acc.1,%1
+} if notUsed('a'), notUsedFrom(%1 'a')
+
+replace {
+	rr	a
+	jnb	acc.0,%1
+} by {
+	;	<rule 1039b test the bit before the rotation>
+	jnb	acc.1,%1
+} if notUsed('a'), notUsedFrom(%1 'a')
+
+replace {
+	rl	a
+	jb	acc.0,%1
+} by {
+	;	<rule 1039c test the bit before the rotation>
+	jb	acc.7,%1
+} if notUsed('a'), notUsedFrom(%1 'a')
+
+replace {
+	rl	a
+	jnb	acc.0,%1
+} by {
+	;	<rule 1039d test the bit before the rotation>
+	jnb	acc.7,%1
+} if notUsed('a'), notUsedFrom(%1 'a')
+
 // ---------------------------------------------------------------------------
 // Bounded shifts: doubling a byte bounded by 0x3f twice (or by 0x7f once)
 // never carries into a zero high byte. The final A, CY, AC, OV and P equal
