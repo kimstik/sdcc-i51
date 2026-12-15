@@ -17,6 +17,7 @@ _Noreturn void boot_vec(void) __naked { __asm ljmp 0x3800 __endasm; }
 // =====================================================================
 
 // 01: rule 1013 - consecutive zero-load -> clr a / mov Rn,a
+// (a is overwritten before ret: what an inline ret leaves live is unknown)
 void test_1013_zero_pair(void) __naked {
     __asm
     mov  r0,#0x00
@@ -24,6 +25,7 @@ void test_1013_zero_pair(void) __naked {
 00011$:
     mov  0x80,r0
     mov  0x81,r1
+    mov  a,r2
     ret
     __endasm;
 }
@@ -37,9 +39,11 @@ void test_1001_bool_test(void) __naked {
 00022$:
     jc   00023$
     mov  0x80,r0
+    mov  a,r2
     ret
 00023$:
     mov  0x81,r0
+    mov  a,r2
     ret
     __endasm;
 }
@@ -1932,6 +1936,32 @@ void test_139b_parity(void) __naked {
     mov 0x94,psw
     mov 0x95,dpl
     ret
+    __endasm;
+}
+
+// location-counter relative inline asm keeps its layout: the jump lands on the ret
+void test_asm_location_ret(void) {
+    __asm
+    sjmp .+2
+    __endasm;
+}
+
+// a match must not extend into protected inline asm: "jnz .+5" would land in the middle of mov
+void test_asm_location_match(void) {
+    if (dbyte)
+    {
+        __asm
+        sjmp .+5
+        __endasm;
+    }
+    dbyte = 5;
+}
+
+// the callee of an inline asm call may read r6
+void test_asm_call_reads(void) {
+    __asm
+    mov r6,#5
+    lcall _sink
     __endasm;
 }
 

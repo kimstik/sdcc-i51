@@ -1,0 +1,40 @@
+mcs51: end an instruction operand before a trailing comment
+
+The peephole line parser took a trailing comment as part of the last
+operand, so in "mov a,r3 ; text" the second operand was "r3;text" and
+the line did not read r3.  With --peep-asm, where the liveness scans
+see inline asm, a write of r3 before such a line was removed as unused.
+This broke in the library (mcs51-small):
+
+    _divuint     the clearing of the remainder in r3 and its update
+                 "mov r3,b", both read by "mov a,r3 ; reste <<= 1"
+    _divslong    the negated high byte in r3, read by
+                 "mov a,r3 ; restore r3 in acc"
+
+An operand now ends at ';' as it does at ','.
+
+--- mcs51/main.c
++++ mcs51/main.c
+@@ -1010,10 +1010,11 @@
+     return aln;
+ 
+   /* extract first operand.  if it starts with '_' that usually means
+-     it's a case sensitive symbol from c code.  */
++     it's a case sensitive symbol from c code.  An operand ends before
++     a trailing comment.  */
+   op_ignore_case = *p != '_';
+ 
+-  for (op = op1, opsize=1; *p && *p != ','; p++)
++  for (op = op1, opsize=1; *p && *p != ',' && *p != ';'; p++)
+     {
+       if (!isspace(*p) && opsize < sizeof(op1))
+         *op++ = (op_ignore_case ? tolower(*p) : *p), opsize++;
+@@ -1027,7 +1028,7 @@
+   p = skip_spaces (p);
+   op_ignore_case = *p != '_';
+ 
+-  for (op = op2, opsize=1; *p && *p != ','; p++)
++  for (op = op2, opsize=1; *p && *p != ',' && *p != ';'; p++)
+     {
+       if (!isspace(*p) && opsize < sizeof(op2))
+         *op++ = (op_ignore_case ? tolower(*p) : *p), opsize++;

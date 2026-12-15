@@ -238,6 +238,9 @@ check test_139b_pair               FIRE "139b: mask through dead A"             
 check test_139b_bank1              KEEP "139b: bank 1 selected, ar5 names bank 0"     'Peephole 139b'
 check test_139b_psw                KEEP "139b: PSW read after the mask"               'Peephole 139b'
 check test_139b_parity             KEEP "139b: P read after the mask"                 'Peephole 139b'
+check test_asm_location_ret        KEEP "259.a: inline sjmp .+2 keeps the ret"        'Peephole 259.a'
+check test_asm_location_match      KEEP "108.b: no match into protected inline asm"   'Peephole 108.b'
+check test_asm_call_reads          KEEP "303: inline lcall may read the register"     'Peephole 303'
 
 echo ""
 total=$((pass + fail))

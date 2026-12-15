@@ -1,0 +1,95 @@
+mcs51: stop liveness scans at a call or return in inline asm
+
+With --peep-asm the liveness scans walk through inline assembler.  An
+lcall there has no CALL iCode, so termScanAtFunc took it for a runtime
+helper and continued; in
+
+    __asm mov r6,#5 \n lcall _consumer __endasm;
+
+rule 303 removed "mov r6,#5" although the callee may read r6.  An
+"lcall N$" in inline asm was followed as a jump, and the ret of that
+subroutine ended the scan as if the function returned.  A ret in inline
+asm, typically in a naked library function with its own register
+convention, was taken as a return under the calling convention, so
+registers live at it were removed.  With --peep-asm this broke in the
+library:
+
+    printf_fast    the whole printf_get_int body (the fetched argument is
+                   returned in registers) and the r2, r3, r5-r7
+                   accumulators of printf_bcd_add10 and r1 passed to it
+    memset         the save of dpl/dph to r4/r5 and their restore before
+                   ret (mcs51-small, mcs51-large)
+    _divsint       the negated dividend in dpl/dph
+    _divslong      the negated result in dpl, dph, b
+    _gptrget, _gptrgetc
+                   the restore of r0 and dph before ret
+    setjmp         "mov dptr,#0x0000", the return value (--stack-auto)
+
+The scans now stop at an lcall or acall from inline assembler, where
+neither the registers the callee reads nor the place it returns to are
+known, and at a ret or reti from inline assembler.  A call line without
+iCode is treated like one from inline asm: a peephole replacement
+spanning inline asm and generated code may leave the line without one.
+
+--- mcs51/peep.c
++++ mcs51/peep.c
+@@ -206,6 +206,26 @@
+         }
+     }
+   return NULL;
++}
++
++/*-----------------------------------------------------------------*/
++/* isInlineAsm - returns TRUE if the line comes from inline asm    */
++/*-----------------------------------------------------------------*/
++static bool
++isInlineAsm (const lineNode *pl)
++{
++  return pl->ic && pl->ic->op == INLINEASM;
++}
++
++/*-----------------------------------------------------------------*/
++/* isCompilerCall - returns TRUE if a call line is known to come   */
++/* from code generation: a peephole replacement spanning iCodes    */
++/* may leave a line without iCode, which hides its origin          */
++/*-----------------------------------------------------------------*/
++static bool
++isCompilerCall (const lineNode *pl)
++{
++  return pl->ic && pl->ic->op != INLINEASM;
+ }
+ 
+ /*-----------------------------------------------------------------*/
+@@ -456,6 +476,8 @@
+             if (strncmp ("acall", (*pl)->line, 5) == 0)
+               {
+                 /* for comments see 'lcall' */
++                if (!isCompilerCall (*pl))
++                  return S4O_ABORT;
+                 ret = termScanAtFunc (*pl, rIdx);
+                 if (ret != S4O_CONTINUE)
+                   return ret;
+@@ -506,6 +528,12 @@
+             if (strncmp ("lcall", (*pl)->line, 5) == 0)
+               {
+                 const char *p = (*pl)->line+5;
++
++                /* a call in inline assembler (--peep-asm): neither the
++                   registers the callee reads nor the place it returns
++                   to are known */
++                if (!isCompilerCall (*pl))
++                  return S4O_ABORT;
+                 while (*p == ' ' || *p == '\t')
+                   p++;
+                 while (isdigit (*p))
+@@ -549,6 +577,10 @@
+               return S4O_PUSHPOP;
+             break;
+           case 'r':
++            /* a ret or reti in inline assembler (--peep-asm), e.g. in a
++               naked function, need not follow the calling convention */
++            if (strncmp ("ret", (*pl)->line, 3) == 0 && isInlineAsm (*pl))
++              return S4O_ABORT;
+             if (strncmp ("reti", (*pl)->line, 4) == 0)
+               return S4O_TERM;
+ 

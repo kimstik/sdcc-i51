@@ -1,0 +1,76 @@
+peephole: keep inline asm that uses the location counter unchanged
+
+With --peep-asm inline assembler is no longer protected from the
+peephole optimizer.  Code relative to the location counter depends on
+the exact size of the code around it, which the rules do not see:
+
+    void d3 (void) { __asm sjmp .+2 __endasm; }
+
+lost its ret to rule 259.a ("sjmp %1 / %2: / ret", %2 unreferenced),
+because ".+2" was bound as a jump target, and the function fell through
+into the next one.
+
+genInline now keeps a block that refers to "." (outside of comments)
+protected also with --peep-asm.  The protection covers rules starting
+before the block and the register tracker, which both respect protected
+lines now.
+
+--- SDCCgen.c
++++ SDCCgen.c
+@@ -239,6 +239,32 @@
+   genLine.lineCurr->isLabel = 1;
+ }
+ 
++static bool
++isSymbolChar (char c)
++{
++  return isalnum ((unsigned char) c) || c == '_' || c == '$' || c == '.';
++}
++
++/*-----------------------------------------------------------------*/
++/* usesLocationCounter - does the code refer to the location       */
++/* counter '.', e.g. "sjmp .+2"? Comments are skipped.             */
++/*-----------------------------------------------------------------*/
++static bool
++usesLocationCounter (const char *s)
++{
++  const char *p;
++
++  for (p = s; *p; p++)
++    if (*p == ';')
++      {
++        while (p[1] && p[1] != '\n')
++          p++;
++      }
++    else if (*p == '.' && (p == s || !isSymbolChar (p[-1])) && !isSymbolChar (p[1]))
++      return true;
++  return false;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* genInline - write the inline code out                           */
+ /*-----------------------------------------------------------------*/
+@@ -249,10 +275,13 @@
+   bool inComment = false;
+   bool inLiteral = false;
+   bool inLiteralString = false;
++  /* code relative to the location counter depends on the exact size of
++     the code around it, so the peephole optimizer must not change it */
++  bool protect = !options.asmpeep || usesLocationCounter (IC_INLINE (ic));
+ 
+   D (emitcode (";", "genInline"));
+ 
+-  genLine.lineElement.isInline += (!options.asmpeep);
++  genLine.lineElement.isInline += protect;
+ 
+   buf = bp = begin = Safe_strdup (IC_INLINE (ic));
+ 
+@@ -336,7 +365,7 @@
+   /* consumed; we can free it here */
+   dbuf_free (IC_INLINE (ic));
+ 
+-  genLine.lineElement.isInline -= (!options.asmpeep);
++  genLine.lineElement.isInline -= protect;
+ }
+ 
+ /*-----------------------------------------------------------------*/

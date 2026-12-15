@@ -72,6 +72,8 @@ CASES = [
     ("a_parity_alias", "a", False, "mov c,_flags_p\nmov 0x98,c\nmov a,#0x55"),
     ("a_psw_read", "a", False, "push psw\npop 0x91\nmov a,#0x55"),
     ("a_unknown", "a", False, ".db 0x00\nmov a,#0x55"),
+    # an inline ret need not follow the calling convention
+    ("r6_inline_ret", "r6", False, ""),
 ]
 
 
@@ -85,6 +87,11 @@ def main():
         probe = f"mov\t0x90,#0x{index:02x}"
         source.append(f"void flags_{name}(void) __naked {{\n__asm\n{probe}\n{suffix}\nmov psw,#0\nret\n__endasm;\n}}")
         rules.append(f"replace {{\n\t{probe}\n}} by {{\n\t; <flags {name}>\n\tmov\t0x90,#0xff\n}} if notUsed('{flag}')\n")
+    # a rule spanning inline asm and generated code leaves the call it rewrites
+    # without iCode; the callee of the inline call may still read r6
+    source.append("unsigned char flags_x;\nvoid flags_call_no_icode(void) {\n__asm\nmov\t0x90,#0xfe\nlcall _unknown_function\n__endasm;\nflags_x = 1;\n}")
+    rules.append("replace restart {\n\tlcall\t_unknown_function\n\tmov\t_flags_x,#0x01\n} by {\n\tlcall\t(_unknown_function)\n\tmov\t_flags_x,#1\n}\n")
+    rules.append("replace {\n\tmov\t0x90,#0xfe\n} by {\n\t; <flags call_no_icode>\n\tmov\t0x90,#0xff\n} if notUsed('r6')\n")
     cfile, deffile, asmfile = (out / name for name in ("flags.c", "flags.def", "flags.asm"))
     cfile.write_text("\n".join(source) + "\n", encoding="utf-8")
     deffile.write_text("\n".join(rules), encoding="utf-8")
@@ -101,7 +108,10 @@ def main():
             print(f"function_found={match is not None} marker_found={fired} probe_retained={kept}")
             print(match[0] if match is not None else asm)
         failed += not ok
-    print(f"{len(CASES) - failed}/{len(CASES)} flag checks passed")
+    ok = "lcall\t(_unknown_function)" in asm and "<flags call_no_icode>" not in asm
+    print(f"{'PASS' if ok else 'FAIL'} KEEP call_no_icode")
+    failed += not ok
+    print(f"{len(CASES) + 1 - failed}/{len(CASES) + 1} flag checks passed")
     return bool(failed)
 
 

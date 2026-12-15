@@ -1,0 +1,55 @@
+mcs51: keep the register tracker off protected lines
+
+The register tracker rewrites and deletes lines both while the code is
+generated and when the peephole pass re-runs it, but it ignored the
+protected flag (isInline) and even passed it on to its replacements.
+Without --peep-asm,
+
+    __asm__ ("mov\ta,dpl\n\tsjmp\t.+3\n\tmov\tr7,a\n\tmov\ta,r7\n...");
+
+lost "mov a,r7", which moved the target of the position relative jump.
+Inline asm written with spaces only escaped because the tracker does not
+parse it.
+
+A protected line is now left as it is and, being opaque, forgets all
+tracked values.
+
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -1668,6 +1668,8 @@
+   bool barrier = false;
+   unsigned next = bank_transfer (bankCurrent, line, bankScope, &barrier);
+   if (barrier || next != bankCurrent) invalidateAll ();
++  // a protected line (e.g. inline assembler) stays as it is and what it does is unknown; only its bank effect is followed
++  if (genLine.lineElement.isInline) { invalidateAll (); bankCurrent = next; return false; }
+   lineNode node = {0}; node.line = (char *)line;
+   bool bit = lineIsInst (&node, "setb") || lineIsInst (&node, "clr") || lineIsInst (&node, "cpl") || lineIsInst (&node, "jb") ||
+     lineIsInst (&node, "jnb") || lineIsInst (&node, "jbc");
+@@ -1872,6 +1874,15 @@
+       if (!*p || *p == ';' || pl->isComment || pl->isDebug)
+         { pl = next; continue; }
+ 
++      /* a protected line (e.g. inline assembler) must stay as it is,
++         and what it does is unknown */
++      if (pl->isInline)
++        {
++          invalidateAll ();
++          pl = next;
++          continue;
++        }
++
+       if (rtrack_label (pl))
+         {
+           // a state carried from the single jump was tracked in the same bank only if the label has one
+@@ -1931,10 +1942,7 @@
+ 
+           /* the replacement inherits what the peephole conditions check */
+           for (n = first_new; n; n = n->next)
+-            {
+-              n->mightBeVolatileAccess = pl->mightBeVolatileAccess;
+-              n->isInline = pl->isInline;
+-            }
++            n->mightBeVolatileAccess = pl->mightBeVolatileAccess;
+ 
+           /* splice chain in place of pl */
+           first_new->prev = pl->prev;
