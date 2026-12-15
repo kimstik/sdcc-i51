@@ -1,0 +1,30 @@
+mcs51 peephole: let rule 262 see the cpl c that rule 265 emits
+
+Rule 262 removes "cpl c / cpl c".  Rule 265 comes later in the file and
+turns "mov b,c / cpl b" into "cpl c / mov b,c", which after a "cpl c"
+makes exactly that pair.  The rules are tried in file order and the list
+is only walked again after a restart rule, so the pair stayed:
+
+	mov	a,_v
+	add	a, #0xff
+	cpl	c
+	cpl	c
+	clr	a
+	rlc	a
+
+This is what "return x != 0;" compiles to.  Rule 265 now restarts, so the
+earlier rules see its output.
+
+	* src/mcs51/peeph.def (265): Restart.
+
+--- mcs51/peeph.def
++++ mcs51/peeph.def
+@@ -5047,7 +5047,7 @@
+ } if labelRefCount(%3 1), notUsed('a'), labelRefCountChange(%3 -1)
+ 
+ 
+-replace {
++replace restart {
+ 	mov	%1,c
+ 	cpl	%1
+ } by {

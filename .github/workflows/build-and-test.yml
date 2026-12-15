@@ -169,6 +169,7 @@ jobs:
           python3 tb/bitparm.py sdcc-test/src/sdcc tb/tmp/flags/bitparm
           python3 tb/tailjump.py sdcc-test/src/sdcc tb/tmp/flags/tailjump
           python3 tb/deadcopy.py sdcc-test/src/sdcc tb/tmp/flags/deadcopy
+          python3 tb/cpl.py sdcc-test/src/sdcc tb/tmp/flags/cpl
           sdcc-test/src/sdcc -mmcs51 --model-huge -S -o tb/tmp/flags/labels.asm tb/labels.c
           sdas8051 -plosgff tb/tmp/flags/labels.asm
 
