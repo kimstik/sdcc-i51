@@ -1,0 +1,32 @@
+mcs51 rtrack: an empty region has nothing to track
+
+A rule with an empty replacement that deletes the last lines of a
+function leaves the line after the match, NULL, as the start of the
+region applyRule hands to the retrack hook.  _mcs51_retrack looked for
+the head of the list from there and crashed:
+
+	replace retrack {
+		ret
+	} by {
+	}
+
+	Caught signal 11: SIGSEGV
+
+No line was changed, so there is nothing to track and the state is left
+as it is.
+
+	* src/mcs51/rtrack.c (_mcs51_retrack): Return at an empty region.
+
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -1853,6 +1853,10 @@
+   lineNode *pl;
+   bool changed = false;
+ 
++  // a rule with an empty replacement at the end of the list leaves no region
++  if (!*head)
++    return false;
++
+   assert (genLine.lineCurr);
+ 
+   // bank facts describe the whole list, whatever region is retracked

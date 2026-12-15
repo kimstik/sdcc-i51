@@ -16,6 +16,14 @@ void lifecycle(void) {
 }
 """
 
+# A retrack rule with an empty replacement that deletes the last line of a
+# function leaves no region to track.
+EMPTY_SOURCE = """
+unsigned char g;
+void last(void) { g = 1; }
+"""
+
+EMPTY_RULE = 'replace retrack {\n\tret\n} by {\n}\n'
 
 def main():
     compiler = str(pathlib.Path(sys.argv[1]).resolve())
@@ -36,6 +44,12 @@ def main():
         ('initializer high', re.search(rf'^\s*mov\s+\({symbol}\s*\+\s*1\),\s*#0x2a\s*$', before, re.M) is not None),
         ('no leaked register', re.search(rf'^\s*mov\s+\({symbol}\s*\+\s*1\),\s*r[0-7]\s*$', before, re.M) is None),
     ]
+    (out / 'empty.c').write_text(EMPTY_SOURCE, encoding='utf-8')
+    (out / 'empty.def').write_text(EMPTY_RULE, encoding='utf-8')
+    run = subprocess.run([compiler, '-mmcs51', '--peep-file', str(out / 'empty.def'), '-S', str(out / 'empty.c'), '-o', str(out / 'empty.asm')])
+    empty = (out / 'empty.asm').read_text(encoding='utf-8') if run.returncode == 0 else ''
+    last = re.search(r'^_last:\n(.*?)^\t\.area', empty, re.M | re.S)
+    checks.append(('empty replacement at the end', last is not None and '\tret' not in last[1]))
     for name, passed in checks:
         print(f'{"PASS" if passed else "FAIL"} {name}')
     print(f'{sum(passed for _, passed in checks)}/{len(checks)} retrack checks passed')
