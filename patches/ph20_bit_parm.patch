@@ -1,0 +1,39 @@
+mcs51 peephole: a reentrant callee reads its bit parameters
+
+A reentrant function gets its bit parameters in bits[0..7] (the
+argument register 1001 + k is bits[k]).  termScanAtFunc asks
+mcs51IsParmInCall whether the callee reads a register, and that skips
+bit parameters, so the liveness scan ends a bits[k] write at the call
+as dead.  Peephole 303 then removes the parameter store:
+
+	void take_bit(__bit b) __reentrant;
+	void f(unsigned char x) { take_bit(x & 4); }
+
+loses "mov bits[0],c" before "lcall _take_bit", and take_bit reads a
+stale bit.  Report the bits that carry a parameter of the callee as
+read.
+
+	* src/mcs51/peep.c (termScanAtFunc): Abort the scan for a bit that
+	passes a parameter.
+
+--- mcs51/peep.c
++++ mcs51/peep.c
+@@ -253,6 +253,7 @@
+ termScanAtFunc (const lineNode *pl, int rIdx)
+ {
+   sym_link *ftype;
++  const value *args;
+   bool banked_reg = (rIdx == R0_IDX) || (rIdx == R1_IDX) || (rIdx == R2_IDX);
+ 
+   if (rIdx == PSW_IDX || rIdx == AC_IDX || rIdx == OV_IDX)
+@@ -283,6 +284,10 @@
+     return S4O_ABORT;
+   if (mcs51IsParmInCall (ftype, regs8051[rIdx].name))
+     return S4O_ABORT;
++  // mcs51IsParmInCall skips bit parameters; a reentrant function gets them in bits[0..7]
++  for (args = FUNC_ARGS (ftype); args; args = args->next)
++    if (SPEC_ARGREG (args->etype) > 1000 && rIdx == B0_IDX + SPEC_ARGREG (args->etype) - 1001)
++      return S4O_ABORT;
+   if (IFFUNC_ISNORETURN(ftype))
+     return S4O_WR_OP;
+   if (FUNC_CALLEESAVES(ftype))

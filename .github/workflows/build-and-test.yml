@@ -166,6 +166,7 @@ jobs:
           s51=sdcc-test/sim/ucsim/src/sims/s51.src/ucsim_51; "$s51" -v
           python3 tb/bank.py sdcc-test/src/sdcc "$(command -v sdas8051)" "$(command -v sdld)" "$s51" tb/tmp/flags/bank
           python3 tb/inline.py sdcc-test/src/sdcc tb/tmp/flags/inline
+          python3 tb/bitparm.py sdcc-test/src/sdcc tb/tmp/flags/bitparm
           sdcc-test/src/sdcc -mmcs51 --model-huge -S -o tb/tmp/flags/labels.asm tb/labels.c
           sdas8051 -plosgff tb/tmp/flags/labels.asm
 
