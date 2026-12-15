@@ -13,7 +13,9 @@ import sys
 
 import sim
 
-HELPERS = ['_gptrget.c', '_gptrgetc.c', '_gptrput.c', '_divuint.c']
+# the harness calls __divuint with its second operand in ___divuint_PARM_2,
+# the interface of the mcs51-small version (mcs51-small-stack-auto has another)
+HELPERS = ['mcs51-common/_gptrget.c', 'mcs51-common/_gptrgetc.c', 'mcs51-common/_gptrput.c', 'mcs51-small/_divuint.c']
 
 DIVISIONS = [(1000, 7), (65535, 257), (12345, 16), (0x1234, 0x1234), (0x8000, 3)]
 
@@ -48,14 +50,6 @@ EXPECTED = {0x30: [0x11, 0x55, 0x00, 0x22, 0x55, 0x00, 0x69], 0x38: [0x11, 0x55,
 MODES = {'pa': ['--peep-asm'], 'pax': ['--peep-asm', '--opt-code-size', '--stack-auto', '--xstack']}
 
 
-def source(root, name):
-    # the mcs51 version where the library has more than one
-    found = sorted(root.rglob(name), key=lambda p: ('mcs51' not in str(p), str(p)))
-    if not found:
-        raise SystemExit(f'{name} not found in {root}')
-    return found[0]
-
-
 def main():
     compiler = str(pathlib.Path(sys.argv[1]).resolve())
     root, include = pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
@@ -64,7 +58,7 @@ def main():
     for mode, options in MODES.items():
         objects = []
         for name in HELPERS:
-            src, rel = source(root, name), (out / mode / name).with_suffix('.rel')
+            src, rel = root / name, (out / mode / pathlib.Path(name).name).with_suffix('.rel')
             rel.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run([compiler, '-mmcs51', *options, f'-I{include}', '-c', str(src), '-o', str(rel)], check=True)
             objects.append(str(rel.resolve()))
