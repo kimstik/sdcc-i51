@@ -1,0 +1,216 @@
+mcs51 peephole: follow a jump to another function in the liveness scan
+
+Peephole 400 turns "lcall _f; ret" into "ljmp _f", and a call of a
+noreturn function is generated as "ljmp _f".  The liveness scan
+(scan4op) follows ajmp/ljmp/sjmp to their label in the function and
+aborts when there is none, so every register stays live at a tail call
+and rules appended after rule 400 cannot remove or fold a dead copy
+before it, e.g. "mov r7,a; cjne r7,#0x03,L" before a tail call.
+
+A tail jump enters the callee with the stack of a return from this
+function, so it reads what the call of the callee followed by the
+return reads.  When the scan finds no label:
+  - a jump of a call ic (noreturn callee) is handled as that call;
+  - a jump to the label of a C function, found by its assembler name
+    in the symbol table, is handled as a call of it, and where the
+    callee keeps the register, as a return.  The rule output has no
+    iCode, as its two lines came from different iCodes; without
+    --peep-asm no rule matches inline assembler, so such a line comes
+    from code generation.  With --peep-asm it may come from an lcall in
+    inline assembler, whose callee need not follow the calling
+    convention, and the scan aborts as for that lcall;
+  - anything else, including a jump written in inline assembler and
+    the banked call helpers, still aborts.
+
+	* src/mcs51/peep.c (termScanAtCallee): New, from termScanAtFunc.
+	(termScanAtFunc): Use it.
+	(termScanAtReturn): New, from the return case of scan4op.
+	(termScanAtJump): New.
+	(scan4op): Use termScanAtJump for a jump without a label in the
+	function, termScanAtReturn for a return.
+
+--- mcs51/peep.c
++++ mcs51/peep.c
+@@ -244,6 +244,33 @@
+ }
+ 
+ /*-----------------------------------------------------------------*/
++/* termScanAtCallee - the part of termScanAtFunc that depends only */
++/* on the type of the called function.                             */
++/*-----------------------------------------------------------------*/
++static S4O_RET
++termScanAtCallee (sym_link *ftype, int rIdx)
++{
++  bool banked_reg = (rIdx == R0_IDX) || (rIdx == R1_IDX) || (rIdx == R2_IDX);
++  const value *args;
++
++  if (IFFUNC_ISBANKEDCALL(ftype) && banked_reg)
++    return S4O_ABORT;
++  if (mcs51IsParmInCall (ftype, regs8051[rIdx].name))
++    return S4O_ABORT;
++  // mcs51IsParmInCall skips bit parameters; a reentrant function gets them in bits[0..7]
++  for (args = FUNC_ARGS (ftype); args; args = args->next)
++    if (SPEC_ARGREG (args->etype) > 1000 && rIdx == B0_IDX + SPEC_ARGREG (args->etype) - 1001)
++      return S4O_ABORT;
++  if (IFFUNC_ISNORETURN(ftype))
++    return S4O_WR_OP;
++  if (FUNC_CALLEESAVES(ftype))
++    return S4O_CONTINUE;
++  if (FUNC_ISNAKED(ftype))
++    return S4O_CONTINUE;
++  return S4O_TERM;
++}
++
++/*-----------------------------------------------------------------*/
+ /* termScanAtFunc - returns S4O_TERM if it's a 'normal' function   */
+ /* call and it's a 'caller save'. returns S4O_CONTINUE if it's     */
+ /* 'callee save' or 'naked'. returns S4O_ABORT if it's 'banked'    */
+@@ -253,7 +280,6 @@
+ termScanAtFunc (const lineNode *pl, int rIdx)
+ {
+   sym_link *ftype;
+-  const value *args;
+   bool banked_reg = (rIdx == R0_IDX) || (rIdx == R1_IDX) || (rIdx == R2_IDX);
+ 
+   if (rIdx == PSW_IDX || rIdx == AC_IDX || rIdx == OV_IDX)
+@@ -280,23 +306,72 @@
+   ftype = OP_SYM_TYPE(IC_LEFT(pl->ic));
+   if (IS_FUNCPTR (ftype))
+     ftype = ftype->next;
+-  if (IFFUNC_ISBANKEDCALL(ftype) && banked_reg)
+-    return S4O_ABORT;
+-  if (mcs51IsParmInCall (ftype, regs8051[rIdx].name))
++  return termScanAtCallee (ftype, rIdx);
++}
++
++/*-----------------------------------------------------------------*/
++/* termScanAtReturn - a return from the current function ends the  */
++/* life of a register unless it holds the return value or the      */
++/* function saves the registers for its caller.                    */
++/*-----------------------------------------------------------------*/
++static S4O_RET
++termScanAtReturn (const char *pReg)
++{
++  if (!currFunc->type)
++    return S4O_ABORT;  /* not a function? */
++  if (FUNC_CALLEESAVES (currFunc->type))
++    return S4O_ABORT; /* returning from callee saves function */
++  if (mcs51IsReturned (pReg))
+     return S4O_ABORT;
+-  // mcs51IsParmInCall skips bit parameters; a reentrant function gets them in bits[0..7]
+-  for (args = FUNC_ARGS (ftype); args; args = args->next)
+-    if (SPEC_ARGREG (args->etype) > 1000 && rIdx == B0_IDX + SPEC_ARGREG (args->etype) - 1001)
+-      return S4O_ABORT;
+-  if (IFFUNC_ISNORETURN(ftype))
+-    return S4O_WR_OP;
+-  if (FUNC_CALLEESAVES(ftype))
+-    return S4O_CONTINUE;
+-  if (FUNC_ISNAKED(ftype))
+-    return S4O_CONTINUE;
+   return S4O_TERM;
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* termScanAtJump - a jump to a symbol outside the function. The   */
++/* code generator emits one for a call of a noreturn function; the */
++/* peephole rules merge a call followed by a return into one. Both */
++/* enter the callee with the stack of a return from this function, */
++/* so the jump reads what a call of the callee followed by a       */
++/* return reads. Any other jump out of the function is unknown.    */
++/*-----------------------------------------------------------------*/
++static S4O_RET
++termScanAtJump (const lineNode *pl, const char *pReg, int rIdx)
++{
++  S4O_RET ret;
++
++  if (pl->ic && (pl->ic->op == CALL || pl->ic->op == PCALL))
++    ret = termScanAtFunc (pl, rIdx);
++  // without --peep-asm no rule matches inline assembler, so a rule output without iCode comes from code generation
++  else if (pl->ic ? pl->ic->op != INLINEASM : !options.asmpeep)
++    {
++      // a C function by the name of its label, the last operand before any comment
++      const char *end = lineCodeEnd (pl->line), *start;
++      char target[SDCC_NAME_MAX + 1];
++      const symbol *sym;
++
++      while (end > pl->line && isspace ((unsigned char) end[-1]))
++        end--;
++      for (start = end; start > pl->line && !strchr (",\t ", start[-1]); start--)
++        ;
++      if (end - start > SDCC_NAME_MAX)
++        return S4O_ABORT;
++      memcpy (target, start, end - start);
++      target[end - start] = '\0';
++      sym = target[0] == '_' ? findSym (SymbolTab, NULL, target + 1) : NULL;
++      if (!sym || strcmp (sym->rname, target) || !IS_FUNC (sym->type))
++        return S4O_ABORT;
++      if (rIdx == PSW_IDX || rIdx == AC_IDX || rIdx == OV_IDX)
++        return S4O_ABORT;
++      ret = termScanAtCallee (sym->type, rIdx);
++    }
++  else
++    return S4O_ABORT;
++  if (ret != S4O_CONTINUE)
++    return ret;
++  // the callee keeps the register and returns to the caller of this function
++  return termScanAtReturn (pReg);
++}
++
+ /* is the opcode of an instruction in lower case, as the scans expect? */
+ static bool
+ lowerOpcode (const char *line)
+@@ -490,9 +565,10 @@
+               }
+             if (strncmp ("ajmp", (*pl)->line, 4) == 0)
+               {
+-                *pl = findLabel (*pl);
+-                if (!*pl)
+-                  return S4O_ABORT;
++                lineNode *target = findLabel (*pl);
++                if (!target)
++                  return termScanAtJump (*pl, pReg, rIdx);
++                *pl = target;
+               }
+             break;
+           case 'c':
+@@ -571,9 +647,10 @@
+               }
+             if (strncmp ("ljmp", (*pl)->line, 4) == 0)
+               {
+-                *pl = findLabel (*pl);
+-                if (!*pl)
+-                  return S4O_ABORT;
++                lineNode *target = findLabel (*pl);
++                if (!target)
++                  return termScanAtJump (*pl, pReg, rIdx);
++                *pl = target;
+               }
+             break;
+           case 'p':
+@@ -604,21 +681,16 @@
+                 /* it's a normal function return */
+                 if (!((*pl)->ic))
+                   return S4O_ABORT; /* but no ic? */
+-                if (!currFunc->type)
+-                  return S4O_ABORT;  /* not a function? */
+-                if (FUNC_CALLEESAVES (currFunc->type))
+-                  return S4O_ABORT; /* returning from callee saves function */
+-                if (mcs51IsReturned (pReg))
+-                  return S4O_ABORT;
+-                return S4O_TERM;
++                return termScanAtReturn (pReg);
+               }
+             break;
+           case 's':
+             if (strncmp ("sjmp", (*pl)->line, 4) == 0)
+               {
+-                *pl = findLabel (*pl);
+-                if (!*pl)
+-                  return S4O_ABORT;
++                lineNode *target = findLabel (*pl);
++                if (!target)
++                  return termScanAtJump (*pl, pReg, rIdx);
++                *pl = target;
+               }
+             break;
+           default:
