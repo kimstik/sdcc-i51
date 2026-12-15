@@ -23,9 +23,9 @@ register keeps a value or symbol that is the same on every way, and two
 registers stay copies of each other if they are copies on every way.
 The label reference counts the peephole pass keeps count each line that
 names the label, which is what the jumps are compared against; a
-reference count the rules leave too high only loses the join.  Jumps
-from protected blocks the tracker does not follow, djnz and jbc are not
-saved, so they keep the label unknown as before.
+reference count the rules leave too high only loses the join.  The
+jumps djnz and jbc are not saved, so they keep the label unknown as
+before; in a function with inline assembler no label joins at all.
 
 Where jz jumps to, A is zero, and so are the registers known to be
 copies of A; where jnz falls through, these copies are zero as well, not
@@ -38,7 +38,7 @@ only A.
 
 --- mcs51/rtrack.c
 +++ mcs51/rtrack.c
-@@ -1354,7 +1354,11 @@
+@@ -1347,7 +1347,11 @@
    /* acc eventually known to be zero */
    if (!strncmp (line, "jnz\t", 4))
      {
@@ -51,7 +51,7 @@ only A.
        return false;
      }
  
-@@ -1799,9 +1803,9 @@
+@@ -1730,9 +1734,9 @@
    return bank_update (line);
  }
  
@@ -64,7 +64,7 @@ only A.
  typedef struct jumpState
  {
    struct jumpState *next;
-@@ -1846,6 +1850,23 @@
+@@ -1777,6 +1781,23 @@
    jumpStates = js;
  }
  
@@ -88,7 +88,7 @@ only A.
  static void rtrack_free_jump (jumpState *js)
  {
    unsigned int i;
-@@ -1873,44 +1894,96 @@
+@@ -1804,45 +1825,97 @@
    return false;
  }
  
@@ -130,15 +130,16 @@ only A.
 +    else
 +      jsp = &(*jsp)->next;
  
--  /* local labels only: a global one may be entered from another module */
--  if (js && isdigit ((unsigned char) *name) && name[len - 1] == '$' && labelHash &&
+   /* local labels only: a global one may be entered from another module;
+-     inline assembler may enter any label in ways no line shows */
+-  if (js && bankAsmFree && isdigit ((unsigned char) *name) && name[len - 1] == '$' && labelHash &&
 -      (ref = getLabelRef (js->label, NULL)) && ref->refCount == 1 && rtrack_no_fall_through (pl))
 -    {
 -      unsigned int i;
-+  /* local labels only: a global one may be entered from another module;
 +     each reference is a line, a reference that was no jump seen before is
-+     another way in */
-+  if (in && isdigit ((unsigned char) *name) && name[len - 1] == '$' && labelHash &&
++     another way in; inline assembler may enter any label in ways no line
++     shows */
++  if (in && bankAsmFree && isdigit ((unsigned char) *name) && name[len - 1] == '$' && labelHash &&
 +      (ref = getLabelRef (in->label, NULL)) && ref->refCount == n)
 +    {
 +      unsigned int i, j;
@@ -201,7 +202,7 @@ only A.
    return true;
  }
  
-@@ -1979,7 +2052,11 @@
+@@ -1911,7 +1984,11 @@
            size_t len;
            const char *label = rtrack_jump_label (p, &len);
            if (len)

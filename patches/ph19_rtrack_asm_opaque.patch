@@ -1,0 +1,75 @@
+mcs51 rtrack: inline assembler is opaque to the register tracker
+
+The register tracker applies what holds for generated code to inline
+assembler, and what it does not recognise it ignores.  In a function
+with inline assembler a local label took over the state of its single
+seen jump when the line before it does not fall through, judged by its
+text:
+
+	if (c) yy = 7;
+	else __asm__ ("\tmov\ta,#0x09\n\tsjmp\t.+2\n");
+	zz = 7;
+
+stored 9 into zz after the else branch: "sjmp .+2" goes to the next
+line, the label after the block, but counted as no fall-through, and the
+label took over A = 7 from "sjmp 00103$".  The assembler takes "102$" as
+the label "00102$", so a block jumping to "102$" enters it without a
+reference the tracker counts.  With --peep-asm the lines of inline
+assembler were followed like generated code, so an operand spelled
+another way ("inc\t a"), a push through a moved stack pointer and a jump
+into the block went unnoticed.
+
+Generated code reaches a label only through the jumps it names, and the
+tracker keeps relying on that; inline assembler may enter any label of
+its function by a computed jump, an expression or another spelling of
+the label.  So in a function with inline assembler no label takes over
+a state, and a line of inline assembler, protected or not, forgets
+everything, as a protected line already did.  With --peep-asm a rule
+replacing lines of several iCodes leaves a line without iCode, which may
+hold inline assembler; in such a function a line without iCode forgets
+everything too.  The bank effect of these lines is followed as before.
+
+	* src/mcs51/rtrack.c (bank_update, _mcs51_retrack): A line of
+	inline assembler forgets everything.
+	(rtrack_label): No label of a function with inline assembler takes
+	over a state.
+
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -1668,8 +1668,8 @@
+   bool barrier = false;
+   unsigned next = bank_transfer (bankCurrent, line, bankScope, &barrier);
+   if (barrier || next != bankCurrent) invalidateAll ();
+-  // a protected line (e.g. inline assembler) stays as it is and what it does is unknown; only its bank effect is followed
+-  if (genLine.lineElement.isInline) { invalidateAll (); bankCurrent = next; return false; }
++  // a protected line or inline assembler stays as it is and what it does is unknown; only its bank effect is followed
++  if (genLine.lineElement.isInline || genLine.lineElement.ic && genLine.lineElement.ic->op == INLINEASM) { invalidateAll (); bankCurrent = next; return false; }
+   lineNode node = {0}; node.line = (char *)line;
+   bool bit = lineIsInst (&node, "setb") || lineIsInst (&node, "clr") || lineIsInst (&node, "cpl") || lineIsInst (&node, "jb") ||
+     lineIsInst (&node, "jnb") || lineIsInst (&node, "jbc");
+@@ -1822,8 +1822,9 @@
+         break;
+       }
+ 
+-  /* local labels only: a global one may be entered from another module */
+-  if (js && isdigit ((unsigned char) *name) && name[len - 1] == '$' && labelHash &&
++  /* local labels only: a global one may be entered from another module;
++     inline assembler may enter any label in ways no line shows */
++  if (js && bankAsmFree && isdigit ((unsigned char) *name) && name[len - 1] == '$' && labelHash &&
+       (ref = getLabelRef (js->label, NULL)) && ref->refCount == 1 && rtrack_no_fall_through (pl))
+     {
+       unsigned int i;
+@@ -1874,9 +1875,10 @@
+       if (!*p || *p == ';' || pl->isComment || pl->isDebug)
+         { pl = next; continue; }
+ 
+-      /* a protected line (e.g. inline assembler) must stay as it is,
+-         and what it does is unknown */
+-      if (pl->isInline)
++      /* a protected line or inline assembler must stay as it is, and
++         what it does is unknown; with --peep-asm a rule replacing lines
++         of several iCodes leaves no iCode that would tell */
++      if (pl->isInline || pl->ic && pl->ic->op == INLINEASM || !bankAsmFree && options.asmpeep && !pl->ic)
+         {
+           invalidateAll ();
+           pl = next;

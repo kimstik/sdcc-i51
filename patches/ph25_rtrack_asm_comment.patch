@@ -1,0 +1,45 @@
+mcs51 rtrack: inline assembler without code changes nothing
+
+The register tracker forgot every register at each line of inline
+assembler, even one without code.  A block holding only a comment cost
+a reload:
+
+	mov	dptr,#_X
+	mov	a,#0x05
+	movx	@dptr,a
+;	only a comment
+	mov	dptr,#_Y
+	mov	a,#0x05		; A still holds 5
+	movx	@dptr,a
+
+A line without code, blank or a comment, and a protected preprocessor
+line, which is printed as a comment, emit no code, so the state after
+them is the state before them.  Any other line of inline assembler keeps
+forgetting everything.
+
+	* src/mcs51/rtrack.c (bank_update, _mcs51_retrack): A line without
+	code changes nothing.
+
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -1665,6 +1665,8 @@
+ static bool bank_update (const char *line)
+ {
+   while (isspace ((unsigned char)*line)) line++;
++  // a line without code does nothing: blank, a comment, or a protected preprocessor line, which is printed as a comment
++  if (!*line || *line == ';' || *line == '#' && genLine.lineElement.isInline) return false;
+   bool barrier = false;
+   unsigned next = bank_transfer (bankCurrent, line, bankScope, &barrier);
+   if (barrier || next != bankCurrent) invalidateAll ();
+@@ -1876,8 +1878,9 @@
+       while (isspace ((unsigned char) *p))
+         p++;
+ 
+-      /* skip empty lines, comments, debug */
+-      if (!*p || *p == ';' || pl->isComment || pl->isDebug)
++      /* skip empty lines, comments (a protected preprocessor line is
++         printed as one), debug */
++      if (!*p || *p == ';' || *p == '#' && pl->isInline || pl->isComment || pl->isDebug)
+         { pl = next; continue; }
+ 
+       /* a protected line or inline assembler must stay as it is, and

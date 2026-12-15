@@ -220,57 +220,94 @@ void main(void)
 
 # The register tracker at a local label: when every way into it is known,
 # the jumps seen before it and the fall-through, it keeps the values and
-# copies they agree on; a taken jz leaves A and its copies zero. Each case
-# is a function of --peep-asm code, so the peephole pass tracks it like
-# generated code (in a known register bank, unlike a naked function); each
+# copies they agree on; a taken jz leaves A and its copies zero. Each
 # function is called with arguments that take every way in.
-JOIN = {
-    # A is zero where jz jumps to, A and dpl are copies
-    'jz_zero': 'mov\ta,dpl\njz\t00001$\nmov\tdpl,#0x07\nret\n00001$:\nclr\ta\nmov\tdpl,a\nret',
-    # A is not zero where jnz jumps to
-    'jnz_edge': 'mov\ta,dpl\njnz\t00002$\nmov\tdpl,#0x07\nret\n00002$:\nclr\ta\nmov\tdpl,a\nret',
-    # two jumps and the fall-through, all with the same dptr
-    'join_same': 'mov\ta,dpl\nmov\tdptr,#(_buf + 0x0001)\njz\t00003$\ncjne\ta,#0x01,00003$\nsetb\tc\n'
-                 '00003$:\nmov\tdptr,#(_buf + 0x0001)\nmovx\ta,@dptr\nmov\tdpl,a\nret',
-    # the jump has another dptr
-    'join_differs': 'mov\ta,dpl\nmov\tdptr,#_buf\njz\t00004$\ninc\tdptr\n'
-                    '00004$:\nmov\tdptr,#(_buf + 0x0001)\nmovx\ta,@dptr\nmov\tdpl,a\nret',
-    # a global label may be entered from elsewhere
-    'join_global': 'mov\ta,dpl\nmov\tdptr,#(_buf + 0x0001)\njz\tjoin_global_here\nmovx\t@dptr,a\n'
-                   'join_global_here:\nmov\tdptr,#(_buf + 0x0001)\nmovx\ta,@dptr\nmov\tdpl,a\nret',
-    # the label is also the target of a later jump, with another dptr
-    'backward': 'mov\tr7,dpl\nmov\tdptr,#(_buf + 0x0001)\nmov\ta,r7\njnz\t00005$\nmov\tdpl,#0x00\nret\n'
-                '00005$:\nmov\tdptr,#(_buf + 0x0001)\nmovx\ta,@dptr\ninc\ta\nmovx\t@dptr,a\ninc\tdptr\ndjnz\tr7,00005$\nmov\tdpl,a\nret',
-    # A and r4 are copies on both ways in
-    'copy_same': 'mov\ta,dpl\nmov\tr4,a\njz\t00006$\nsetb\tc\n'
-                 '00006$:\nmov\ta,r4\nadd\ta,r4\nmov\tdpl,a\nret',
-    # not on the jump
-    'copy_differs': 'mov\ta,dpl\nmov\tr4,#0x09\njz\t00007$\nmov\tr4,a\n'
-                    '00007$:\nmov\ta,r4\nadd\ta,r4\nmov\tdpl,a\nret',
-}
-JOIN_CALLS = [
-    ('jz_zero(0)', 0x00), ('jz_zero(5)', 0x07), ('jnz_edge(5)', 0x00), ('jnz_edge(0)', 0x07),
-    ('join_same(0)', 0x55), ('join_same(2)', 0x55), ('join_same(1)', 0x55),
-    ('join_differs(0)', 0x55), ('join_differs(1)', 0x55), ('join_global(0)', 0x55), ('join_global(1)', 0x01),
-    ('backward(2)', 0x57), ('backward(0)', 0x00),
-    ('copy_same(2)', 0x04), ('copy_same(0)', 0x00),
-    ('copy_differs(2)', 0x04), ('copy_differs(0)', 0x12),
-]
-# the value is returned by the assembler
-GROUPS.append(dict(name='join', options=['--peep-asm'], source='#pragma disable_warning 59\n__xdata unsigned char buf[4];\n'
-                   '__data __at (0x30) unsigned char result[%d];\n' % len(JOIN_CALLS)
-                   + ''.join('unsigned char %s(unsigned char x) { x; __asm__ ("%s"); }\n' % (n, a.replace('\t', '\\t').replace('\n', '\\n')) for n, a in JOIN.items())
-                   + 'void main(void) {\n' + ''.join('buf[0] = 0x44; buf[1] = 0x55; buf[2] = 0x66; result[%d] = %s;\n' % (i, c) for i, (c, _) in enumerate(JOIN_CALLS)) + '}\n',
-                   checks=[  # function, line, how often it must be left (of how often written)
-                       ('jz_zero', 'clr\ta', 0),  # of 1
-                       ('jnz_edge', 'clr\ta', 1),  # of 1
+JOIN = """
+__xdata unsigned char buf[4];
+unsigned char n;
+__data __at (0x30) unsigned char result[16];
+// A and dpl are zero where jz jumps to
+unsigned char jz_zero(unsigned char x) { if (x) return 7; return 0; }
+// A is not zero where jnz jumps to
+unsigned char jnz_edge(unsigned char x) { if (!x) return 7; return 0; }
+// two jumps and the fall-through, all with the same dptr
+unsigned char join_same(unsigned char x) { buf[1] = x; if (x == 0 || x == 2) n++; return buf[1]; }
+// the jump has another dptr
+unsigned char join_differs(unsigned char x) { buf[0] = x; if (x) buf[1] = x; return buf[1]; }
+// the label is the target of a later jump
+unsigned char backward(unsigned char x) { unsigned char a = 0; do { a += buf[1]; } while (--x); return a; }
+// A and r6 are copies on both ways in
+unsigned char copy_same(unsigned char x) { unsigned char r = x; if (x) n++; return r + r; }
+// not on the jump
+unsigned char copy_differs(unsigned char x) { unsigned char r = 9; if (x) r = x; return r + r; }
+void main(void)
+{
+  unsigned char i = 0;
+%s}
+"""
+JOIN_CALLS = [('jz_zero', 0, 0), ('jz_zero', 5, 7), ('jnz_edge', 5, 0), ('jnz_edge', 0, 7),
+              ('join_same', 0, 0), ('join_same', 2, 2), ('join_same', 1, 1), ('join_differs', 0, 0x55), ('join_differs', 1, 1),
+              ('backward', 2, 0xaa), ('backward', 1, 0x55), ('copy_same', 2, 4), ('copy_same', 0, 0), ('copy_differs', 2, 4), ('copy_differs', 0, 18)]
+GROUPS.append(dict(name='join', source=JOIN % ''.join('  buf[1] = 0x55; result[%d] = %s(%d);\n' % (i, f, x) for i, (f, x, _) in enumerate(JOIN_CALLS)),
+                   checks=[  # function, line, how often it must be left (of how often generated)
+                       ('jz_zero', 'mov\tdpl, #0x00', 0),  # of 1
+                       ('jnz_edge', 'mov\tdpl, #0x00', 1),
                        ('join_same', 'mov\tdptr,#(_buf + 0x0001)', 1),  # of 2
-                       ('join_differs', 'mov\tdptr,#(_buf + 0x0001)', 1),  # of 1
-                       ('join_global', 'mov\tdptr,#(_buf + 0x0001)', 2),  # of 2
-                       ('backward', 'mov\tdptr,#(_buf + 0x0001)', 2),  # of 2
-                       ('copy_same', 'mov\ta,r4', 0),  # of 1
-                       ('copy_differs', 'mov\ta,r4', 1),  # of 1
-                   ], expected=[v for _, v in JOIN_CALLS], each=True))
+                       ('join_differs', 'mov\tdptr,#(_buf + 0x0001)', 1),
+                       ('backward', 'mov\tdptr,#(_buf + 0x0001)', 1),
+                       ('copy_same', 'add\ta,r6', 1), ('copy_same', 'mov\ta,r6', 0),  # of 1
+                       ('copy_differs', 'mov\ta,r6', 1),
+                   ], expected=[v for _, _, v in JOIN_CALLS], each=True))
+
+# Inline assembler is user code: the tracker must not carry what it knew
+# across a line of it, nor into a label it may enter. Each function stores
+# 5 (7) before and after the block, so a tracker that believes A or r7
+# still holds a value set in the block drops the load of the second store.
+ASM = r"""
+__xdata unsigned char x, y[16];
+__data __at (0x30) unsigned char result[16];
+// a label and an instruction on one line
+void label_line(void) { x = 5; __asm__ ("\tsjmp\t00001$\n00001$:mov\ta,#0x07\n"); y[0] = 5; }
+// push through a stack pointer moved into the register bank writes r7
+void push_bank(void) { x = 5; __asm__ ("\tmov\tr7,#0x05\n\tclr\ta\n\tmov\tr6,sp\n\tmov\tsp,#0x06\n\tpush\tacc\n\tmov\tsp,r6\n"); y[1] = 5; }
+// an indirect write to r7
+void indirect(void) { x = 5; __asm__ ("\tmov\tr7,#0x05\n\tmov\tr0,#0x07\n\tmov\t@r0,#0x00\n"); y[2] = 5; }
+// writes to r7 and A by address
+void direct_r7(void) { x = 5; __asm__ ("\tmov\tr7,#0x05\n\tmov\t0x07,#0x00\n"); y[3] = 5; }
+void direct_a(void) { x = 5; __asm__ ("\tmov\ta,#0x05\n\tmov\t0xe0,#0x00\n"); y[4] = 5; }
+// spellings the tracker may not parse
+void upper(void) { x = 5; __asm__ ("\tCLR\tA\n"); y[5] = 5; }
+void blank(void) { x = 5; __asm__ ("\tinc\t a\n"); y[6] = 5; }
+// a jump to the next instruction falls into the label after the block
+void dot(unsigned char c) { if (c) y[7] = 7; else __asm__ ("\tmov\ta,#0x09\n\tsjmp\t.+2\n"); y[8] = 7; }
+// "102$" is the label "00102$"
+void alias_jump(unsigned char c) { x = 5; if (c == 3) __asm__ ("\tmov\ta,#0x09\n\tsjmp\t102$\n"); y[9] = 5; }
+void alias_cjne(unsigned char c) { x = 5; if (c == 3) { __asm__ ("\tmov\ta,#0x09\n\tcjne\ta,#0x00,102$\n"); x = 5; } y[10] = 5; }
+%s
+void main(void)
+{
+  unsigned char i;
+  for (i = 0; i < 16; i++) y[i] = 0;
+  label_line(); push_bank(); indirect(); direct_r7(); direct_a(); upper(); blank();
+  dot(0); alias_jump(3); alias_cjne(3);%s
+  for (i = 0; i < 16; i++) result[i] = y[i];
+}
+"""
+ASM_EXPECTED = [5, 5, 5, 5, 5, 5, 5, 0, 7, 5, 5]
+# Not with --peep-asm, as the manual warns: the rules may change the size of
+# the code a jump to a label plus offset or a computed jump depends on (both
+# skip "mov a,#0x07", so A holds the 5 of x after the block), and may remove
+# a label no line of its function names.
+ASM_PROTECTED = (r"""
+void offset_jump(void) { x = 5; __asm__ ("\tsjmp\t(00001$+2)\n00001$:\n\tmov\ta,#0x07\n"); y[11] = 7; }
+void computed_jump(void) { x = 5; __asm__ ("\tmov\tdptr,#00001$\n\tmov\ta,#0x02\n\tjmp\t@a+dptr\n00001$:\n\tmov\ta,#0x07\n"); y[12] = 7; }
+// a global label in a block, entered from another function
+void global_label(void) { x = 5; __asm__ ("\tsjmp\tglob\nglob:\n"); y[13] = 5; }
+void enter_global(void) { __asm__ ("\tmov\ta,#0x09\n\tljmp\tglob\n"); }""",
+                 " offset_jump(); computed_jump(); global_label(); y[14] = y[13]; y[13] = 0; enter_global();")
+for options in ([], ['--no-peep']):
+    GROUPS.append(dict(name=' '.join(['asm'] + options), options=options, source=ASM % ASM_PROTECTED, expected=ASM_EXPECTED + [7, 7, 5, 5], each=True))
+GROUPS.append(dict(name='asm --peep-asm', options=['--peep-asm'], source=ASM % ('', ''), expected=ASM_EXPECTED, each=True))
 
 # A store to a spill location that no line of its function reads is dead,
 # even when a call or a jump follows it: no other code names the location.
