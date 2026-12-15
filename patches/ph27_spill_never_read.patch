@@ -1,0 +1,148 @@
+mcs51 peephole: a spill location no line reads is dead across calls
+
+notUsed() proves a store to a spill location dead by a forward scan that
+stops at the first call, jump or label, so a store whose location is
+never read at all stayed when a call followed it:
+
+	add	a,#0xff
+	mov	_f_sloc0_1_0,c		; never read
+	clr	a
+	rlc	a
+	mov	r7,a
+	lcall	_get
+
+A spill location is named only by the code of its function, it is not
+global, and a non-reentrant function that calls others has no overlaid
+locals, so a callee neither names nor shares its storage.  If every line
+of the function that names the location only writes it ("mov loc,src"
+with the location as the destination and not the source, "setb loc",
+"clr loc"), no store to it is ever read, whatever the control flow, and
+notUsed() holds.  Inline assembler that names it, or any other use,
+keeps the store.
+
+	* src/mcs51/peep.c (mcs51SpillMention, mcs51SpillNeverRead): New.
+	(mcs51DeadSpillStore): Use mcs51SpillMention.
+	(mcs51notUsed): Fall back to mcs51SpillNeverRead.
+
+--- mcs51/peep.c
++++ mcs51/peep.c
+@@ -1048,10 +1048,28 @@
+ /*   Conservative: any read/mention, label, call, jump or inline    */
+ /*   assembler before a return yields false (assume used).          */
+ /*-----------------------------------------------------------------*/
++/* a whole-token mention of 'what' in 'line' */
++static bool
++mcs51SpillMention (const char *line, const char *what)
++{
++  size_t whatLen = strlen (what);
++  const char *m;
++
++  for (m = line; (m = strstr (m, what)); m += whatLen)
++    {
++      char before = (m == line) ? ' ' : m[-1];
++      char after  = m[whatLen];
++      bool bWord = (before == '_' || isalnum ((unsigned char) before));
++      bool aWord = (after  == '_' || isalnum ((unsigned char) after));
++      if (!bWord && !aWord)
++        return true;
++    }
++  return false;
++}
++
+ static bool
+ mcs51DeadSpillStore (const char *what, lineNode *endPl)
+ {
+-  size_t whatLen;
+   lineNode *pl;
+ 
+   /* Only compiler-generated spill locations qualify.  A store to a spill
+@@ -1061,11 +1079,9 @@
+   if (!mcs51_isSpillLocation (what))
+     return false;
+ 
+-  whatLen = strlen (what);
+-
+   for (pl = endPl->next; pl; pl = pl->next)
+     {
+-      const char *p, *m;
++      const char *p;
+ 
+       if (!pl->line || pl->isComment || pl->isDebug)
+         continue;
+@@ -1098,21 +1114,58 @@
+         return false;
+ 
+       /* any whole-token mention of the spill location -> assume used */
+-      for (m = pl->line; (m = strstr (m, what)); m += whatLen)
+-        {
+-          char before = (m == pl->line) ? ' ' : m[-1];
+-          char after  = m[whatLen];
+-          bool bWord = (before == '_' || isalnum ((unsigned char) before));
+-          bool aWord = (after  == '_' || isalnum ((unsigned char) after));
+-          if (!bWord && !aWord)
+-            return false;
+-        }
++      if (mcs51SpillMention (pl->line, what))
++        return false;
+     }
+ 
+   /* fell off the end without an explicit return: be conservative */
+   return false;
+ }
+ 
++/*-----------------------------------------------------------------*/
++/* mcs51SpillNeverRead - no line of the function reads 'what'      */
++/*   A spill location is named by the code of its function only,   */
++/*   and a non-reentrant function that calls others has no         */
++/*   overlaid locals, so no callee reads it either.  If each line   */
++/*   that names it only writes it, no store to it is ever read,     */
++/*   whatever the control flow.                                     */
++/*-----------------------------------------------------------------*/
++static bool
++mcs51SpillNeverRead (const char *what, lineNode *head)
++{
++  lineNode *pl;
++
++  if (!mcs51_isSpillLocation (what))
++    return false;
++
++  for (pl = head; pl; pl = pl->next)
++    {
++      const char *p;
++
++      if (!pl->line || pl->isComment || pl->isDebug || !mcs51SpillMention (pl->line, what))
++        continue;
++
++      if (pl->isInline)
++        return false;
++
++      p = pl->line;
++      while (isspace ((unsigned char) *p))
++        p++;
++
++      // "mov what,src", "setb what", "clr what": what is the destination, and the only mention
++      if (!strncmp (p, "mov\t", 4) || !strncmp (p, "setb\t", 5) || !strncmp (p, "clr\t", 4))
++        {
++          const char *d = p + strcspn (p, "\t") + 1;
++          const char *s = strchr (d, ',');
++          if (!strncmp (d, what, strlen (what)) && (s ? s == d + strlen (what) && !mcs51SpillMention (s, what) : !d[strlen (what)] && *p != 'm'))
++            continue;
++        }
++      return false;
++    }
++
++  return true;
++}
++
+ bool
+ mcs51notUsed (const char *what, lineNode *endPl, lineNode *head)
+ {
+@@ -1144,7 +1197,7 @@
+   // todo: allow a, and support it in removeDeadMove.
+   // todo: allow dpl, dph, and support it in removeDeadMove.
+   if (mcs51_regname_to_idx (pReg) < 0)
+-    return (mcs51DeadSpillStore (what, endPl));
++    return (mcs51DeadSpillStore (what, endPl) || mcs51SpillNeverRead (what, head));
+ 
+   bool r = removeDeadMove (pReg, endPl);
+   dbglog_deadmove (printf ("  -> %d\n", r));

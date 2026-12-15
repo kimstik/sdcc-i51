@@ -171,6 +171,7 @@ jobs:
           python3 tb/deadcopy.py sdcc-test/src/sdcc tb/tmp/flags/deadcopy
           python3 tb/cpl.py sdcc-test/src/sdcc tb/tmp/flags/cpl
           python3 tb/join.py sdcc-test/src/sdcc tb/tmp/flags/join
+          python3 tb/spill.py sdcc-test/src/sdcc tb/tmp/flags/spill
           python3 tb/helpers.py sdcc-test/src/sdcc sdcc-test/device/lib sdcc-test/device/include tb/tmp/flags/helpers
           sdcc-test/src/sdcc -mmcs51 --model-huge -S -o tb/tmp/flags/labels.asm tb/labels.c
           sdas8051 -plosgff tb/tmp/flags/labels.asm
