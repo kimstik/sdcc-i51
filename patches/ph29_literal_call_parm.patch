@@ -1,0 +1,40 @@
+mcs51 peephole: a call through an address reads the parameters of its type
+
+A call through an address cast to a function type, as in
+"((void (*)(char))0x1240)(x + 1)", ended the life of every register in
+the liveness scan, its parameters too. Since the scan answers for dpl,
+dph, b and a, the stores of a register parameter before the call were
+removed:
+
+	mov	a,dpl
+	inc	a
+	mov	dpl,a		; removed
+	ljmp	0x1240
+
+The bits[] stores of the bit parameters of a reentrant function were
+removed for such a call in any case. The scan now checks the registers
+the type takes its parameters in, as for a named callee, and keeps the
+previous answer for every other register.
+
+	* src/mcs51/peep.c (termScanAtFunc): Check the parameters of the
+	function type of a call through an address.
+
+--- mcs51/peep.c
++++ mcs51/peep.c
+@@ -297,7 +297,15 @@
+   // let's assume calls to literally given locations use the default
+   // most notably :  (*(void (*)()) 0) ();  see bug 1749275
+   if (IS_VALOP (IC_LEFT (pl->ic)))
+-    return (options.model == MODEL_HUGE) && banked_reg ? S4O_ABORT : options.all_callee_saves ? S4O_CONTINUE : S4O_TERM;
++    {
++      // the parameters are those of the type the address is cast to
++      ftype = operandType (IC_LEFT (pl->ic));
++      if (IS_FUNCPTR (ftype))
++        ftype = ftype->next;
++      if (!IS_FUNC (ftype) || termScanAtCallee (ftype, rIdx) == S4O_ABORT)
++        return S4O_ABORT;
++      return (options.model == MODEL_HUGE) && banked_reg ? S4O_ABORT : options.all_callee_saves ? S4O_CONTINUE : S4O_TERM;
++    }
+   /* PCALL: indirect call via DPTR (__sdcc_call_dptr).
+      DPL/DPH hold the call target address, not a C parameter,
+      so mcs51IsParmInCall won't catch them. */

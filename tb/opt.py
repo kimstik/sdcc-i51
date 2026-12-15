@@ -52,6 +52,55 @@ void main(void)
 }
 """, expected=[0x11, 0x10, 1, 0, 2, 1]))
 
+# A call through an address cast to a function type reads the parameters of
+# that type: char, int, long, a generic pointer, bits of a reentrant function,
+# as a jump or a call, through a literal address or a function pointer. The
+# addresses jump to the functions; every function stores what it gets.
+TYPES = [  # name, parameter, attribute, argument of x, how the function stores it, bytes stored, argument in Python
+    ('c', 'unsigned char', '', 'x + 1', 'got[0] = v;', lambda x: [x + 1]),
+    ('i', 'unsigned int', '', '(x << 8) | (unsigned char)(x + 1)', 'got[0] = v; got[1] = v >> 8;', lambda x: [x + 1, x]),
+    ('l', 'unsigned long', '', '0x00345600UL | x | ((unsigned long)x << 24)', 'got[0] = v; got[1] = v >> 8; got[2] = v >> 16; got[3] = v >> 24;',
+     lambda x: [x, 0x56, 0x34, x]),
+    # a generic pointer to idata carries the tag 0x40
+    ('p', 'char *', '', '(char *)&obj[x & 1]', 'unsigned long u = (unsigned long)v; got[0] = u; got[1] = u >> 8; got[2] = u >> 16;',
+     lambda x: [0xe0 + (x & 1), 0x00, 0x40]),
+    ('r', 'unsigned char', ' __reentrant', 'x ^ 0x0f', 'got[0] = v;', lambda x: [x ^ 0x0f]),
+    ('b', '__bit', ' __reentrant', 'x & 4', 'got[0] = v ? 0x11 : 0x22;', lambda x: [0x11 if x & 4 else 0x22]),
+]
+FORMS = [('lit_%s', '((%s_fn)0x%04x)'), ('lit_%s_call', '((%s_fn)0x%04x)'), ('ptr_%s', 'fp_%s'), ('ptr_%s_call', 'fp_%s')]
+CALLS = [(form % t[0], t, x) for t in TYPES for form, _ in FORMS for x in ((0x45, 0x42) if t[0] == 'b' else (0x45,))]
+
+
+def calls_source():
+    text = '__sfr __at (0x90) P1;\n__idata __at (0xa0) unsigned char result[%d];\n' % sum(len(t[5](x)) for _, t, x in CALLS)
+    text += '__idata __at (0xe0) char obj[2];\nvolatile unsigned char got[4], after;\n'
+    trampolines = ''
+    for k, (n, ptype, attr, arg, store, _) in enumerate(TYPES):
+        address = 0x1200 + 8 * k
+        text += 'typedef void (*%s_fn)(%s)%s;\n%s_fn fp_%s;\n' % (n, ptype, attr, n, n)
+        text += 'void take_%s(%s v)%s { %s }\n' % (n, ptype, attr, store)
+        trampolines += '\t.org 0x%04x\n\tljmp _take_%s\n' % (address, n)
+        for form, callee in FORMS:
+            target = callee % ((n, address) if '%04x' in callee else (n,))
+            text += 'void %s(unsigned char x) { %s(%s);%s }\n' % (form % n, target, arg, ' after++;' if form.endswith('_call') else '')
+    # the probe: dph is not a parameter of a char function; a jump to an address (lcall/ret merged) is not followed
+    text += 'void probe_dph(void) { P1 = 1; ((c_fn)0x1200)(7); after++; }\n'
+    text += 'void addresses(void) __naked { __asm\n\t.area ABS (ABS,CODE)\n%s\t.area CSEG (CODE)\n__endasm; }\n' % trampolines
+    text += 'void main(void)\n{\n'
+    for n, *_ in TYPES:
+        text += '  fp_%s = take_%s;\n' % (n, n)
+    i = 0
+    for name, t, x in CALLS:
+        size = len(t[5](x))
+        text += '  %s(0x%02x);' % (name, x) + ''.join(' result[%d] = got[%d];' % (i + j, j) for j in range(size)) + '\n'
+        i += size
+    return text + '}\n'
+
+
+for options in ([], ['--stack-auto']):
+    GROUPS.append(dict(name=' '.join(['calls'] + options), source=calls_source(), probes=[(1, 'dph')], base=0xa0, options=options,
+                       checks=[('probe_dph', '; <unused dph>', 1)], expected=[b for _, t, x in CALLS for b in t[5](x)]))
+
 # A jump out of the function, "ljmp _f" from "lcall _f; ret" or from a call of
 # a noreturn function, reads what the call of f followed by the return reads.
 TAIL = """
