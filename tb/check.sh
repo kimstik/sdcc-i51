@@ -115,7 +115,7 @@ check test_1032_radix           KEEP "1032: numeric parsers disagree" '<rule 103
 echo ""
 echo "=== Old-value decrement forwarding ==="
 check test_1023_dead            FIRE "1023: old-value zero test" '<rule 1023 '
-check test_1023_bank1           FIRE "1023: old-value nonzero test in bank 1" '<rule 1023 '
+check test_1023_bank1           KEEP "1023: bank 1 selected, ar5 names bank 0" '<rule 1023 '
 check test_1023_same            KEEP "1023: source and temporary coincide" '<rule 1023 '
 check test_1023_live_target     KEEP "1023: target uses temporary" '<rule 1023 '
 check test_1023_live_fallthrough KEEP "1023: fallthrough uses temporary" '<rule 1023 '
@@ -123,7 +123,7 @@ check test_1023_live_fallthrough KEEP "1023: fallthrough uses temporary" '<rule 
 echo ""
 echo "=== Redundant masks and low-byte comparisons ==="
 check test_1031_mask            FIRE "1031: copied value already masked" '<rule 1031 '
-check test_1031_bank1           FIRE "1031: copied value in bank 1" '<rule 1031 '
+check test_1031_bank1           KEEP "1031: bank 1 selected, ar4 names bank 0" '<rule 1031 '
 check test_1031_other_mask      KEEP "1031: different mask" '<rule 1031 '
 check test_1031_other_register  KEEP "1031: different register" '<rule 1031 '
 check test_1033_boundary        FIRE "1033: low byte cannot borrow" '<rule 1033 '
@@ -235,7 +235,7 @@ check test_1041_entry              KEEP "1041: alternate entry to compare"      
 check test_1041_location           KEEP "1041: location-dependent immediate"          '<rule 1041'
 check test_1041_read               KEEP "1041: A reloaded before compare"             '<rule 1041'
 check test_139b_pair               FIRE "139b: mask through dead A"                   'Peephole 139b'
-check test_139b_bank1              FIRE "139b: register bank 1"                       'Peephole 139b'
+check test_139b_bank1              KEEP "139b: bank 1 selected, ar5 names bank 0"     'Peephole 139b'
 check test_139b_psw                KEEP "139b: PSW read after the mask"               'Peephole 139b'
 check test_139b_parity             KEEP "139b: P read after the mask"                 'Peephole 139b'
 

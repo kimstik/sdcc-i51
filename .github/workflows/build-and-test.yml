@@ -163,6 +163,8 @@ jobs:
           python3 tb/retrack.py sdcc-test/src/sdcc tb/tmp/flags/retrack
           sdas8051 -plosgff tb/tmp/flags/retrack/retrack.asm
           python3 tb/rtrack.py sdcc-test/src/sdcc tb/tmp/flags/rtrack
+          s51=sdcc-test/sim/ucsim/src/sims/s51.src/ucsim_51; "$s51" -v
+          python3 tb/bank.py sdcc-test/src/sdcc "$(command -v sdas8051)" "$(command -v sdld)" "$s51" tb/tmp/flags/bank
           sdcc-test/src/sdcc -mmcs51 --model-huge -S -o tb/tmp/flags/labels.asm tb/labels.c
           sdas8051 -plosgff tb/tmp/flags/labels.asm
 
