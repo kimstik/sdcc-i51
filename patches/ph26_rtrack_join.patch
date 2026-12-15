@@ -1,0 +1,216 @@
+mcs51 rtrack: join the states of every way into a label
+
+The peephole pass re-runs the register tracker over the function, and a
+local label took over the state of its jump only when that jump was its
+one reference and no code fell into it; at every other label everything
+was forgotten.  Code after a join reloaded what all of its ways in had
+already left:
+
+	mov	a,dpl
+	mov	r7,a
+	jnz	00102$
+	...
+	lcall	_f
+	mov	r7,dpl
+00102$:
+	mov	dpl,r7		; dpl and r7 are copies on both ways in
+
+A local label whose references are all jumps already seen, so neither a
+backward jump nor a reference that is no jump (a table, a data byte) nor
+another module can enter it, now resumes from what these jumps and the
+fall-through, if the previous instruction can fall through, agree on: a
+register keeps a value or symbol that is the same on every way, and two
+registers stay copies of each other if they are copies on every way.
+The label reference counts the peephole pass keeps count each line that
+names the label, which is what the jumps are compared against; a
+reference count the rules leave too high only loses the join.  Jumps
+from protected blocks the tracker does not follow, djnz and jbc are not
+saved, so they keep the label unknown as before.
+
+Where jz jumps to, A is zero, and so are the registers known to be
+copies of A; where jnz falls through, these copies are zero as well, not
+only A.
+
+	* src/mcs51/rtrack.c (rtrack_zero_a, rtrack_state_same): New.
+	(rtrack_label): Meet every jump to the label with the fall-through.
+	(rtrack_update): Zero the copies of A after jnz.
+	(_mcs51_retrack): A is zero where jz jumps to.
+
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -1354,7 +1354,11 @@
+   /* acc eventually known to be zero */
+   if (!strncmp (line, "jnz\t", 4))
+     {
+-      rtrack_data_set_val (A_IDX, 0x00); // branch not taken
++      unsigned char class = regs8051[A_IDX].rtrack.copyClass;
++      unsigned int i;
++      for (i = 0; i < END_IDX; i++) // branch not taken: a and its copies are zero
++        if (i == A_IDX || class && regs8051[i].rtrack.copyClass == class)
++          rtrack_data_set_val (i, 0x00);
+       return false;
+     }
+ 
+@@ -1799,9 +1803,9 @@
+   return bank_update (line);
+ }
+ 
+-/* The state a jump carries to its label.  A local label with that one
+-   reference that no code falls into resumes from it instead of from
+-   nothing; the state of every other label is unknown. */
++/* The state a jump carries to its label.  A local label whose references
++   are all jumps seen before it resumes from what they and the
++   fall-through agree on; the state of every other label is unknown. */
+ typedef struct jumpState
+ {
+   struct jumpState *next;
+@@ -1846,6 +1850,23 @@
+   jumpStates = js;
+ }
+ 
++/* a taken jz: a and its copies are zero */
++static void rtrack_zero_a (struct rtrackState *regs)
++{
++  unsigned char class = regs[A_IDX].copyClass;
++  unsigned int i;
++
++  for (i = 0; i < END_IDX; i++)
++    if (i == A_IDX || class && regs[i].copyClass == class)
++      {
++        if (regs[i].symbol)
++          Safe_free (regs[i].symbol);
++        regs[i].symbol = NULL;
++        regs[i].valueKnown = 1;
++        regs[i].value = 0;
++      }
++}
++
+ static void rtrack_free_jump (jumpState *js)
+ {
+   unsigned int i;
+@@ -1873,44 +1894,96 @@
+   return false;
+ }
+ 
+-/* a label line: take over the state its single jump saved, otherwise
+-   forget everything.  Returns false when the line is no label. */
++/* both states hold the same known value or symbol */
++static bool rtrack_state_same (const struct rtrackState *x, const struct rtrackState *y)
++{
++  return x->valueKnown && y->valueKnown && x->value == y->value || x->symbol && y->symbol && !strcmp (x->symbol, y->symbol);
++}
++
++/* a label line: when every way into it is known, that is the jumps already
++   seen and the fall-through, keep what they agree on, otherwise forget
++   everything.  Returns false when the line is no label. */
+ static bool rtrack_label (const lineNode *pl)
+ {
+   const char *name;
+-  int len;
+-  jumpState **jsp, *js = NULL;
++  int len, n = 0;
++  jumpState **jsp, *js, *in = NULL;
+   const labelHashEntry *ref;
++  bool fall = !rtrack_no_fall_through (pl);
+ 
+   if (!isLabelDefinition (pl->line, &name, &len, false))
+     return false;
+ 
+-  for (jsp = &jumpStates; *jsp; jsp = &(*jsp)->next)
++  for (jsp = &jumpStates; *jsp; )
+     if (!strncmp ((*jsp)->label, name, len) && !(*jsp)->label[len])
+       {
+         js = *jsp;
+         *jsp = js->next;
+-        break;
++        js->next = in;
++        in = js;
++        n++;
+       }
++    else
++      jsp = &(*jsp)->next;
+ 
+-  /* local labels only: a global one may be entered from another module */
+-  if (js && isdigit ((unsigned char) *name) && name[len - 1] == '$' && labelHash &&
+-      (ref = getLabelRef (js->label, NULL)) && ref->refCount == 1 && rtrack_no_fall_through (pl))
+-    {
+-      unsigned int i;
++  /* local labels only: a global one may be entered from another module;
++     each reference is a line, a reference that was no jump seen before is
++     another way in */
++  if (in && isdigit ((unsigned char) *name) && name[len - 1] == '$' && labelHash &&
++      (ref = getLabelRef (in->label, NULL)) && ref->refCount == n)
++    {
++      unsigned int i, j;
++      unsigned char class[END_IDX];
++
++      if (!fall)
++        {
++          js = in;
++          in = in->next;
++          for (i = 0; i < END_IDX; i++)
++            {
++              rtrack_data_unset (i);
++              regs8051[i].rtrack = js->regs[i];
++              js->regs[i].symbol = NULL;
++            }
++          rtrack_free_jump (js);
++        }
++
++      /* registers stay copies of each other if they are on every way in */
++      for (i = 0; i < END_IDX; i++)
++        {
++          class[i] = 0;
++          for (j = 0; j < i && regs8051[i].rtrack.copyClass; j++)
++            if (regs8051[j].rtrack.copyClass == regs8051[i].rtrack.copyClass)
++              {
++                for (js = in; js && js->regs[i].copyClass && js->regs[j].copyClass == js->regs[i].copyClass; js = js->next)
++                  ;
++                if (!js)
++                  {
++                    class[i] = class[j] ? class[j] : i + 1;
++                    class[j] = class[i];
++                    break;
++                  }
++              }
++        }
+ 
+       for (i = 0; i < END_IDX; i++)
+         {
+-          rtrack_data_unset (i);
+-          regs8051[i].rtrack = js->regs[i];
+-          js->regs[i].symbol = NULL;
++          for (js = in; js && rtrack_state_same (&regs8051[i].rtrack, &js->regs[i]); js = js->next)
++            ;
++          if (js)
++            rtrack_data_unset (i);
++          regs8051[i].rtrack.copyClass = class[i];
+         }
+     }
+   else
+     invalidateAll ();
+ 
+-  if (js)
+-    rtrack_free_jump (js);
++  while (in)
++    {
++      js = in;
++      in = in->next;
++      rtrack_free_jump (js);
++    }
+   return true;
+ }
+ 
+@@ -1979,7 +2052,11 @@
+           size_t len;
+           const char *label = rtrack_jump_label (p, &len);
+           if (len)
+-            rtrack_save_jump (label, len);
++            {
++              rtrack_save_jump (label, len);
++              if (!strncmp (p, "jz\t", 3))
++                rtrack_zero_a (jumpStates->regs);
++            }
+         }
+ 
+       /* jumps and returns are unrecognized lines: the state is
