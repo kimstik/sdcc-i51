@@ -21,14 +21,14 @@ case "$PROJECT" in
     git clone --depth 1 --branch ch55xduino https://github.com/DeqingSun/ch55xduino.git
     CORES=ch55xduino/ch55xduino/ch55x/cores/ch55xduino
     ABS_CORES=$(realpath "$CORES")
-    CHIP_INC=$(find ch55xduino -name "ch5xx.h" -printf "%h\n" 2>/dev/null | xargs -I{} dirname {} | head -1)
-    echo "ch5xx.h include parent: ${CHIP_INC:-(not found)}"
+    CHIP_INC=$(realpath ch55xduino/ch55xduino/ch55x/variants/ch552/include)
+    echo "ch5xx.h include: $CHIP_INC"
     cd "$ABS_CORES"
     for f in *.c; do
       [ -f "$f" ] || continue
       sdcc -c -mmcs51 --model-large --int-long-reent --fverbose-asm \
         -Ddouble=float -DCH552 -DF_CPU=16000000 \
-        -I. ${CHIP_INC:+-I"$CHIP_INC"} "$f" || true
+        -I. -I"$CHIP_INC" "$f" || true
     done
     collect_sdcc . 1
     cd -
