@@ -1,0 +1,226 @@
+--- mcs51/gen.c
++++ mcs51/gen.c
+@@ -13577,6 +13577,8 @@
+ /*-----------------------------------------------------------------*/
+ /* gen51Code - generate code for 8051 based controllers            */
+ /*-----------------------------------------------------------------*/
++#include "l4snapshot.h"
++
+ void
+ gen51Code (iCode * lic)
+ {
+@@ -13586,6 +13588,7 @@
+   int cseq = 0;
+ #endif
+ 
++  FILE *snapshot = l4SnapshotBegin (lic);
+   mcs51BankBegin (lic);
+   _G.currentFunc = NULL;
+ 
+@@ -13882,6 +13885,7 @@
+   mcs51_dropUnusedSpills (genLine.lineHead);
+ 
+   /* now do the actual printing */
++  l4SnapshotEnd (snapshot);
+   printLine (genLine.lineHead, codeOutBuf);
+ 
+   /* destroy the line list */
+--- /dev/null
++++ mcs51/l4snapshot.h
+@@ -0,0 +1,196 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Included by gen.c for the post-allocation code generation snapshot.
++
++static void
++l4String (FILE *f, const char *s)
++{
++  fputc ('"', f);
++  for (; s && *s; s++)
++    {
++      unsigned char c = *s;
++      if (c == '"' || c == '\\')
++        fprintf (f, "\\%c", c);
++      else if (c < 32)
++        fprintf (f, "\\u%04x", c);
++      else
++        fputc (c, f);
++    }
++  fputc ('"', f);
++}
++
++static const char *
++l4OpName (unsigned op)
++{
++#define OP(x) case x: return #x
++  switch (op)
++    {
++      OP (FUNCTION); OP (ENDFUNCTION); OP (RETURN); OP (LABEL); OP (GOTO);
++      OP (RECEIVE); OP (SEND); OP (CALL); OP (PCALL); OP (IFX);
++      OP (IPUSH); OP (IPUSH_VALUE_AT_ADDRESS); OP (IPOP); OP (INLINEASM);
++      OP (CAST); OP (GET_VALUE_AT_ADDRESS); OP (ADDRESS_OF); OP (JUMPTABLE);
++      OP (UNARYMINUS); OP (GETABIT); OP (GETBYTE); OP (GETWORD); OP (ROT);
++      OP (EQ_OP); OP (AND_OP); OP (OR_OP); OP (BITWISEAND); OP (LEFT_OP); OP (RIGHT_OP);
++      OP (DUMMY_READ_VOLATILE); OP (CRITICAL); OP (ENDCRITICAL);
++    case '=': return "ASSIGN";
++    default: return NULL;
++    }
++#undef OP
++}
++
++static void
++l4Operand (FILE *f, const operand *op)
++{
++  if (!op)
++    {
++      fputs ("null", f);
++      return;
++    }
++
++  sym_link *type = operandType (op);
++  const symbol *sym = IS_SYMOP (op) ? OP_SYMBOL_CONST (op) : NULL;
++  const char *kind = IS_OP_LITERAL (op) ? "literal" : "type";
++  const symbol *storage = NULL;
++  unsigned size = getSize (type);
++
++  if (sym)
++    {
++      if (!sym->isitmp)
++        storage = sym;
++      else if (sym->regType == REG_CND)
++        kind = "condition";
++      else if (sym->isspilt || !sym->nRegs)
++        {
++          if (sym->remat) kind = "rematerialized";
++          else if (sym->accuse) kind = "accumulator";
++          else if (sym->ruonly) kind = "return-only";
++          else if (sym->isspilt && sym->usl.spillLoc) storage = sym->usl.spillLoc;
++          else kind = "dummy";
++        }
++      else if (sym->regType == REG_BIT) kind = "bit register";
++      else kind = "register";
++    }
++  if (storage)
++    {
++      memmap *space = SPEC_OCLS (storage->etype);
++      if (storage->onStack) kind = "stack";
++      else if (storage->iaccess) kind = "indirect";
++      else if (IN_BITSPACE (space)) kind = "bit";
++      else if (SPEC_ABSA (storage->etype)) kind = "absolute";
++      else if (IN_DIRSPACE (space)) kind = "direct";
++      else if (IS_FUNC (storage->type)) kind = "function";
++      else if (IN_CODESPACE (space)) kind = "code";
++      else kind = "far";
++    }
++  fprintf (f, "{\"kind\":\"%s\",\"size\":%u,\"key\":%d,\"identity\":%d,\"temporary\":%d,\"spilled\":%d,\"parameter\":%d,\"localSymbol\":%d,\"storageKey\":%d,\"volatileAccess\":%d,\"volatileStorage\":%d,\"genericPointer\":%d,\"aggregate\":%d,\"name\":",
++           kind, size, op->key, sym ? sym->key : -1, sym && sym->isitmp, sym && sym->isspilt,
++           sym && sym->_isparm, sym && sym->level > 0, storage ? storage->key : -1, isOperandVolatile (op, false),
++           storage && IS_VOLATILE (storage->type), opIsGptr (op), IS_AGGREGATE (type));
++  l4String (f, sym ? sym->rname : NULL);
++  fputs (",\"storage\":", f);
++  l4String (f, storage ? storage->rname : NULL);
++  fputs (",\"regs\":[", f);
++  if (!strcmp (kind, "register"))
++    for (int i = 0; i < sym->nRegs; i++)
++      {
++        if (i) fputc (',', f);
++        l4String (f, sym->regs[i]->name);
++      }
++  fputs ("],\"bytes\":[", f);
++  if (IS_OP_LITERAL (op))
++    for (int i = 0; i < 8; i++)
++      fprintf (f, "%s%u", i ? "," : "", (unsigned) byteOfVal ((value *) OP_VALUE_CONST (op), i));
++  fputs ("]}", f);
++}
++
++static FILE *
++l4SnapshotBegin (iCode *lic)
++{
++  const char *path = getenv ("SDCC_GEN51_SNAPSHOT");
++  if (!path || !*path || !currFunc)
++    return NULL;
++
++  FILE *f = fopen (path, "a");
++  if (!f)
++    {
++      perror (path);
++      exit (EXIT_FAILURE);
++    }
++  sym_link *type = currFunc->type;
++  fputs ("{\"version\":1,\"name\":", f);
++  l4String (f, currFunc->name);
++  fputs (",\"rname\":", f);
++  l4String (f, currFunc->rname);
++  fprintf (f, ",\"previousBank\":%d,\"bank\":%d,\"entry\":%d,\"exitLabel\":%d,\"returnSize\":%u,\"abi\":[",
++           rbank, FUNC_REGBANK (type), entryLabel->key, returnLabel->key, getSize (type->next));
++#define FLAG(cond, name) if (cond) { if (flag++) fputc (',', f); l4String (f, name); }
++  int flag = 0;
++  FLAG (!options.nopeep || !options.noCcodeInAsm || options.iCodeInAsm || options.verboseAsm || options.debug || allocInfo || getenv ("DEBUG_ICODE_TRACKING"), "output options");
++  FLAG (FUNC_REGBANK (type), "register bank");
++  FLAG (IFFUNC_ISNAKED (type), "naked");
++  FLAG (IFFUNC_ISNORETURN (type), "noreturn");
++  FLAG (IFFUNC_ISISR (type), "interrupt");
++  FLAG (IFFUNC_ISCRITICAL (type), "critical");
++  FLAG (IFFUNC_ISBANKEDCALL (type), "banked");
++  FLAG (IFFUNC_CALLEESAVES (type), "callee-saves");
++  FLAG (currFunc->stack || currFunc->xstack || FUNC_HASSTACKPARM (type), "stack frame or arguments");
++  FLAG (options.useXstack, "xstack");
++  FLAG (IS_STRUCT (type->next) || IS_BIT (currFunc->etype), "aggregate or bit return");
++  FLAG (FUNC_HASVARARGS (type), "variadic");
++#undef FLAG
++  fputs ("],\"rtrack\":[", f);
++  for (int i = 0; i < END_IDX; i++)
++    {
++      const reg_info *reg = &regs8051[i];
++      if (i) fputc (',', f);
++      fputs ("{\"name\":", f);
++      l4String (f, reg->name);
++      fprintf (f, ",\"value\":%d,\"copy\":%u,\"symbol\":", reg->rtrack.valueKnown ? reg->rtrack.value : -1, (unsigned) reg->rtrack.copyClass);
++      l4String (f, reg->rtrack.symbol);
++      fputc ('}', f);
++    }
++  fputs ("],\"code\":[", f);
++  for (const iCode *ic = lic; ic; ic = ic->next)
++    {
++      if (ic != lic) fputc (',', f);
++      const char *name = l4OpName (ic->op);
++      char fallback[20];
++      if (!name)
++        {
++          if (ic->op >= 32 && ic->op < 127) snprintf (fallback, sizeof (fallback), "%c", ic->op);
++          else snprintf (fallback, sizeof (fallback), "opcode %u", ic->op);
++          name = fallback;
++        }
++      fputs ("{\"op\":", f);
++      l4String (f, name);
++      fprintf (f, ",\"skip\":%d,\"pointerSet\":%d,\"arg\":%d,\"label\":%d,\"left\":",
++               ic->generated || resultRemat ((iCode *) ic), POINTER_SET (ic), ic->argreg,
++               (ic->op == LABEL || ic->op == GOTO) && IC_LABEL (ic) ? IC_LABEL (ic)->key : -1);
++      l4Operand (f, ic->op == RETURN ? IC_LEFT (ic) : NULL);
++      fputs (",\"right\":", f);
++      l4Operand (f, ic->op == '=' ? IC_RIGHT (ic) : NULL);
++      fputs (",\"result\":", f);
++      l4Operand (f, ic->op == '=' || ic->op == RECEIVE ? IC_RESULT (ic) : NULL);
++      fputc ('}', f);
++    }
++  fputs ("],\"expect\":", f);
++  return f;
++}
++
++static void
++l4SnapshotEnd (FILE *f)
++{
++  if (!f)
++    return;
++  struct dbuf_s text;
++  dbuf_init (&text, 256);
++  printLine (genLine.lineHead, &text);
++  l4String (f, dbuf_c_str (&text));
++  dbuf_destroy (&text);
++  fputs ("}\n", f);
++  int failed = ferror (f);
++  if (fclose (f) || failed)
++    {
++      fprintf (stderr, "Could not write the mcs51 generator snapshot\n");
++      exit (EXIT_FAILURE);
++    }
++}

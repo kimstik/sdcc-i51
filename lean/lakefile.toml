@@ -1,0 +1,7 @@
+name = "gen51"
+version = "0.1.0"
+defaultTargets = ["gen51"]
+
+[[lean_exe]]
+name = "gen51"
+root = "Main"

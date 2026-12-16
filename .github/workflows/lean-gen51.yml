@@ -1,0 +1,123 @@
+name: Lean mcs51 generator
+
+on:
+  push:
+    branches: [l4-i51]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lean-gen51-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SDCC_REVISION: '17431'
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee
+        with:
+          lake-package-directory: lean
+          auto-config: 'false'
+          build: 'true'
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex libboost-graph-dev python3 python-is-python3 m4 autoconf automake libtool subversion texinfo
+
+      - name: Restore SDCC build tree
+        id: sdcc-cache
+        uses: actions/cache@v5
+        with:
+          path: sdcc
+          key: sdcc-configure-v2-${{ env.SDCC_REVISION }}
+
+      - name: Fetch and configure upstream SDCC
+        if: steps.sdcc-cache.outputs.cache-hit != 'true'
+        run: |
+          svn checkout -r "$SDCC_REVISION" https://svn.code.sf.net/p/sdcc/code/trunk/sdcc sdcc
+          cd sdcc
+          aclocal
+          autoconf
+          ./configure --disable-pic14-port --disable-pic16-port --disable-doc
+          make -j"$(nproc)"
+
+      - name: Apply series and build
+        run: |
+          cp -a sdcc sdcc-build
+          for p in patches/*.patch; do
+            case "$p" in *sdccman*) continue;; esac
+            patch -d sdcc-build/src -p0 < "$p"
+          done
+          make -C sdcc-build -j"$(nproc)"
+          sudo make -C sdcc-build install
+
+      - name: Capture repository tests
+        run: |
+          mkdir -p snapshots work/bin
+          printf '%s\n' '#!/usr/bin/env bash' 'args=()' \
+            'for arg in "$@"; do' \
+            '  case "$arg" in --fverbose-asm|--i-code-in-asm|-V|--debug|--no-peep-comments) continue;; esac' \
+            '  args+=("$arg")' \
+            'done' \
+            'exec /usr/local/bin/sdcc --no-peep --no-c-code-in-asm "${args[@]}"' > work/bin/sdcc
+          chmod +x work/bin/sdcc
+          export PATH="$PWD/work/bin:$PATH"
+          export SDCC_GEN51_SNAPSHOT="$PWD/snapshots/tb.jsonl"
+          for src in tb/*.c; do
+            sdcc -mmcs51 -S -o "work/$(basename "${src%.c}").asm" "$src"
+          done
+          test -s "$SDCC_GEN51_SNAPSHOT"
+
+      - name: Capture public corpus
+        run: |
+          export PATH="$PWD/work/bin:$PATH"
+          recipe="$PWD/tb/boil.sh"
+          snapshot_dir="$PWD/snapshots"
+          cd work
+          for project in ch55xduino ch554_sdcc contiki ch55x_jtag sigrok_fx2lafw ch552_daplink \
+            ch552_usb_knob ch552_usb_oled hml_stc89 hml_8051 hml_stc12 stc_solder_iron \
+            stc_diyclock fwlib_stc8 8051_examples hd44780 usb_blaster_ch552; do
+            export SDCC_GEN51_SNAPSHOT="$snapshot_dir/$project.jsonl"
+            if ! bash "$recipe" "$project" patched > "$snapshot_dir/$project.log" 2>&1; then
+              echo "::warning::Corpus build failed for $project; see its uploaded log"
+            fi
+            if ! test -s "$SDCC_GEN51_SNAPSHOT"; then
+              echo "::warning::No snapshots from $project"
+            fi
+          done
+          compgen -G '*/' >/dev/null
+          test "$(compgen -G "$snapshot_dir/*.jsonl" | wc -l)" -gt 1
+
+      - name: Compare complete functions
+        run: |
+          set +e
+          lean/.lake/build/bin/gen51 snapshots/*.jsonl > snapshots/compare.tsv
+          rc=$?
+          set -e
+          total=$(wc -l < snapshots/compare.tsv)
+          matched=$(grep -c $'^MATCH\t' snapshots/compare.tsv || true)
+          {
+            printf 'Byte-identical functions: %s / %s\n\n' "$matched" "$total"
+            printf 'Unsupported reasons:\n\n```text\n'
+            awk -F '\t' '$1=="UNSUPPORTED" {print $3}' snapshots/compare.tsv | sort | uniq -c | sort -k1,1nr -k2
+            printf '```\n\n'
+            python -c 'import pathlib, statistics; sizes = [len(line) for p in pathlib.Path("snapshots").glob("*.jsonl") for line in p.open("rb")]; print(f"JSONL bytes/function: median {statistics.median(sizes):g}, range {min(sizes)}–{max(sizes)} (includes oracle and newline)")'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          grep $'^MISMATCH\t' snapshots/compare.tsv || true
+          test "$rc" -eq 0 && test "$matched" -gt 0
+
+      - name: Upload comparison and corpus diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gen51-comparison
+          path: snapshots/
+          if-no-files-found: ignore
