@@ -1,30 +1,22 @@
 --- mcs51/gen.c
 +++ mcs51/gen.c
 @@ -13577,6 +13577,8 @@
++#include "l4snapshot.h"
++
  /*-----------------------------------------------------------------*/
  /* gen51Code - generate code for 8051 based controllers            */
  /*-----------------------------------------------------------------*/
-+#include "l4snapshot.h"
-+
  void
  gen51Code (iCode * lic)
  {
-@@ -13586,6 +13588,7 @@
-   int cseq = 0;
- #endif
- 
+@@ -13589,2 +13591,3 @@
 +  FILE *snapshot = l4SnapshotBegin (lic);
    mcs51BankBegin (lic);
    _G.currentFunc = NULL;
- 
-@@ -13882,6 +13885,7 @@
-   mcs51_dropUnusedSpills (genLine.lineHead);
- 
+@@ -13884,2 +13887,3 @@
    /* now do the actual printing */
 +  l4SnapshotEnd (snapshot);
    printLine (genLine.lineHead, codeOutBuf);
- 
-   /* destroy the line list */
 --- /dev/null
 +++ mcs51/l4snapshot.h
 @@ -0,0 +1,196 @@
@@ -154,7 +146,7 @@
 +           rbank, FUNC_REGBANK (type), entryLabel->key, returnLabel->key, getSize (type->next));
 +#define FLAG(cond, name) if (cond) { if (flag++) fputc (',', f); l4String (f, name); }
 +  int flag = 0;
-+  FLAG (!options.nopeep || !options.noCcodeInAsm || options.iCodeInAsm || options.verboseAsm || options.debug || allocInfo || getenv ("DEBUG_ICODE_TRACKING"), "output options");
++  FLAG (!options.nopeep || !options.noCcodeInAsm || options.iCodeInAsm || options.verboseAsm || options.debug || getenv ("DEBUG_ICODE_TRACKING"), "output options");
 +  FLAG (FUNC_REGBANK (type), "register bank");
 +  FLAG (IFFUNC_ISNAKED (type), "naked");
 +  FLAG (IFFUNC_ISNORETURN (type), "noreturn");
