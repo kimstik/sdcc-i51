@@ -30,7 +30,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bison flex libboost-graph-dev python3 python-is-python3 m4 autoconf automake libtool subversion texinfo
+          sudo apt-get install -y build-essential bison flex libboost-graph-dev python3 python-is-python3 m4 autoconf automake autoconf-archive libtool subversion texinfo
 
       - name: Restore upstream sources
         id: sdcc-cache
@@ -60,7 +60,7 @@ jobs:
           cd sdcc-build
           aclocal
           autoconf
-          ./configure --disable-doc --disable-ucsim --disable-device-lib --disable-sdbinutils \
+          ./configure --disable-doc --disable-ucsim --disable-device-lib \
             --disable-{z80,z180,r2k,r2ka,r3ka,r4k,r5k,r6k,sm83,tlcs90,ez80,z80n,r800,ds390,ds400,pic14,pic16,hc08,s08,stm8,pdk13,pdk14,pdk15,mos6502,mos65c02,huc6280,f8,f8l}-port
           make -j"$(nproc)"
           sudo make install
