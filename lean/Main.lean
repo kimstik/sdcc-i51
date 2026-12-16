@@ -89,7 +89,7 @@ private def emitLabel (s : String) : Gen Unit := do
 
 private def rtrackGetLit (v : Nat) : Gen (Option String) := do
   let st ← get
-  return (#[11, 0, 1, 2, 3, 4, 5, 6, 7] : Array Nat).findSome? fun i =>
+  return (#[11, 7, 6, 5, 4, 3, 2, 1, 0] : Array Nat).findSome? fun i =>
     if st.facts[i]!.value == some v then some regNames[i]! else none
 
 -- Only forms emitted by the supported generator cases may pass here.
@@ -315,7 +315,7 @@ private def generate (f : Snapshot) : Except String String := do
       unless ic.skip != 0 || #["FUNCTION", "ENDFUNCTION", "RETURN", "LABEL", "GOTO", "ASSIGN", "RECEIVE"].contains ic.op do
         throw s!"iCode: {ic.op}"
     for i in [:f.code.size] do
-      let ic := f.code[i]!
+      let some ic := f.code[i]? | throw "iCode: missing instruction"
       if ic.skip != 0 then continue
       match ic.op with
       | "FUNCTION" => genFunction f
