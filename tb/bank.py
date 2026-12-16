@@ -27,6 +27,8 @@ CASES = [
     ('numeric-data-read', 'mov\tpsw,#0\nmov\tr7,#5\nmov\ta,0x07\nmov\tr7,#7\nmov\t0x30,a\nmov\t0x31,0x07', [5, 7]),
     ('rs-alias', 'ar7 = 7\nmov\tpsw,#0\nmov\tr7,#5\nsetb\t_rs_alias\nmov\tr7,#3\nclr\t_rs_alias\nmov\t0x30,r7', [5]),
     ('psw-alias', 'ar7 = 7\nmov\tpsw,#0\nmov\tr7,#5\nmov\t_psw_alias,#8\nmov\tr7,#3\nmov\t_psw_alias,#0\nmov\t0x30,r7', [5]),
+    ('asm-psw-offset', '_base = 0xcf\nar7 = 7\nmov\tpsw,#0\nmov\t(_base + 1),0x31\ndec\tar7\nmov\t0x30,0x07\nmov\t0x32,0x0f', {0x30: 0x54, 0x32: 0x66}, {0x31: 8}),
+    ('asm-rs-offset', '_base = 0xd2\nar7 = 7\nmov\tpsw,#0\nsetb\t(_base + 1)\ndec\tar7\nmov\t0x30,0x07\nmov\t0x31,0x0f', [0x54, 0x66]),
     ('jbc-target', 'ar7 = 7\nmov\tpsw,#8\nmov\tr7,#3\njbc\t0xd3,00991$\nmov\t0x30,#0xee\nsjmp\t00992$\n00991$:\nmov\tr7,#5\nmov\t0x30,0x07\nmov\t0x31,0x0f\n00992$:', [5, 3]),
     ('join-different', 'ar7 = 7\nmov\tpsw,#0\nmov\tr7,#5\nsetb\tc\njc\t00991$\nmov\tpsw,#8\nsjmp\t00992$\n00991$:\nmov\tpsw,#0\n00992$:\nmov\tar7,#3\nmov\t0x30,0x07\nmov\t0x31,0x0f', [3, 0x66]),
     ('backedge', 'ar7 = 7\nmov\tpsw,#0\nmov\tr7,#5\nmov\ta,#2\n00991$:\nmov\tar7,#3\nmov\tpsw,#8\ndjnz\tacc,00991$\nmov\t0x30,0x07\nmov\t0x31,0x0f', [3, 0x66]),
@@ -269,6 +271,39 @@ def main():
         total += 1
         passed += ok
         print(f'{"PASS" if ok else "FAIL"} {name} normalization={normalize}')
+    # A high-byte DATA store must not block removal of a redundant register load.
+    stem = output / 'c-data-offset'
+    source = C_HEAD + """unsigned int probe (unsigned int x, unsigned char y)
+{
+  static volatile __data unsigned int obj;
+  obj = x;
+  return (x << 8) | (y & 31);
+}
+void main (void)
+{
+  unsigned int value = probe (0x1234, 0xef);
+  s[0] = value;
+  s[1] = value >> 8;
+  for (;;);
+}
+"""
+    stem.with_suffix('.c').write_text(source)
+    env = dict(os.environ, PATH=os.path.dirname(assembler) + os.pathsep + os.environ.get('PATH', ''))
+    run([compiler, '-mmcs51', '--nostdlib', '--data-loc', '0x40', stem.with_suffix('.c').name], cwd=output, env=env)
+    body = stem.with_suffix('.asm').read_text().split('_probe:', 1)[1]
+    stores = re.findall(r'^\s*mov\s+\(_probe_obj_\d+_\d+\s*\+\s*1\),[^;\n]+', body, re.M)
+    # The extra rules can materialize zero with clr a followed by mov r5,a.
+    zero_loads = re.findall(r'^\s*mov\s+r5,(?:#0x00|a)\s*$', body, re.M)
+    ok = len(stores) == 1 and len(zero_loads) == 1
+    total += 1
+    passed += ok
+    print(f'{"PASS" if ok else "FAIL"} c-data-offset: {len(stores)} high-byte stores, {len(zero_loads)} r5 zero loads')
+    expected = {0x30: 0x0f, 0x31: 0x34}
+    image = os.path.relpath(stem.with_suffix('.ihx')).replace('\\', '/')
+    ok, observed = simulate(simulator, image, {}, 5000, expected, stem)
+    total += 1
+    passed += ok
+    print(f'{"PASS" if ok else "FAIL"} {stem.name}/runtime: {observed} expected {fmt(expected)}')
     print(f'{passed}/{total} bank checks passed')
     return passed != total
 
