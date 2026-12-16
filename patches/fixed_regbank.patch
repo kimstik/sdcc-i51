@@ -39,20 +39,20 @@ whose FUNC_REGBANK is non-zero.
    {0,   OPTION_NO_PURITY, NULL, "Disable optimizations of pure functions"},
 --- SDCCerr.h
 +++ SDCCerr.h
-@@ -410,6 +410,7 @@
- 
-   E_ARRAY_INCOMPLETE_ELEMENT    = 379, // array element has incomplete type
-   E_ARRAY_FUNCTION_ELEMENT      = 380, // array element has function type
-+  W_FIXED_REGBANK_USING         = 381, // --fixed-regbank active but function uses a non-default register bank (__using)
+@@ -414,6 +414,7 @@
+   E_VLA_COMPOUND_LITERAL       = 382, // compound literal cannot have variable length array type
+   E_VMT_LINKAGE                 = 383, // identifier with linkage cannot have variably modified type
+   E_VMT_MEMBER                  = 384, // structure or union member cannot have variably modified type
++  W_FIXED_REGBANK_USING         = 385, // --fixed-regbank active but function uses a non-default register bank (__using)
    // If you get a merge conflict here, some #pragma disable_warning in support/valdiag and support/regression will likely need to be adapted to the resolution. Check there!
  
    // don't touch this!
 --- SDCCerr.c
 +++ SDCCerr.c
-@@ -823,6 +823,8 @@
-      "array '%s' has an incomplete element type", 0},
-   {E_ARRAY_FUNCTION_ELEMENT, ERROR_LEVEL_ERROR,
-      "array '%s' has a function element type", 0},
+@@ -831,6 +831,8 @@
+      "identifier with linkage cannot have variably modified type", 0},
+   {E_VMT_MEMBER, ERROR_LEVEL_ERROR,
+      "structure or union member cannot have variably modified type", 0},
 +  {W_FIXED_REGBANK_USING, ERROR_LEVEL_WARNING,
 +     "--fixed-regbank is active but function '%s' uses a non-default register bank (__using); this combination can corrupt registers", 0},
  };

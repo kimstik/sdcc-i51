@@ -13,7 +13,7 @@ unlinked by the push/pop removal may leave lineCurr outside the list.
 
 --- SDCCpeeph.c
 +++ SDCCpeeph.c
-@@ -3742,6 +3742,7 @@
+@@ -3740,6 +3740,7 @@
       e.g. "mov dptr,((fie_var>>8)<<8)+fie_var" */
    struct dbuf_s lb;
    lineNode *comment = NULL;
@@ -21,7 +21,7 @@ unlinked by the push/pop removal may leave lineCurr outside the list.
  
    bool mightBeVolatileAccess = false;
    for (const lineNode *line = *shead; line != stail->next; line = line->next)
-@@ -3849,6 +3850,21 @@
+@@ -3847,6 +3848,21 @@
          stail->next->prev = (*shead)->prev;
        *shead = stail->next;
      }

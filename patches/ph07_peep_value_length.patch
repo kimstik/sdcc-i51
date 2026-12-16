@@ -84,7 +84,7 @@ replacement line is built in a dbuf.
  }
  
  /*-----------------------------------------------------------------*/
-@@ -3736,10 +3728,9 @@
+@@ -3738,10 +3730,9 @@
  {
    lineNode *cl = NULL;
    lineNode *pl = NULL, *lhead = NULL;
@@ -98,7 +98,7 @@ replacement line is built in a dbuf.
    lineNode *comment = NULL;
  
    bool mightBeVolatileAccess = false;
-@@ -3760,11 +3751,12 @@
+@@ -3762,11 +3753,12 @@
    cl = NULL;
  
    /* for all the lines in the replacement pattern do */
@@ -112,7 +112,7 @@ replacement line is built in a dbuf.
  
        l = pl->line;
  
-@@ -3780,10 +3772,7 @@
+@@ -3782,10 +3774,7 @@
                    l++;
                    continue;
                  }
@@ -124,7 +124,7 @@ replacement line is built in a dbuf.
                l++;
                while (ISCHARDIGIT (*l))
                  {
-@@ -3791,19 +3780,20 @@
+@@ -3793,19 +3782,20 @@
                  }
                continue;
              }

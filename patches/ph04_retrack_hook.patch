@@ -137,7 +137,7 @@ independent pieces.
      }
    goto top;
  
-@@ -4099,6 +4107,10 @@
+@@ -4101,6 +4109,10 @@
    else
      replaceRule (spl, mtail, pr);
  
@@ -400,7 +400,7 @@ independent pieces.
    NULL,         /* no genAssemblerEnd */
 --- pic16/main.c
 +++ pic16/main.c
-@@ -1392,6 +1392,7 @@
+@@ -1397,6 +1397,7 @@
    _pic16_getRegName,
    0,
    NULL,
@@ -420,7 +420,7 @@ independent pieces.
    stm8_genAssemblerEnd,
 --- z80/main.c
 +++ z80/main.c
-@@ -1424,6 +1424,7 @@
+@@ -1426,6 +1426,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -428,7 +428,7 @@ independent pieces.
    _keywords,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -1561,6 +1562,7 @@
+@@ -1563,6 +1564,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -436,7 +436,7 @@ independent pieces.
    _keywords,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -1698,6 +1700,7 @@
+@@ -1700,6 +1702,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -444,7 +444,7 @@ independent pieces.
    _keywords,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -1834,6 +1837,7 @@
+@@ -1836,6 +1839,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -452,7 +452,7 @@ independent pieces.
    _keywordsrab,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -1971,6 +1975,7 @@
+@@ -1973,6 +1977,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -460,7 +460,7 @@ independent pieces.
    _keywordsrab,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -2108,6 +2113,7 @@
+@@ -2110,6 +2115,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -468,7 +468,7 @@ independent pieces.
    _keywordsrab,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -2245,6 +2251,7 @@
+@@ -2247,6 +2253,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -476,7 +476,7 @@ independent pieces.
    _keywordsrab,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -2382,6 +2389,7 @@
+@@ -2384,6 +2391,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -484,7 +484,7 @@ independent pieces.
    _keywordsrab,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -2519,6 +2527,7 @@
+@@ -2521,6 +2529,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -492,7 +492,7 @@ independent pieces.
    _keywordsrab,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -2658,6 +2667,7 @@
+@@ -2660,6 +2669,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -500,7 +500,7 @@ independent pieces.
    _keywordsgb,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -2795,6 +2805,7 @@
+@@ -2797,6 +2807,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -508,7 +508,7 @@ independent pieces.
    _keywordstlcs90,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -2932,6 +2943,7 @@
+@@ -2934,6 +2945,7 @@
    _getRegName,
    _getRegByName,
    NULL,
@@ -516,7 +516,7 @@ independent pieces.
    _keywordsez80,
    _z80_genAssemblerStart,
    NULL,                         /* no genAssemblerEnd */
-@@ -3069,6 +3081,7 @@
+@@ -3071,6 +3083,7 @@
    _getRegName,
    _getRegByName,
    NULL,

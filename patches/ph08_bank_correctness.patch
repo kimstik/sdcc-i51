@@ -69,7 +69,7 @@ rule-level normalization checks for known and unknown banks.
  
  static struct
  {
-@@ -3507,6 +3508,10 @@
+@@ -3509,6 +3510,10 @@
          spl = spl->next;
      }
  
@@ -80,7 +80,7 @@ rule-level normalization checks for known and unknown banks.
    /* if rules ended */
    if (!rpl)
      {
-@@ -3726,6 +3731,7 @@
+@@ -3728,6 +3733,7 @@
  static void
  replaceRule (lineNode **shead, lineNode *stail, const peepRule *pr)
  {

@@ -43,7 +43,7 @@ of a replaced rule with a single iCode.
       target (used by lexer) */
 --- SDCCpeeph.c
 +++ SDCCpeeph.c
-@@ -4153,7 +4153,7 @@
+@@ -4151,7 +4151,7 @@
    peepRule *pr;
    lineNode *mtail = NULL;
    lineNode *tailSpl = NULL;
@@ -52,7 +52,7 @@ of a replaced rule with a single iCode.
    unsigned long rule_application_counter = 0ul;
  
  #if !OPT_DISABLE_PIC14 || !OPT_DISABLE_PIC16
-@@ -4168,6 +4168,7 @@
+@@ -4166,6 +4166,7 @@
  
    assert(labelHash == NULL);
  
@@ -60,7 +60,7 @@ of a replaced rule with a single iCode.
    do
      {
        restart = false;
-@@ -4247,7 +4248,13 @@
+@@ -4245,7 +4246,13 @@
      {
        if (!labelHash)
          buildLabelRefCountHash (*pls);
@@ -88,7 +88,7 @@ of a replaced rule with a single iCode.
  
 --- mcs51/rtrack.c
 +++ mcs51/rtrack.c
-@@ -1847,10 +1847,11 @@
+@@ -1848,10 +1848,11 @@
  /*-----------------------------------------------------------------*/
  /* _mcs51_retrack - re-run register tracking on lineNodes at *head  */
  /*-----------------------------------------------------------------*/
@@ -101,7 +101,7 @@ of a replaced rule with a single iCode.
  
    assert (genLine.lineCurr);
  
-@@ -1926,6 +1927,7 @@
+@@ -1928,6 +1929,7 @@
          }
  
        options.verboseAsm = saved_verbose;
@@ -109,7 +109,7 @@ of a replaced rule with a single iCode.
  
        if (deleted && genLine.lineCurr != saved)
          {
-@@ -1942,7 +1944,10 @@
+@@ -1944,7 +1946,10 @@
  
            /* the replacement inherits what the peephole conditions check */
            for (n = first_new; n; n = n->next)
@@ -121,7 +121,7 @@ of a replaced rule with a single iCode.
  
            /* splice chain in place of pl */
            first_new->prev = pl->prev;
-@@ -1994,6 +1999,8 @@
+@@ -1996,6 +2001,8 @@
  
    /* the state of this pass must not leak into later code generation */
    invalidateAll ();

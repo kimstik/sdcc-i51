@@ -75,7 +75,7 @@ dpl/dph and the register copies that become dead after them.
  parseSymAddr (const char *addr, char *sym, size_t symSz, int *off)
  {
    const char *p = addr;
-@@ -4225,6 +4225,15 @@
+@@ -4227,6 +4227,15 @@
          }
      } while (restart);
  

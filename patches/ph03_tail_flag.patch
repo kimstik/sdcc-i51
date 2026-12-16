@@ -151,7 +151,7 @@ independent pieces.
      }
    goto top;
  
-@@ -4065,6 +4081,41 @@
+@@ -4067,6 +4083,41 @@
  */
  
  /*-----------------------------------------------------------------*/
@@ -193,7 +193,7 @@ independent pieces.
  /* peepHole - matches & substitutes rules                          */
  /*-----------------------------------------------------------------*/
  void
-@@ -4073,6 +4124,7 @@
+@@ -4075,6 +4126,7 @@
    lineNode *spl;
    peepRule *pr;
    lineNode *mtail = NULL;
@@ -201,7 +201,7 @@ independent pieces.
    bool restart, replaced;
    unsigned long rule_application_counter = 0ul;
  
-@@ -4098,6 +4150,8 @@
+@@ -4100,6 +4152,8 @@
            if (restart && pr->barrier)
              break;
  
@@ -210,7 +210,7 @@ independent pieces.
            for (spl = *pls; spl; spl = replaced ? spl : spl->next)
              {
                replaced = false;
-@@ -4125,25 +4179,19 @@
+@@ -4127,25 +4181,19 @@
                /* if it matches */
                if (matchRule (spl, &mtail, pr, *pls))
                  {
@@ -245,7 +245,7 @@ independent pieces.
                      }
                  }
  
-@@ -4156,6 +4204,12 @@
+@@ -4158,6 +4206,12 @@
  
                freeTrace (&_G.values);
              }
