@@ -1,0 +1,93 @@
+mcs51: keep bank facts across relocatable DATA byte stores
+
+Recognize only in-range byte offsets of compiler-known DATA and overlay
+objects while in the function bank. Absolute aliases, bit writes, inline
+assembly and computed jumps retain their existing bank handling.
+
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -86,6 +86,7 @@
+ static bankView bankScope;                         // equates the tracker resolves operands with
+ static unsigned long bankEpoch;                    // a new function invalidates the facts
+ static bankEnv bankAbsolute;                       // absolute objects the function's iCode uses
++static bankEnv bankData;                           // relocatable direct objects and their sizes
+ static bool bankAsmFree;                           // the function has no inline assembly
+ static struct { lineNode *head; unsigned long epoch, generation; bankFact *fact; size_t count, slots, *lineSlot, *labelSlot; bankEnv env; } bankCache;
+ static const char *rtrack_jump_label (const char *line, size_t *len);
+@@ -197,10 +198,25 @@
+ 
+ static bool bankPswC;                              // C code of the function names PSW or an RS bit
+ 
+-static void bank_absolute (operand *op)
++static void bank_data (const symbol *sym)
++{
++  if (!*sym->rname || !sym->etype || !IS_SPEC (sym->etype) || SPEC_ABSA (sym->etype) || IS_EXTERN (sym->etype) ||
++      sym->psbase || sym->onStack || IS_FUNC (sym->type)) return;
++  const memmap *map = SPEC_OCLS (sym->etype);
++  if (map && (map == data || map == overlay)) {
++    unsigned size = getSize (sym->type);
++    if (size && size <= 0x80) bank_env_push (&bankData, sym->rname, size);
++  }
++}
++
++static void bank_object (operand *op)
+ {
+   if (!IS_SYMOP (op)) return;
+   const symbol *sym = OP_SYMBOL (op);
++  if (IS_ITEMP (op)) {
++    if (sym->isspilt && SPIL_LOC (op)) bank_data (SPIL_LOC (op));
++  } else
++    bank_data (sym);
+   if (*sym->rname && sym->etype && IS_SPEC (sym->etype) && SPEC_ABSA (sym->etype) &&
+       (SPEC_SCLS (sym->etype) == S_SFR || SPEC_SCLS (sym->etype) == S_SBIT || SPEC_SCLS (sym->etype) == S_DATA || SPEC_SCLS (sym->etype) == S_IDATA))
+     {
+@@ -213,13 +229,14 @@
+ 
+ void mcs51BankBegin (const iCode *lic)
+ {
+-  // Absolute objects among the operands, for local ones directOperandSymbol cannot find.
++  // Local and compiler-generated objects are not necessarily in SymbolTab under their assembler names.
+   bool asmFree = true;
+   bank_env_clear (&bankAbsolute);
++  bank_env_clear (&bankData);
+   bankPswC = false;
+   for (; lic; lic = lic->next) {
+     if (lic->op == INLINEASM) asmFree = false;
+-    bank_absolute (lic->left); bank_absolute (lic->right); bank_absolute (lic->result);
++    bank_object (lic->left); bank_object (lic->right); bank_object (lic->result);
+   }
+   bankAsmFree = asmFree;
+   bankEntryCount = bankAliases.count;
+@@ -239,6 +256,22 @@
+     "tl0", "tl1", "th0", "th1", "pcon", "ea", "es", "et0", "et1", "ex0", "ex1", "tr0", "tr1", "tf0", "tf1", "ie0", "ie1", "it0", "it1", "ri", "ti", "ren",
+     "sm0", "sm1", "sm2", "tb8", "rb8", "p", "ov", "ac", "f0", "f1"};
+   for (size_t i = 0; i < sizeof (names) / sizeof (*names); i++) if (!strcmp (s, names[i])) return true;
++  return false;
++}
++
++// An in-object byte of linker-allocated DATA cannot address an SFR.
++static bool bank_data_offset (const char *op, bankView v)
++{
++  char base[SDCC_NAME_MAX + 1];
++  int off;
++  if (!bankAsmFree || *op != '(' || !parseSymAddr (op, base, sizeof (base), &off) || base[0] != '_' || off <= 0 || off >= 0x80)
++    return false;
++  for (size_t i = v.count; i--; )
++    if (!strcmp (base, v.item[i].name)) return false;
++  for (size_t i = 0; i < bankAbsolute.count; i++)
++    if (!strcmp (base, bankAbsolute.item[i].name)) return false;
++  for (size_t i = 0; i < bankData.count; i++)
++    if (!strcmp (base, bankData.item[i].name)) return off < bankData.item[i].address;
+   return false;
+ }
+ 
+@@ -284,7 +317,8 @@
+       strcmp (dst, "a") && strcmp (dst, "b") && strcmp (dst, "dptr") && strcmp (dst, "c") && strcmp (dst, "cy") && !bank_other_sfr (dst)) {
+     const symbol *sym = directOperandSymbol (dst);
+     // Without inline assembly every other C name is a relocatable object: direct DATA addresses below 0x80, never PSW.
+-    if (!sym && !(bankAsmFree && dst[0] == '_')) { *barrier = true; return 15; }
++    // Do not assume DATA is separate from registers of an unknown or explicitly selected bank.
++    if (!sym && !(bankAsmFree && dst[0] == '_') && (bit || in == 15 || in != bankEntry || !bank_data_offset (dst, v))) { *barrier = true; return 15; }
+   }
+   if (!writes || !((!bit && addr == 0xd0) || (bit && (addr == 0xd3 || addr == 0xd4)))) return in;
+   *barrier = true;
