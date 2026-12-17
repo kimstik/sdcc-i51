@@ -115,6 +115,49 @@ void main(void)
 """
 
 
+# A two-byte MOV must remain between the target label and the next instruction.
+# Run the same check when the reference and the label belong to different blocks.
+LAYOUT_SOURCE = r'''
+__xdata unsigned char x, y;
+__data __at (0x30) unsigned char result[8];
+void local(void) {
+  x = 5;
+  __asm__ ("sjmp\t(00001$+2)\n00001$:\n\tmov\ta,#0x07\n");
+  y = 9;
+}
+void split(void) {
+  x = 5;
+  __asm__ ("sjmp\t(00002$ + 2)\n");
+  __asm__ ("00002$:\n\tmov\ta,#0x07\n");
+  y = 9;
+}
+unsigned char read_pc(void) __naked {
+  __asm__ ("clr\ta\n\tmovc\ta,@a+pc\n\tcpl\tc\n\tcpl\tc\n\tmov\tdpl,a\n\tret\n");
+}
+unsigned char distance(void) __naked {
+  __asm__ ("mov\ta,#2\n00004$:\n\tcpl\tc\n\tcpl\tc\n00005$:\n"
+           "\tmov\tdpl,#0\n\tcjne\ta,#(00005$-00004$),00006$\n\tinc\tdpl\n00006$:\n\tret\n");
+}
+unsigned char alias_jump(void) __naked {
+  __asm__ ("mov\tdpl,#1\n\tclr\ta\n\tsjmp\tjumpdest\nbaseaddr:\n"
+           "\tcpl\tc\n\tcpl\tc\n\tmov\tdpl,a\n\tret\njumpdest = baseaddr + 2\n");
+}
+unsigned char adjust_return(void) __naked {
+  __asm__ ("mov\ta,#1\n\tlcall\t00007$\n\tcpl\tc\n\tcpl\tc\n\tdec\ta\n\tnop\n\tmov\tdpl,a\n\tret\n"
+           "00007$:\n\tpop\tdph\n\tpop\tdpl\n\tinc\tdptr\n\tinc\tdptr\n\tpush\tdpl\n\tpush\tdph\n\tret\n");
+}
+void ordinary(void) __naked {
+  __asm__ ("sjmp\t00003$\n00003$:\n\tcpl\tc\n\tcpl\tc\n\tret\n");
+}
+void main(void) {
+  x = y = 0; local(); result[0] = x; result[1] = y;
+  x = y = 0; split(); result[2] = x; result[3] = y;
+  result[4] = read_pc(); result[5] = distance(); result[6] = alias_jump();
+  result[7] = adjust_return();
+}
+'''
+
+
 def main():
     compiler = str(pathlib.Path(sys.argv[1]).resolve())
     out = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else 'tb/tmp/rtrack')
@@ -153,7 +196,17 @@ def main():
         ok = result == [5] * 6
         passed += ok
         print(f'{"PASS" if ok else "FAIL"} run {" ".join(options)}: {result}')
-    total = len(cases) + len(followed) + 2
+    for name, options in [('layout', []), ('layout_peep', ['--peep-asm'])]:
+        iram = sim.run(compiler, out, name, LAYOUT_SOURCE, options)
+        result = [iram[0x30 + i] for i in range(8)]
+        text = (out / f'{name}.asm').read_text(encoding='utf-8')
+        ordinary = text.split('_ordinary:', 1)[1].split('_main:', 1)[0]
+        complements = [line for line in ordinary.splitlines() if line.split(';')[0].split() == ['cpl', 'c']]
+        # MOVC sees opcode B3 (CPL C); the pair is two bytes; jumpdest reaches MOV DPL,A.
+        ok = result == [5, 9, 5, 9, 0xb3, 1, 0, 0] and len(complements) == (0 if options else 2)
+        passed += ok
+        print(f'{"PASS" if ok else "FAIL"} {name}: {result}, ordinary: {len(complements)} cpl')
+    total = len(cases) + len(followed) + 4
     print(f'{passed}/{total} rtrack checks passed')
     return passed != total
 

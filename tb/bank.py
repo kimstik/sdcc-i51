@@ -290,11 +290,14 @@ void main (void)
     stem.with_suffix('.c').write_text(source)
     env = dict(os.environ, PATH=os.path.dirname(assembler) + os.pathsep + os.environ.get('PATH', ''))
     run([compiler, '-mmcs51', '--nostdlib', '--data-loc', '0x40', stem.with_suffix('.c').name], cwd=output, env=env)
-    body = stem.with_suffix('.asm').read_text().split('_probe:', 1)[1]
+    body = stem.with_suffix('.asm').read_text().split('_probe:', 1)[1].split('_main:', 1)[0]
     stores = re.findall(r'^\s*mov\s+\(_probe_obj_\d+_\d+\s*\+\s*1\),[^;\n]+', body, re.M)
-    # The extra rules can materialize zero with clr a followed by mov r5,a.
-    zero_loads = re.findall(r'^\s*mov\s+r5,(?:#0x00|a)\s*$', body, re.M)
-    ok = len(stores) == 1 and len(zero_loads) == 1
+    # Count all R5 loads, but only accept A as zero after a visible clear.
+    code = [line.split(';', 1)[0].strip() for line in body.splitlines()]
+    code = '\n'.join(line for line in code if line)
+    loads = re.findall(r'^mov\s+r5,.*$', code, re.M)
+    zero_loads = re.findall(r'^(?:mov\s+r5,#0x00|clr\s+a\n(?:mov\s+r[0-7],.*\n)*?mov\s+r5,a)$', code, re.M)
+    ok = len(stores) == 1 and len(loads) == len(zero_loads) == 1
     total += 1
     passed += ok
     print(f'{"PASS" if ok else "FAIL"} c-data-offset: {len(stores)} high-byte stores, {len(zero_loads)} r5 zero loads')

@@ -1,0 +1,197 @@
+mcs51: preserve layout for inline asm that depends on code addresses
+
+A jump such as sjmp (00001$+2) can skip a seemingly unused instruction.
+Removing it sends the jump into the next instruction. Code can also
+read its own bytes through MOVC or measure distances between labels.
+
+Before emission, admit only known instructions with simple operands,
+plain jump labels and numeric equates. Treat PUSH as opaque because it
+can construct a return address. In sensitive functions suppress register
+substitutions, prologue and epilogue pruning and the final peephole
+pass for the function. A target may be in a different inline block.
+This does not promise a fixed encoding of C code or distances across
+functions.
+
+--- mcs51/gen.c
++++ mcs51/gen.c
+@@ -5380,7 +5380,7 @@
+   wassertl (_G.stack.pushed == 0, "stack over/underflow");
+   wassertl (_G.stack.xpushed == 0, "xstack over/underflow");
+ 
+-  if (!port->peep.getRegsRead || !port->peep.getRegsWritten || options.nopeep)
++  if (!port->peep.getRegsRead || !port->peep.getRegsWritten || options.nopeep || mcs51PreserveLayout ())
+     return;
+ 
+   /* If this was an interrupt handler using bank 0 that called another */
+@@ -13876,7 +13876,7 @@
+ 
+   /* now we are ready to call the
+      peep hole optimizer */
+-  if (!options.nopeep)
++  if (!options.nopeep && !mcs51PreserveLayout ())
+     peepHole (&genLine.lineHead);
+ 
+   mcs51_dropUnusedSpills (genLine.lineHead);
+--- mcs51/main.c
++++ mcs51/main.c
+@@ -973,6 +973,23 @@
+ {
+   return bsearch (inst, mcs51opcodeDataTable, NELEM (mcs51opcodeDataTable),
+                   sizeof (mcs51opcodedata), mcs51opcodeCompare);
++}
++
++// Distinguish an unknown opcode from a known one with no explicit target.
++bool
++mcs51ClassifyOpcode (const char *op, size_t len, bool *hasTarget)
++{
++  char inst[sizeof mcs51opcodeDataTable[0].name];
++  if (!len || len >= sizeof inst)
++    return false;
++  for (size_t i = 0; i < len; i++)
++    inst[i] = tolower ((unsigned char)op[i]);
++  inst[len] = '\0';
++  const mcs51opcodedata *entry = mcs51OpcodeLookup (inst);
++  // Inline code may push a computed return PC, including in another block.
++  if (!entry || !strcmp (inst, "push")) return false;
++  *hasTarget = entry->class[0] == 'j' && strcmp (inst, "ret") && strcmp (inst, "reti");
++  return true;
+ }
+ 
+ bool
+--- mcs51/main.h
++++ mcs51/main.h
+@@ -44,5 +44,6 @@
+ 
+ /* Query operand 0 or 1 of a line starting at its mnemonic. */
+ bool mcs51OperandIsReadOnly (const char *line, int operand);
++bool mcs51ClassifyOpcode (const char *op, size_t len, bool *hasTarget);
+ 
+ #endif
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -228,6 +228,66 @@
+     }
+ }
+ 
++static bool preserveLayout;
++static bool bank_symbol (const char *s, size_t n);
++
++// An assembler expression can enter the middle of a sequence, even in
++// another INLINEASM. Check the original iCode before genInline consumes it.
++static bool layoutSensitive (const char *text)
++{
++  while (*text)
++    {
++      const char *end = text + strcspn (text, "\n\x87");
++      const char *next = *end ? end + 1 : end;
++      // Bound the line before calling the ordinary label and equate parsers.
++      char line[SDCC_NAME_MAX + 32], name[SDCC_NAME_MAX + 1], expr[SDCC_NAME_MAX + 32];
++      const char *comment = memchr (text, ';', end - text);
++      if (comment) end = comment;
++      while (end > text && isspace ((unsigned char)end[-1])) end--;
++      size_t len = end - text;
++      if (len >= sizeof line) return true;
++      memcpy (line, text, len);
++      line[len] = 0;
++      text = next;
++      const char *p = line, *label;
++      int n;
++      if (isLabelDefinition (p, &label, &n, false))
++        {
++          p = label + n + 1;
++          if (*p == ':') p++;
++        }
++      while (isspace ((unsigned char)*p)) p++;
++      if (!*p) continue;
++      if (bank_equate_parse (p, name, expr))
++        {
++          char *tail;
++          strtoul (expr, &tail, 0);
++          if (tail == expr || *tail) return true;
++          continue;
++        }
++      // Admit simple operands only. In particular, @a+pc reads the code
++      // itself, and a label difference can occur even before a jump target.
++      size_t opLen = strcspn (p, " \t");
++      bool transfer;
++      if (!mcs51ClassifyOpcode (p, opLen, &transfer)) return true;
++      p += opLen;
++      const char *last = strrchr (p, ',');
++      const char *arg = transfer ? (last ? last + 1 : p) : p + strlen (p);
++      for (; p < arg; p++)
++        if (!isalnum ((unsigned char)*p) && !isspace ((unsigned char)*p) && !strchr ("_#@,/", *p) &&
++            !(*p == '.' && isalnum ((unsigned char)p[-1]) && isdigit ((unsigned char)p[1])))
++          return true;
++      while (isspace ((unsigned char)*arg)) arg++;
++      if (transfer && !bank_symbol (arg, strlen (arg))) return true;
++    }
++  return false;
++}
++
++bool mcs51PreserveLayout (void)
++{
++  return preserveLayout;
++}
++
+ void mcs51BankBegin (const iCode *lic)
+ {
+   // Local and compiler-generated objects are not necessarily in SymbolTab under their assembler names.
+@@ -235,8 +295,12 @@
+   bank_env_clear (&bankAbsolute);
+   bank_env_clear (&bankData);
+   bankPswC = false;
++  preserveLayout = false;
+   for (; lic; lic = lic->next) {
+-    if (lic->op == INLINEASM) asmFree = false;
++    if (lic->op == INLINEASM) {
++      asmFree = false;
++      if (IC_INLINE (lic) && layoutSensitive (IC_INLINE (lic))) preserveLayout = true;
++    }
+     bank_object (lic->left); bank_object (lic->right); bank_object (lic->result);
+   }
+   bankAsmFree = asmFree;
+@@ -1765,6 +1829,7 @@
+ {
+   if (!line || !*line) return false;
+   if (bank_equate (line, &bankAliases)) return false;
++  if (preserveLayout) return false;
+   bankScope = (bankView){bankAliases.item, bankAliases.count};
+   const char *label; int len;
+   if (isLabelDefinition (line, &label, &len, false)) {
+@@ -2143,7 +2208,7 @@
+ 
+   char *s;
+ 
+-  if (enable != 1)
++  if (preserveLayout || enable != 1)
+     return (char *)x;
+ 
+   /* was it a numerical literal? */
+@@ -2188,7 +2253,7 @@
+ int rtrackMoveALit (const char *x)
+ {
+ 
+-  if (enable != 1)
++  if (preserveLayout || enable != 1)
+     return 0;
+ 
+   /* if it is a literal mov try to get it cheaper */
+@@ -2330,7 +2395,7 @@
+  */
+ void rtrackLoadDptrWithSym (const char *x)
+ {
+-  if (enable != 1)
++  if (preserveLayout || enable != 1)
+     {
+       emitcode ("mov", "dptr,#%s", x);
+       return;
+--- mcs51/rtrack.h
++++ mcs51/rtrack.h
+@@ -19,6 +19,7 @@
+ -------------------------------------------------------------------------*/
+ 
+ void mcs51BankBegin (const iCode *lic);
++bool mcs51PreserveLayout (void);
+ bool mcs51BankGuard (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace);
+ bool mcs51BankScan (lineNode *head, lineNode *line);
+ 

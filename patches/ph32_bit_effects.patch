@@ -1,0 +1,107 @@
+mcs51: preserve register facts across reads of ACC and B bits
+
+Use the opcode table to distinguish read-only bit operands from writes.
+Only bit branches and carry destinations can preserve all tracked bytes.
+Bank transfer and protected assembly checks still run first.
+
+--- mcs51/main.c
++++ mcs51/main.c
+@@ -968,6 +968,26 @@
+   return strcmp((const char *)key, ((mcs51opcodedata *)member)->name);
+ }
+ 
++static const mcs51opcodedata *
++mcs51OpcodeLookup (const char *inst)
++{
++  return bsearch (inst, mcs51opcodeDataTable, NELEM (mcs51opcodeDataTable),
++                  sizeof (mcs51opcodedata), mcs51opcodeCompare);
++}
++
++bool
++mcs51OperandIsReadOnly (const char *line, int operand)
++{
++  char inst[sizeof mcs51opcodeDataTable[0].name];
++  size_t len = strcspn (line, " \t;");
++  if (!len || len >= sizeof inst)
++    return false;
++  memcpy (inst, line, len);
++  inst[len] = '\0';
++  const mcs51opcodedata *opdat = mcs51OpcodeLookup (inst);
++  return opdat && !strcmp (operand == 0 ? opdat->op1type : opdat->op2type, "r");
++}
++
+ static const char* skip_spaces (const char* p)
+ {
+   while (*p && isspace(*p)) p++;
+@@ -1040,9 +1060,7 @@
+   aln->regsRead = newBitVect (END_IDX);
+   aln->regsWritten = newBitVect (END_IDX);
+ 
+-  opdat = bsearch (inst, mcs51opcodeDataTable,
+-                   NELEM (mcs51opcodeDataTable),
+-                   sizeof(mcs51opcodedata), mcs51opcodeCompare);
++  opdat = mcs51OpcodeLookup (inst);
+ 
+   if (opdat)
+     {
+--- mcs51/main.h
++++ mcs51/main.h
+@@ -42,4 +42,7 @@
+ void x_setDefaultOptions (void);
+ void x_finaliseOptions (void);
+ 
++/* Query operand 0 or 1 of a line starting at its mnemonic. */
++bool mcs51OperandIsReadOnly (const char *line, int operand);
++
+ #endif
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -41,6 +41,7 @@
+ #include "SDCCglobl.h"
+ 
+ #include "common.h"
++#include "main.h"
+ #include "ralloc.h"
+ #include "gen.h"
+ #include "rtrack.h"
+@@ -1714,20 +1715,26 @@
+   bool bit = lineIsInst (&node, "setb") || lineIsInst (&node, "clr") || lineIsInst (&node, "cpl") || lineIsInst (&node, "jb") ||
+     lineIsInst (&node, "jnb") || lineIsInst (&node, "jbc");
+   char op[2][SDCC_NAME_MAX + 32];
+-  bool have[2];
++  bool have[2], readBit = false;
+   for (int n = 0; n < 2; n++) have[n] = bank_operand (lineArg (&node, n), op[n], sizeof (op[n]));
++  bool carry = have[0] && !strcmp (op[0], "c");
+   if ((lineIsInst (&node, "mov") || lineIsInst (&node, "anl") || lineIsInst (&node, "orl")) && have[0] && have[1] &&
+-      (!strcmp (op[0], "c") || !strcmp (op[1], "c") || !strcmp (op[1], "/c")))
++      (carry || !strcmp (op[1], "c") || !strcmp (op[1], "/c")))
+     bit = true;
+   for (int n = 0; n < 2; n++) {
+     const char *o = op[n];
+-    if (!have[n] || o[0] == '#' || o[0] == '@' || o[0] == '/' || !strcmp (o, "a") || !strcmp (o, "acc") || !strcmp (o, "b") || !strcmp (o, "dpl") ||
++    if (bit && n == 1 && carry && have[n] && o[0] == '/') o++;
++    if (!have[n] || o[0] == '#' || o[0] == '@' || o[0] == '/' || !strcmp (o, "a") ||
++        (!bit && (!strcmp (o, "acc") || !strcmp (o, "b"))) || !strcmp (o, "dpl") ||
+         !strcmp (o, "dph") || !strcmp (o, "psw") || !strcmp (o, "c") || !strcmp (o, "cy") || !strcmp (o, "dptr") || (o[0] == 'r' && o[1] >= '0' && o[1] <= '7' && !o[2]))
+       continue;
+     int addr = bank_address (o, bankScope, bit);
+     if (bit) {
+-      // Bits of A and B are register contents the legacy tracker does not follow.
+-      if ((addr & 0xf8) == 0xe0 || (addr & 0xf8) == 0xf0) { invalidateAll (); bankCurrent = next; return false; }
++      if ((addr & 0xf8) == 0xe0 || (addr & 0xf8) == 0xf0) {
++        // A read leaves A/B and the other tracked bytes intact. The only possible destination is untracked carry.
++        if ((!n || carry) && mcs51OperandIsReadOnly (line, n)) readBit = true;
++        else { invalidateAll (); bankCurrent = next; return false; }
++      }
+       continue;
+     }
+     // Legacy value transfer does not parse arbitrary assembler aliases of tracked SFRs.
+@@ -1749,7 +1756,7 @@
+     bankCurrent = next;
+     return false;
+   }
+-  bool result = rtrack_update (line);
++  bool result = !readBit && rtrack_update (line);
+   bankCurrent = next;
+   return result;
+ }

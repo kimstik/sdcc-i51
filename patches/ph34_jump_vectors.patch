@@ -1,0 +1,179 @@
+mcs51: propagate register banks along intact paired switch vectors
+
+Remember the actual sequence emitted by genJumpTab, including both
+address vectors. Match its text anew for each version of the line list.
+The dispatch preserves the bank and reaches the cases named by the
+low vector. A changed dispatch or vector falls back to the ordinary
+computed-jump barrier. Do not rely on reassociated iCode annotations.
+
+--- mcs51/gen.c
++++ mcs51/gen.c
+@@ -12976,6 +12976,7 @@
+         }
+       freeAsmop (cond, NULL, ic, true);
+       MOVA (l);
++      lineNode *before = genLine.lineCurr;
+       if (count <= 125)
+         {
+           emitcode ("add", "a,#(!tlabel-3-.)", labelKey2num (jtablo->key));
+@@ -13020,6 +13021,7 @@
+       emitcode ("clr", "a");
+       emitcode ("jmp", "@a+dptr");
+ 
++      lineNode *dispatch = genLine.lineCurr;
+       /* now generate jump table, LSB */
+       emitLabel (jtablo);
+       for (jtab = setFirstItem (IC_JTLABELS (ic)); jtab; jtab = setNextItem (IC_JTLABELS (ic)))
+@@ -13029,6 +13031,8 @@
+       emitLabel (jtabhi);
+       for (jtab = setFirstItem (IC_JTLABELS (ic)); jtab; jtab = setNextItem (IC_JTLABELS (ic)))
+         emitcode (".db", "!tlabel>>8", labelKey2num (jtab->key));
++      if (before && !options.nopeep)
++        mcs51RecordTable (before->next, dispatch, count);
+     }
+ }
+ 
+@@ -13879,6 +13883,7 @@
+   if (!options.nopeep && !mcs51PreserveLayout ())
+     peepHole (&genLine.lineHead);
+ 
++  mcs51FreeTables ();
+   mcs51_dropUnusedSpills (genLine.lineHead);
+ 
+   /* now do the actual printing */
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -78,7 +78,14 @@
+ typedef struct { bankAlias *item; size_t count, size; } bankEnv;
+ typedef struct { const bankAlias *item; size_t count; } bankView;
+ // The facts of one line of the list the peephole optimizer works on; text detects a line rewritten in place.
+-typedef struct { lineNode *line; const char *text, *label; int labelLen, target; unsigned in, out; size_t env; bool fall, barrier, plain; } bankFact;
++typedef struct bankTable {
++  struct bankTable *next;
++  char **text;
++  unsigned lines, jump, count;
++  int *targets;
++} bankTable;
++static bankTable *tables;
++typedef struct { lineNode *line; const char *text, *label; int labelLen, target; unsigned in, out; size_t env; bool fall, barrier, plain; bankTable *table; } bankFact;
+ 
+ static bankEnv bankAliases;                        // equates seen during code generation
+ static size_t bankEntryCount;                      // equates in scope at function entry
+@@ -447,6 +454,49 @@
+   return NULL;
+ }
+ 
++// Keep the actual paired-vector dispatch, not line pointers (peephole
++// replacements free them) or iCode annotations (which can be reassigned).
++void mcs51RecordTable (lineNode *first, lineNode *dispatch, unsigned count)
++{
++  if (!bankAsmFree || bankPswC || !count || !first || !dispatch) return;
++  unsigned lines = 0, jump = 0;
++  for (lineNode *p = first; p; p = p->next) {
++    if (!p->line || p->isInline) return;
++    if (p == dispatch) jump = lines;
++    lines++;
++  }
++  if (!jump || lines != jump + 3 + 2 * count || !lineIsInst (dispatch, "jmp")) return;
++  bankTable *t = Safe_alloc (sizeof (*t));
++  t->jump = jump; t->count = count; t->lines = lines;
++  t->targets = Safe_alloc (count * sizeof (*t->targets));
++  t->text = Safe_alloc (lines * sizeof (*t->text));
++  for (unsigned i = 0; i < lines; i++, first = first->next) t->text[i] = Safe_strdup (first->line);
++  t->next = tables; tables = t;
++}
++
++void mcs51FreeTables (void)
++{
++  while (tables) {
++    bankTable *t = tables;
++    tables = t->next;
++    for (unsigned i = 0; i < t->lines; i++) Safe_free (t->text[i]);
++    Safe_free (t->text); Safe_free (t->targets); Safe_free (t);
++  }
++}
++
++static bankTable *bank_table (lineNode *p)
++{
++  for (bankTable *t = tables; t; t = t->next) {
++    lineNode *q = p;
++    unsigned i = 0;
++    while (i < t->lines && q && q->line && !q->isInline && !q->isDebug && !q->isComment && !strcmp (q->line, t->text[i])) {
++      q = q->next; i++;
++    }
++    if (i == t->lines) return t;
++  }
++  return NULL;
++}
++
+ // Facts are computed once per list version: replaceRule, the retrack splice and push/pop removal bump peepLineGeneration.
+ static void bank_build (lineNode *head)
+ {
+@@ -461,7 +511,7 @@
+   bankCache.labelSlot = Safe_alloc (sizeof (size_t) * bankCache.slots);
+   for (size_t k = 0; k < bankEntryCount; k++) bank_env_push (&bankCache.env, bankAliases.item[k].name, bankAliases.item[k].address);
+   bool unknownLabels = false, unknownAll = false;
+-  size_t i = 0;
++  size_t i = 0, tableEnd = 0;
+   for (lineNode *p = head; p; p = p->next, i++) {
+     bankFact *f = &bankCache.fact[i];
+     f->line = p; f->text = p->line; f->target = -1; f->fall = true; f->plain = true; f->env = bankCache.env.count;
+@@ -482,6 +532,15 @@
+       bankCache.labelSlot[h] = i + 1;
+       continue;
+     }
++    // Only suppress unknown edges inside an unchanged paired dispatch.
++    if (i >= tableEnd && tables) {
++      bankTable *t = bank_table (p);
++      if (t) {
++        tableEnd = i + t->lines;
++        bankCache.fact[i + t->jump].table = t;
++      }
++    }
++    if (i < tableEnd) { f->fall = !f->table; continue; }
+     // Computed control flow and code addresses held as data can reach any local label.
+     if (*text == '.') { unknownLabels |= bank_label_ref (text, text + strlen (text)); continue; }
+     for (int n = 0; n < 3; n++) {
+@@ -504,6 +563,16 @@
+   }
+   for (i = 0; i < count; i++) {
+     bankFact *f = &bankCache.fact[i];
++    if (f->table) {
++      bankTable *t = f->table;
++      for (unsigned k = 0; k < t->count; k++) {
++        size_t n;
++        const char *name = rtrack_jump_label (t->text[t->jump + 2 + k], &n);
++        bankFact *dest = bank_label_fact (name, n);
++        t->targets[k] = dest ? dest - bankCache.fact : -1;
++        if (!dest) unknownAll = true;
++      }
++    }
+     if (f->target != -2) continue;
+     size_t len;
+     const char *s = rtrack_jump_label (f->line->line + strspn (f->line->line, " \t"), &len);
+@@ -527,9 +596,11 @@
+       if (!f->in) continue;
+       bankView v = {bankCache.env.item, f->env};
+       f->barrier = false;
+-      f->out = f->plain ? f->in : bank_transfer (f->in, f->line->line, v, &f->barrier);
+-      int edges[2] = {f->fall && i + 1 < count ? (int)i + 1 : -1, f->target};
+-      for (int e = 0; e < 2; e++) if (edges[e] >= 0) {
++      f->out = f->plain || f->table ? f->in : bank_transfer (f->in, f->line->line, v, &f->barrier);
++      int normal[2] = {f->fall && i + 1 < count ? (int)i + 1 : -1, f->target};
++      const int *edges = f->table ? f->table->targets : normal;
++      unsigned n = f->table ? f->table->count : 2;
++      for (unsigned e = 0; e < n; e++) if (edges[e] >= 0) {
+         unsigned joined = bankCache.fact[edges[e]].in | f->out;
+         if (joined != bankCache.fact[edges[e]].in) { bankCache.fact[edges[e]].in = joined; changed = true; }
+       }
+--- mcs51/rtrack.h
++++ mcs51/rtrack.h
+@@ -20,6 +20,8 @@
+ 
+ void mcs51BankBegin (const iCode *lic);
+ bool mcs51PreserveLayout (void);
++void mcs51RecordTable (lineNode *first, lineNode *dispatch, unsigned count);
++void mcs51FreeTables (void);
+ bool mcs51BankGuard (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace);
+ bool mcs51BankScan (lineNode *head, lineNode *line);
+ 
