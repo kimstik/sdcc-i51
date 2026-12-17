@@ -119,7 +119,7 @@ void main(void)
 # Run the same check when the reference and the label belong to different blocks.
 LAYOUT_SOURCE = r'''
 __xdata unsigned char x, y;
-__data __at (0x30) unsigned char result[8];
+__data __at (0x30) unsigned char result[10];
 void local(void) {
   x = 5;
   __asm__ ("sjmp\t(00001$+2)\n00001$:\n\tmov\ta,#0x07\n");
@@ -146,6 +146,13 @@ unsigned char adjust_return(void) __naked {
   __asm__ ("mov\ta,#1\n\tlcall\t00007$\n\tcpl\tc\n\tcpl\tc\n\tdec\ta\n\tnop\n\tmov\tdpl,a\n\tret\n"
            "00007$:\n\tpop\tdph\n\tpop\tdpl\n\tinc\tdptr\n\tinc\tdptr\n\tpush\tdpl\n\tpush\tdph\n\tret\n");
 }
+unsigned char read_self(void) __naked {
+  __asm__ ("cpl\tc\n\tcpl\tc\n\tclr\ta\n\tmov\tdptr,#_read_self\n\tmovc\ta,@a+dptr\n\tmov\tdpl,a\n\tret\n");
+}
+unsigned char read_join(void) __naked {
+  __asm__ ("cpl\tc\n\tcpl\tc\n\tclr\ta\n\tmov\tdptr,#_read_join\n\tjz\t00008$\n"
+           "\tmov\tdptr,#0x1234\n00008$:\n\tmovc\ta,@a+dptr\n\tmov\tdpl,a\n\tret\n");
+}
 void ordinary(void) __naked {
   __asm__ ("sjmp\t00003$\n00003$:\n\tcpl\tc\n\tcpl\tc\n\tret\n");
 }
@@ -153,7 +160,7 @@ void main(void) {
   x = y = 0; local(); result[0] = x; result[1] = y;
   x = y = 0; split(); result[2] = x; result[3] = y;
   result[4] = read_pc(); result[5] = distance(); result[6] = alias_jump();
-  result[7] = adjust_return();
+  result[7] = adjust_return(); result[8] = read_self(); result[9] = read_join();
 }
 '''
 
@@ -198,12 +205,12 @@ def main():
         print(f'{"PASS" if ok else "FAIL"} run {" ".join(options)}: {result}')
     for name, options in [('layout', []), ('layout_peep', ['--peep-asm'])]:
         iram = sim.run(compiler, out, name, LAYOUT_SOURCE, options)
-        result = [iram[0x30 + i] for i in range(8)]
+        result = [iram[0x30 + i] for i in range(10)]
         text = (out / f'{name}.asm').read_text(encoding='utf-8')
         ordinary = text.split('_ordinary:', 1)[1].split('_main:', 1)[0]
         complements = [line for line in ordinary.splitlines() if line.split(';')[0].split() == ['cpl', 'c']]
         # MOVC sees opcode B3 (CPL C); the pair is two bytes; jumpdest reaches MOV DPL,A.
-        ok = result == [5, 9, 5, 9, 0xb3, 1, 0, 0] and len(complements) == (0 if options else 2)
+        ok = result == [5, 9, 5, 9, 0xb3, 1, 0, 0, 0xb3, 0xb3] and len(complements) == (0 if options else 2)
         passed += ok
         print(f'{"PASS" if ok else "FAIL"} {name}: {result}, ordinary: {len(complements)} cpl')
     total = len(cases) + len(followed) + 4

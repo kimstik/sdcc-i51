@@ -59,7 +59,7 @@ computed-jump barrier. Do not rely on reassociated iCode annotations.
  
  static bankEnv bankAliases;                        // equates seen during code generation
  static size_t bankEntryCount;                      // equates in scope at function entry
-@@ -447,6 +454,49 @@
+@@ -472,6 +479,62 @@
    return NULL;
  }
  
@@ -74,7 +74,20 @@ computed-jump barrier. Do not rely on reassociated iCode annotations.
 +    if (p == dispatch) jump = lines;
 +    lines++;
 +  }
-+  if (!jump || lines != jump + 3 + 2 * count || !lineIsInst (dispatch, "jmp")) return;
++  if (!jump || lines != jump + 3 + 2 * count || strcmp (dispatch->line, "jmp\t@a+dptr")) return;
++  // The length check above guarantees two labels and count entries each.
++  // Reject a different layout or mismatched byte halves before using the low vector.
++  lineNode *lo = dispatch->next, *hi = lo;
++  for (unsigned i = 0; i <= count; i++) hi = hi->next;
++  if (!lo->isLabel || !hi->isLabel) return;
++  for (unsigned i = 0; i < count; i++) {
++    lo = lo->next; hi = hi->next;
++    if (strncmp (lo->line, ".db\t", 4) || strncmp (hi->line, ".db\t", 4)) return;
++    const char *name = lo->line + 4;
++    size_t n = strlen (name);
++    if (!bank_symbol (name, n) || name[n - 1] != '$' || strncmp (hi->line + 4, name, n) ||
++        strcmp (hi->line + 4 + n, ">>8")) return;
++  }
 +  bankTable *t = Safe_alloc (sizeof (*t));
 +  t->jump = jump; t->count = count; t->lines = lines;
 +  t->targets = Safe_alloc (count * sizeof (*t->targets));
@@ -109,7 +122,7 @@ computed-jump barrier. Do not rely on reassociated iCode annotations.
  // Facts are computed once per list version: replaceRule, the retrack splice and push/pop removal bump peepLineGeneration.
  static void bank_build (lineNode *head)
  {
-@@ -461,7 +511,7 @@
+@@ -486,7 +549,7 @@
    bankCache.labelSlot = Safe_alloc (sizeof (size_t) * bankCache.slots);
    for (size_t k = 0; k < bankEntryCount; k++) bank_env_push (&bankCache.env, bankAliases.item[k].name, bankAliases.item[k].address);
    bool unknownLabels = false, unknownAll = false;
@@ -118,7 +131,7 @@ computed-jump barrier. Do not rely on reassociated iCode annotations.
    for (lineNode *p = head; p; p = p->next, i++) {
      bankFact *f = &bankCache.fact[i];
      f->line = p; f->text = p->line; f->target = -1; f->fall = true; f->plain = true; f->env = bankCache.env.count;
-@@ -482,6 +532,15 @@
+@@ -507,6 +570,15 @@
        bankCache.labelSlot[h] = i + 1;
        continue;
      }
@@ -134,7 +147,7 @@ computed-jump barrier. Do not rely on reassociated iCode annotations.
      // Computed control flow and code addresses held as data can reach any local label.
      if (*text == '.') { unknownLabels |= bank_label_ref (text, text + strlen (text)); continue; }
      for (int n = 0; n < 3; n++) {
-@@ -504,6 +563,16 @@
+@@ -529,6 +601,16 @@
    }
    for (i = 0; i < count; i++) {
      bankFact *f = &bankCache.fact[i];
@@ -151,7 +164,7 @@ computed-jump barrier. Do not rely on reassociated iCode annotations.
      if (f->target != -2) continue;
      size_t len;
      const char *s = rtrack_jump_label (f->line->line + strspn (f->line->line, " \t"), &len);
-@@ -527,9 +596,11 @@
+@@ -552,9 +634,11 @@
        if (!f->in) continue;
        bankView v = {bankCache.env.item, f->env};
        f->barrier = false;

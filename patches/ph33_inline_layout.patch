@@ -9,8 +9,11 @@ plain jump labels and numeric equates. Treat PUSH as opaque because it
 can construct a return address. In sensitive functions suppress register
 substitutions, prologue and epilogue pruning and the final peephole
 pass for the function. A target may be in a different inline block.
-This does not promise a fixed encoding of C code or distances across
-functions.
+Allow offsets inside known XDATA objects. Admit MOVC only immediately
+following a numeric DPTR load with no intervening label, assuming a
+fixed-address lookup table outside the code being optimized. This does
+not protect code inspected via absolute addresses or promise a fixed
+encoding of C code or distances across functions.
 
 --- mcs51/gen.c
 +++ mcs51/gen.c
@@ -69,7 +72,7 @@ functions.
  #endif
 --- mcs51/rtrack.c
 +++ mcs51/rtrack.c
-@@ -228,6 +228,66 @@
+@@ -228,6 +228,91 @@
      }
  }
  
@@ -80,6 +83,7 @@ functions.
 +// another INLINEASM. Check the original iCode before genInline consumes it.
 +static bool layoutSensitive (const char *text)
 +{
++  bool literalDptr = false;
 +  while (*text)
 +    {
 +      const char *end = text + strcspn (text, "\n\x87");
@@ -94,10 +98,15 @@ functions.
 +      memcpy (line, text, len);
 +      line[len] = 0;
 +      text = next;
++      // Empty records (including adjacent line separators) emit no code.
++      if (!len) continue;
 +      const char *p = line, *label;
++      bool previousLiteral = literalDptr;
++      literalDptr = false;
 +      int n;
 +      if (isLabelDefinition (p, &label, &n, false))
 +        {
++          previousLiteral = false;
 +          p = label + n + 1;
 +          if (*p == ':') p++;
 +        }
@@ -115,9 +124,28 @@ functions.
 +      size_t opLen = strcspn (p, " \t");
 +      bool transfer;
 +      if (!mcs51ClassifyOpcode (p, opLen, &transfer)) return true;
++      bool movc = opLen == 4 && !STRNCASECMP (p, "movc", 4);
++      bool mov = opLen == 3 && !STRNCASECMP (p, "mov", 3);
 +      p += opLen;
++      while (isspace ((unsigned char)*p)) p++;
++      // A symbolic or inherited DPTR may point at this function's code.
++      if (movc) {
++        if (!previousLiteral || STRCASECMP (p, "a,@a+dptr")) return true;
++        continue;
++      }
 +      const char *last = strrchr (p, ',');
 +      const char *arg = transfer ? (last ? last + 1 : p) : p + strlen (p);
++      // Allow numeric literals and offsets within a known XDATA object.
++      if (!transfer && last && last[1] == '#') {
++        int off;
++        if (parseSymAddr (last + 2, name, sizeof name, &off)) {
++          literalDptr = mov && !*name && last - p == 4 && !STRNCASECMP (p, "dptr", 4);
++          const symbol *sym = *name ? directOperandSymbol (name) : NULL;
++          if (!*name || (sym && sym->etype && IS_SPEC (sym->etype) && SPEC_OCLS (sym->etype) == xdata &&
++                         !IS_FUNC (sym->type) && off >= 0 && (unsigned)off < getSize (sym->type)))
++            arg = last;
++        }
++      }
 +      for (; p < arg; p++)
 +        if (!isalnum ((unsigned char)*p) && !isspace ((unsigned char)*p) && !strchr ("_#@,/", *p) &&
 +            !(*p == '.' && isalnum ((unsigned char)p[-1]) && isdigit ((unsigned char)p[1])))
@@ -136,7 +164,7 @@ functions.
  void mcs51BankBegin (const iCode *lic)
  {
    // Local and compiler-generated objects are not necessarily in SymbolTab under their assembler names.
-@@ -235,8 +295,12 @@
+@@ -235,8 +320,12 @@
    bank_env_clear (&bankAbsolute);
    bank_env_clear (&bankData);
    bankPswC = false;
@@ -150,7 +178,7 @@ functions.
      bank_object (lic->left); bank_object (lic->right); bank_object (lic->result);
    }
    bankAsmFree = asmFree;
-@@ -1765,6 +1829,7 @@
+@@ -1765,6 +1854,7 @@
  {
    if (!line || !*line) return false;
    if (bank_equate (line, &bankAliases)) return false;
@@ -158,7 +186,7 @@ functions.
    bankScope = (bankView){bankAliases.item, bankAliases.count};
    const char *label; int len;
    if (isLabelDefinition (line, &label, &len, false)) {
-@@ -2143,7 +2208,7 @@
+@@ -2143,7 +2233,7 @@
  
    char *s;
  
@@ -167,7 +195,7 @@ functions.
      return (char *)x;
  
    /* was it a numerical literal? */
-@@ -2188,7 +2253,7 @@
+@@ -2188,7 +2278,7 @@
  int rtrackMoveALit (const char *x)
  {
  
@@ -176,7 +204,7 @@ functions.
      return 0;
  
    /* if it is a literal mov try to get it cheaper */
-@@ -2330,7 +2395,7 @@
+@@ -2330,7 +2420,7 @@
   */
  void rtrackLoadDptrWithSym (const char *x)
  {
