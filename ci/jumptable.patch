@@ -1,0 +1,549 @@
+diff --git a/src/mcs51/peep.c b/src/mcs51/peep.c
+index 226a070..dba6cf6 100644
+--- a/src/mcs51/peep.c
++++ b/src/mcs51/peep.c
+@@ -35,6 +35,7 @@ typedef enum
+   S4O_FOUNDOPCODE,
+   S4O_PUSHPOP,
+   S4O_CONDJMP,
++  S4O_INDIRECTJMP,
+   S4O_WR_OP,
+   S4O_RD_OP,
+   S4O_TERM,
+@@ -249,6 +250,208 @@ termScanAtFunc (const lineNode *pl, int rIdx)
+   return S4O_TERM;
+ }
+ 
++enum
++{
++  MAX_PC_TABLE_ENTRIES = 125, /* Maximum number emitted by genJumpTab. */
++  MAX_TABLE_SCAN_DEPTH = 32  /* Bound recursion in the extended walk. */
++};
++
++/* Length of an asxxxx temporary label, including '$'. */
++static size_t
++localLabelLength (const char *s)
++{
++  size_t n = strspn (s, "0123456789");
++  return n && s[n] == '$' ? n + 1 : 0;
++}
++
++static lineNode *
++findLocalLabel (const char *name, size_t n)
++{
++  lineNode *label = NULL;
++  for (lineNode *pl = _G.head; pl; pl = pl->next)
++    if (pl->isLabel && !strncmp (pl->line, name, n) && !strcmp (pl->line + n, ":"))
++      {
++        if (label)
++          return NULL;
++        label = pl;
++      }
++  return label;
++}
++
++static bool
++isTableScanRegister (const char *s, size_t n)
++{
++  if ((n == 1 && *s == 'a') || (n == 3 && (!strncmp (s, "dpl", n) || !strncmp (s, "dph", n))))
++    return true;
++  if (n == 3 && *s == 'a')
++    s++, n--;
++  return n == 2 && s[0] == 'r' && s[1] >= '0' && s[1] <= '7';
++}
++
++/* The extended walk must not assume that a memory operand doesn't alias
++   a bank register, or that the register bank stays the same across a call. */
++static bool
++safeTableScanLine (const lineNode *pl)
++{
++  const char *s = pl->line;
++  if (pl->isLabel)
++    {
++      size_t n = localLabelLength (s);
++      return n && !strcmp (s + n, ":");
++    }
++  if (!strcmp (s, "ret") || !strcmp (s, "jmp\t@a+dptr") ||
++      !strcmp (s, "movc\ta,@a+pc") || !strcmp (s, "clr\ta"))
++    return true;
++  if (!strncmp (s, "jc\t", 3) || !strncmp (s, "sjmp\t", 5) ||
++      !strncmp (s, "ljmp\t", 5) || !strncmp (s, "ajmp\t", 5))
++    {
++      const char *p = strchr (s, '\t') + 1;
++      size_t n = localLabelLength (p);
++      return n && !p[n];
++    }
++  if (strncmp (s, "mov\t", 4) && strncmp (s, "add\t", 4))
++    return false;
++
++  const char *p = strchr (s + 4, ',');
++  if (!p || !isTableScanRegister (s + 4, p - (s + 4)))
++    return false;
++  while (*++p == ' ')
++    ;
++  return *p == '#' || isTableScanRegister (p, strlen (p));
++}
++
++/* Extended scans validate branch syntax before resolving exact labels. */
++static lineNode *
++scanBranchTarget (const lineNode *pl, bool followTables)
++{
++  if (!followTables)
++    return findLabel (pl);
++  const char *label = strchr (pl->line, '\t') + 1;
++  return findLocalLabel (label, strlen (label));
++}
++
++/* Move to the next line that contributes to the assembled instruction stream. */
++static lineNode *
++tableScanStep (lineNode *pl, bool forward)
++{
++  do
++    pl = forward ? pl->next : pl->prev;
++  while (pl && !pl->isInline && (pl->isComment || pl->isDebug));
++  return pl;
++}
++
++/* Resolve only the paired PC-relative byte tables from genJumpTab, with
++   the zero-based register index and upper bound check from rule 132.c.
++   A stale iCode association or label reference count is not sufficient. */
++static unsigned int
++findTableTargets (lineNode *jump, lineNode **targets)
++{
++  static const char *const dispatch[] =
++    {
++      "mov\ta,", "add\ta,#(", "movc\ta,@a+pc", "mov\tdpl,a", "mov\ta,",
++      "add\ta,#(", "movc\ta,@a+pc", "mov\tdph,a", "clr\ta"
++    };
++  lineNode *op[sizeof (dispatch) / sizeof (*dispatch)];
++  lineNode *pl = jump;
++  for (unsigned int i = sizeof (op) / sizeof (*op); i--;)
++    {
++      pl = tableScanStep (pl, false);
++      if (!pl || pl->isInline || pl->isLabel ||
++          (i == 0 || i == 1 || i == 4 || i == 5 ?
++           strncmp (pl->line, dispatch[i], strlen (dispatch[i])) : strcmp (pl->line, dispatch[i])))
++        return 0;
++      op[i] = pl;
++    }
++  const char *index = op[0]->line + strlen (dispatch[0]);
++  if (strlen (index) != 2 || *index != 'r' || index[1] < '0' || index[1] > '7' ||
++      strcmp (op[0]->line, op[4]->line))
++    return 0;
++
++  /* The optional label on the fallthrough side must not bypass the guard.
++     Inspect the current lines, not the peephole label hash. */
++  pl = tableScanStep (pl, false);
++  if (pl && pl->isLabel)
++    {
++      size_t n = localLabelLength (pl->line);
++      if (!n || strcmp (pl->line + n, ":"))
++        return 0;
++      char name[SDCC_NAME_MAX + 1];
++      if (n >= sizeof (name))
++        return 0;
++      memcpy (name, pl->line, n);
++      name[n] = '\0';
++      for (lineNode *p = _G.head; p; p = p->next)
++        if (p != pl && !p->isDebug && !p->isComment && strstr (p->line, name))
++          return 0;
++      pl = tableScanStep (pl, false);
++    }
++  if (!pl || strncmp (pl->line, "jc\t", 3) || !safeTableScanLine (pl) || !scanBranchTarget (pl, true))
++    return 0;
++  pl = tableScanStep (pl, false);
++  static const char guard[] = "add\ta,#0xff - 0x";
++  if (!pl || strncmp (pl->line, guard, sizeof (guard) - 1))
++    return 0;
++  const char *limit = pl->line + sizeof (guard) - 1;
++  if (strlen (limit) != 2 || strspn (limit, "0123456789abcdefABCDEF") != 2)
++    return 0;
++  unsigned int count = strtoul (limit, NULL, 16) + 1;
++  pl = tableScanStep (pl, false);
++  if (!pl || strcmp (pl->line, op[0]->line) || count > MAX_PC_TABLE_ENTRIES)
++    return 0;
++
++  /* With this exact dispatcher the low plane starts 10 bytes after the
++     first MOVC, and the high plane starts count + 4 after the second.
++     Thus the last high slot is at most 2 * 125 + 3 bytes away. */
++  const char *base = op[1]->line + strlen (dispatch[1]);
++  size_t n = localLabelLength (base);
++  lineNode *low = tableScanStep (jump, true);
++  if (!n || strcmp (base + n, "-3-.)") || !low || findLocalLabel (base, n) != low)
++    return 0;
++  lineNode *high = low;
++  for (unsigned int slot = 0; high && slot < count; slot++)
++    high = tableScanStep (high, true);
++  base = op[5]->line + strlen (dispatch[5]);
++  n = localLabelLength (base);
++  if (!n || strcmp (base + n, "-3-.)") || !high ||
++      !(high = tableScanStep (high, true)) || findLocalLabel (base, n) != high)
++    return 0;
++
++  unsigned int distinct = 0;
++  for (unsigned int slot = 0; slot < count; slot++)
++    {
++      low = tableScanStep (low, true);
++      high = tableScanStep (high, true);
++      if (!low || !high || low->isInline || high->isInline ||
++          strncmp (low->line, ".db\t", 4) || strncmp (high->line, ".db\t", 4))
++        return 0;
++      const char *name = low->line + 4;
++      n = localLabelLength (name);
++      if (!n || name[n] || strncmp (name, high->line + 4, n) || strcmp (high->line + 4 + n, ">>8"))
++        return 0;
++
++      /* Match both planes per slot before reusing a resolved target. */
++      unsigned int i;
++      for (i = 0; i < distinct; i++)
++        if (!strncmp (targets[i]->line, name, n) && !strcmp (targets[i]->line + n, ":"))
++          break;
++      if (i == distinct)
++        {
++          if (!(targets[distinct] = findLocalLabel (name, n)))
++            return 0;
++          distinct++;
++        }
++    }
++
++  /* Refuse trailing bytes. A target into the data will encounter an
++     unsupported directive during the extended scan. */
++  lineNode *end = tableScanStep (high, true);
++  while (end && end->isLabel)
++    end = tableScanStep (end, true);
++  if (!end || !strncmp (end->line, ".db\t", 4))
++    return 0;
++  return distinct;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* scan4op - "executes" and examines the assembler opcodes,        */
+ /* follows conditional and un-conditional jumps.                   */
+@@ -289,7 +492,7 @@ termScanAtFunc (const lineNode *pl, int rIdx)
+ /*-----------------------------------------------------------------*/
+ static S4O_RET
+ scan4op (lineNode **pl, const char *pReg, const char *untilOp,
+-         lineNode **plCond)
++         lineNode **plCond, bool followTables)
+ {
+   char *p;
+   int len;
+@@ -325,6 +528,9 @@ scan4op (lineNode **pl, const char *pReg, const char *untilOp,
+       if ((*pl)->isInline)
+         return S4O_ABORT;
+ 
++      if (followTables && !safeTableScanLine (*pl))
++        return S4O_ABORT;
++
+       if ((*pl)->visited)
+         return S4O_VISITED;
+       (*pl)->visited = TRUE;
+@@ -362,7 +568,9 @@ scan4op (lineNode **pl, const char *pReg, const char *untilOp,
+               if (bitVectBitValue (port->peep.getRegsRead ((*pl)), rIdx))
+                 return S4O_RD_OP;
+               /* does opcode write to pReg? */
+-              if (bitVectBitValue (port->peep.getRegsWritten ((*pl)), rIdx))
++              /* In the extended walk, don't treat Rn and arN writes as
++                 killing the same value without knowing the active bank. */
++              if (!followTables && bitVectBitValue (port->peep.getRegsWritten ((*pl)), rIdx))
+                 return S4O_WR_OP;
+ 
+               /* we can get here, if the register name is
+@@ -382,6 +590,9 @@ scan4op (lineNode **pl, const char *pReg, const char *untilOp,
+       /* found label? */
+       if ((*pl)->isLabel)
+         {
++          if (followTables)
++            continue; /* Syntax was checked; the walk does not use reference counts. */
++
+           const char *start;
+           char label[SDCC_NAME_MAX + 1];
+           int len;
+@@ -414,7 +625,7 @@ scan4op (lineNode **pl, const char *pReg, const char *untilOp,
+               }
+             if (strncmp ("ajmp", (*pl)->line, 4) == 0)
+               {
+-                *pl = findLabel (*pl);
++                *pl = scanBranchTarget (*pl, followTables);
+                 if (!*pl)
+                   return S4O_ABORT;
+               }
+@@ -435,8 +646,7 @@ scan4op (lineNode **pl, const char *pReg, const char *untilOp,
+             break;
+           case 'j':
+             if (strncmp ("jmp", (*pl)->line, 3) == 0)
+-              /* "jmp @a+dptr": no chance to trace execution */
+-              return S4O_ABORT;
++              return !strcmp ((*pl)->line, "jmp\t@a+dptr") ? S4O_INDIRECTJMP : S4O_ABORT;
+             if (strncmp ("jc",  (*pl)->line, 2) == 0 ||
+                 strncmp ("jnc", (*pl)->line, 3) == 0 ||
+                 strncmp ("jz",  (*pl)->line, 2) == 0 ||
+@@ -464,7 +674,7 @@ scan4op (lineNode **pl, const char *pReg, const char *untilOp,
+                 if (isdigit(p[-1]) && *p == '$') /* at least one digit */
+                   {
+                     /* this is a temp label for a pcall */
+-                    *pl = findLabel (*pl);
++                    *pl = scanBranchTarget (*pl, followTables);
+                     if (!*pl)
+                       return S4O_ABORT;
+                     break;
+@@ -489,7 +699,7 @@ scan4op (lineNode **pl, const char *pReg, const char *untilOp,
+               }
+             if (strncmp ("ljmp", (*pl)->line, 4) == 0)
+               {
+-                *pl = findLabel (*pl);
++                *pl = scanBranchTarget (*pl, followTables);
+                 if (!*pl)
+                   return S4O_ABORT;
+               }
+@@ -508,6 +718,8 @@ scan4op (lineNode **pl, const char *pReg, const char *untilOp,
+                 /* pcall uses 'ret' */
+                 if (isFunc (*pl))
+                   {
++                    if (followTables)
++                      return S4O_ABORT;
+                     /* for comments see 'lcall' */
+                     ret = termScanAtFunc (*pl, rIdx);
+                     if (ret != S4O_CONTINUE)
+@@ -530,7 +742,7 @@ scan4op (lineNode **pl, const char *pReg, const char *untilOp,
+           case 's':
+             if (strncmp ("sjmp", (*pl)->line, 4) == 0)
+               {
+-                *pl = findLabel (*pl);
++                *pl = scanBranchTarget (*pl, followTables);
+                 if (!*pl)
+                   return S4O_ABORT;
+               }
+@@ -541,7 +753,7 @@ scan4op (lineNode **pl, const char *pReg, const char *untilOp,
+ 
+       if (isConditionalJump)
+         {
+-          *plCond = findLabel (*pl);
++          *plCond = scanBranchTarget (*pl, followTables);
+           if (!*plCond)
+             return S4O_ABORT;
+           return S4O_CONDJMP;
+@@ -565,7 +777,7 @@ doPushScan (lineNode **pl, const char *pReg, const char *instr)
+ 
+   for (;; *pl = (*pl)->next)
+     {
+-      switch (scan4op (pl, pReg, instr, &plConditional))
++      switch (scan4op (pl, pReg, instr, &plConditional, false))
+         {
+           case S4O_FOUNDOPCODE:
+             /* this is what we're looking for */
+@@ -604,41 +816,63 @@ doPushScan (lineNode **pl, const char *pReg, const char *instr)
+     }
+ }
+ 
++static S4O_RET doTermScan (lineNode *pl, const char *pReg, bool followTables, unsigned int depth);
++
++static S4O_RET
++doTableScan (lineNode *jump, const char *pReg, unsigned int depth)
++{
++  lineNode *targets[MAX_PC_TABLE_ENTRIES];
++  unsigned int count = findTableTargets (jump, targets);
++  if (!count)
++    return S4O_ABORT;
++  for (unsigned int i = 0; i < count; i++)
++    {
++      S4O_RET result = doTermScan (targets[i], pReg, true, depth + 1);
++      if (result != S4O_TERM)
++        return result;
++    }
++  return S4O_TERM;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* doTermScan - scan through area 2. This small wrapper handles:   */
+ /* - action required on different return values                    */
+ /* - recursion in case of conditional branches                     */
+ /*-----------------------------------------------------------------*/
+-static bool
+-doTermScan (lineNode **pl, const char *pReg)
++static S4O_RET
++doTermScan (lineNode *pl, const char *pReg, bool followTables, unsigned int depth)
+ {
+   lineNode *plConditional;
+ 
+-  for (;; *pl = (*pl)->next)
++  if (followTables && depth >= MAX_TABLE_SCAN_DEPTH)
++    return S4O_ABORT;
++
++  for (;; pl = pl->next)
+     {
+-      switch (scan4op (pl, pReg, NULL, &plConditional))
++      switch (scan4op (&pl, pReg, NULL, &plConditional, followTables))
+         {
+           case S4O_TERM:
+           case S4O_VISITED:
+           case S4O_WR_OP:
+             /* all these are terminating conditions */
+-            return TRUE;
++            return S4O_TERM;
+           case S4O_PUSHPOP:
+             /* don't care, go on */
+             continue;
+           case S4O_CONDJMP:
+             /* two possible destinations: recurse */
+               {
+-                lineNode *pl2 = plConditional;
+-
+-                if (!doTermScan (&pl2, pReg))
+-                  return FALSE;
++                S4O_RET result = doTermScan (plConditional, pReg, followTables, depth + 1);
++                if (result != S4O_TERM)
++                  return result;
+               }
+             continue;
++          case S4O_INDIRECTJMP:
++            return followTables ? doTableScan (pl, pReg, depth) : S4O_INDIRECTJMP;
+           case S4O_RD_OP:
+           default:
+             /* no go */
+-            return FALSE;
++            return S4O_ABORT;
+         }
+     }
+ }
+@@ -691,7 +925,7 @@ removeDeadPopPush (const char *pReg, lineNode *currPl, lineNode *head)
+ 
+   /* area 2 */
+   pl = pushPl->next;
+-  if (!doTermScan (&pl, pReg))
++  if (doTermScan (pl, pReg, false, 0) != S4O_TERM)
+     return FALSE;
+   if (!checkLabelRef())
+     return FALSE;
+@@ -787,8 +1021,6 @@ removeDeadPushPop (const char *pReg, lineNode *currPl, lineNode *head)
+ static bool
+ removeDeadMove (const char *pReg, lineNode *currPl)
+ {
+-  lineNode *pl;
+-
+   /* "mov r0,a" can be removed, if these criteria are met
+      (r0 is just an example here, r0...r7 and bits[n] are possible):
+ 
+@@ -805,11 +1037,22 @@ removeDeadMove (const char *pReg, lineNode *currPl)
+ 
+   dbglog_deadmove (printf ("removeDeadMove %s\n", pReg));
+ 
+-  pl = currPl->next;
+-  if (!doTermScan (&pl, pReg))
+-    return FALSE;
++  S4O_RET result = doTermScan (currPl->next, pReg, false, 0);
++  if (result == S4O_TERM)
++    return true;
+ 
+-  return TRUE;
++  /* Preserve the original analysis for all other instructions and operands.
++     Retry only a bank register query stopped by a computed jump. */
++  if (result != S4O_INDIRECTJMP || options.peep_file || options.asmpeep ||
++      mcs51_regname_to_idx (pReg) > R0_IDX || !currFunc || !currFunc->type ||
++      FUNC_ISNAKED (currFunc->type) || IFFUNC_ISISR (currFunc->type) || FUNC_REGBANK (currFunc->type))
++    return false;
++  for (lineNode *p = _G.head; p; p = p->next)
++    if (p->isInline)
++      return false;
++
++  unvisitLines (_G.head);
++  return doTermScan (currPl->next, pReg, true, 0) == S4O_TERM;
+ }
+ 
+ /*-----------------------------------------------------------------*/
+diff --git a/support/regression/tests/mcs51-switch-liveness.c b/support/regression/tests/mcs51-switch-liveness.c
+new file mode 100644
+index 0000000..e4b856c
+--- /dev/null
++++ b/support/regression/tests/mcs51-switch-liveness.c
+@@ -0,0 +1,90 @@
++/** Check that switch dispatch preserves a register read by any successor.
++ */
++
++#include <testfwk.h>
++
++#ifdef __SDCC_mcs51
++static volatile unsigned int input;
++
++static unsigned int
++sample (void)
++{
++  return input;
++}
++
++#define VECTOR(first, last, fallback) \
++  switch ((unsigned char)n) \
++    { \
++    case 0: return first; \
++    case 1: return 7; \
++    case 2: return 90; \
++    case 3: \
++    case 4: return 53; \
++    case 5: return 35; \
++    case 6: return 11; \
++    case 7: return last; \
++    default: return fallback; \
++    }
++
++#define HIGH ((unsigned char)(n >> 8))
++
++static unsigned char
++vectorDead (void)
++{
++  unsigned int n = sample ();
++  VECTOR (31, 81, 0)
++}
++
++static unsigned char
++vectorFirst (void)
++{
++  unsigned int n = sample ();
++  VECTOR (HIGH, 81, 0)
++}
++
++static unsigned char
++vectorLast (void)
++{
++  unsigned int n = sample ();
++  VECTOR (31, HIGH, 0)
++}
++
++static unsigned char
++vectorDefault (void)
++{
++  unsigned int n = sample ();
++  VECTOR (31, 81, HIGH)
++}
++
++static unsigned char
++vectorTaken (void)
++{
++  unsigned int n = sample ();
++  if ((unsigned char)n <= 1)
++    return 99;
++  VECTOR (31, 81, 0)
++}
++#endif
++
++void
++testSwitchLiveness (void)
++{
++#ifdef __SDCC_mcs51
++  static const unsigned char values[] = {31, 7, 90, 53, 53, 35, 11, 81, 0};
++  for (unsigned char i = 0; i < sizeof (values); i++)
++    {
++      input = 0x1200 + i;
++      ASSERT (vectorDead () == values[i]);
++      ASSERT (vectorFirst () == (i == 0 ? 0x12 : values[i]));
++      ASSERT (vectorLast () == (i == 7 ? 0x12 : values[i]));
++      ASSERT (vectorDefault () == (i == 8 ? 0x12 : values[i]));
++      ASSERT (vectorTaken () == (i <= 1 ? 99 : values[i]));
++    }
++  input = 0x3400;
++  ASSERT (vectorFirst () == 0x34);
++  input = 0x5607;
++  ASSERT (vectorLast () == 0x56);
++  input = 0x78ff;
++  ASSERT (vectorDefault () == 0x78);
++#endif
++}

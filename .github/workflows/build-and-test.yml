@@ -1,690 +1,182 @@
-name: Build SDCC and run MCS51 tests
+name: Upstream MCS51 jump-table comparison
 
 on:
-  push:
-  pull_request:
   workflow_dispatch:
-    inputs:
-      full_test:
-        description: 'Run full test-mcs51 (all memory models)'
-        type: boolean
-        default: false
-      flags_only:
-        description: 'Run only patched native AC/OV diagnostics'
-        type: boolean
-        default: false
-      snapshot_only:
-        description: 'Build and verify the patched Windows snapshot only'
-        type: boolean
-        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
 
 env:
-  SDCC_REVISION: '17514'
+  SDCC_REVISION: '17573'
+  PATCH_SHA256: '1389caeeb764be5c01adc90d3f92e1b1103fb12c84f13831887f1f187de95b32'
+  SDCC_SVN_URL: https://svn.code.sf.net/p/sdcc/code/trunk/sdcc
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    outputs:
-      svn-rev: ${{ steps.svn-rev.outputs.rev }}
-      sha-short: ${{ steps.sha-short.outputs.sha }}
-      timestamp: ${{ steps.timestamp.outputs.ts }}
-
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
-
-      - name: Short SHA and timestamp
-        id: sha-short
-        run: |
-          echo "sha=$(echo ${{ github.sha }} | cut -c1-7)" >> "$GITHUB_OUTPUT"
-      - id: timestamp
-        run: echo "ts=$(date -u +'%Y%m%d_%H%M%S')" >> "$GITHUB_OUTPUT"
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential bison flex libboost-graph-dev python3 m4 autoconf automake autoconf-archive subversion texinfo
-
-      - name: Get SDCC SVN revision
-        id: svn-rev
-        run: |
-          REV=$(svn info -r "$SDCC_REVISION" --show-item revision https://svn.code.sf.net/p/sdcc/code/trunk/sdcc)
-          echo "rev=$REV" >> "$GITHUB_OUTPUT"
-          echo "SDCC SVN revision: $REV"
-
-      - name: Cache SDCC build tree
-        uses: actions/cache@v5
         with:
-          path: sdcc
-          key: sdcc-configure-v2-${{ steps.svn-rev.outputs.rev }}
-
-      - name: Get or update SDCC source
+          persist-credentials: false
+      - name: Require the single upstream patch
         run: |
-          if [ -d sdcc/.svn ]; then
-            svn update sdcc -r ${{ steps.svn-rev.outputs.rev }}
-          else
-            rm -rf sdcc
-            svn checkout -r ${{ steps.svn-rev.outputs.rev }} \
-              https://svn.code.sf.net/p/sdcc/code/trunk/sdcc sdcc
+          if [[ ! -s ci/jumptable.patch || -L ci/jumptable.patch ]]; then
+            echo 'Expected ci/jumptable.patch: nonempty unified diff with -p1 paths from the SDCC root.' >&2
+            exit 1
           fi
-
-      - name: Build SDCC
-        run: |
-          cd sdcc
-          aclocal
-          autoconf
-          [ -f Makefile ] || ./configure --disable-pic14-port --disable-pic16-port --disable-doc
-          make -j$(nproc)
-
-  test:
-    if: ${{ !inputs.snapshot_only }}
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: ${{ inputs.flags_only && fromJSON('["patched"]') || fromJSON('["baseline", "patched", "new_peep"]') }}
-        suite: ${{ !inputs.flags_only && github.event.inputs.full_test == 'true' && fromJSON('["small", "full"]') || fromJSON('["small"]') }}
-
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Install dependencies
+          printf '%s  ci/jumptable.patch\n' "$PATCH_SHA256" | sha256sum -c -
+      - name: Install upstream build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bison flex libboost-graph-dev python3 m4 autoconf subversion texinfo
-
-      - name: Restore SDCC build cache
-        uses: actions/cache/restore@v5
-        with:
-          path: sdcc
-          key: sdcc-configure-v2-${{ needs.build.outputs.svn-rev }}
-          fail-on-cache-miss: true
-
-      - name: Prepare test tree
-        run: cp -a sdcc sdcc-test
-
-      - name: Apply patches
-        if: matrix.variant != 'baseline'
+          sudo apt-get install -y build-essential bison flex libboost-graph-dev libncurses-dev m4 autoconf automake autoconf-archive subversion texinfo
+      - name: Export upstream and apply the single patch
         run: |
-          applied=0
-          for p in patches/*.patch; do
-            [ -f "$p" ] || continue
-            case "$(basename "$p")" in *sdccman*) echo "skip doc patch (not built here): $p"; continue;; esac
-            echo "Applying $p"
-            patch -d sdcc-test/src -p0 < "$p"
-            applied=$((applied + 1))
-          done
-          echo "Applied $applied patch(es)"
-
-      - name: Append new peephole rules
-        if: matrix.variant == 'new_peep'
-        run: cat peep_mcs51.def >> sdcc-test/src/mcs51/peeph.def
-
-      - name: Rebuild patched files
-        if: matrix.variant != 'baseline'
-        run: make -C sdcc-test -j$(nproc)
-
-      - name: Run MCS51 regression tests
-        if: ${{ !inputs.flags_only }}
+          mkdir -p "$RUNNER_TEMP/build-logs"
+          svn export --ignore-externals --non-interactive -r "$SDCC_REVISION" \
+            "$SDCC_SVN_URL@$SDCC_REVISION" "$RUNNER_TEMP/baseline"
+          cp -a "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/patched"
+          patch --directory="$RUNNER_TEMP/patched" --strip=1 --fuzz=0 --batch --forward \
+            < ci/jumptable.patch | tee "$RUNNER_TEMP/build-logs/patch.log"
+          sha256sum ci/jumptable.patch > "$RUNNER_TEMP/build-logs/patch.sha256"
+      - name: Build and install both variants separately
         run: |
-          export PATH="$PWD/sdcc-test/bin:$PATH"
-          SDCC="$PWD/sdcc-test/src/sdcc"
-          "$SDCC" --version
-          sha256sum "$SDCC"
-          make -C sdcc-test/support/regression SDCC="$SDCC" test-mcs51${{ matrix.suite == 'small' && '-small' || '' }}
-          for summary in sdcc-test/support/regression/results/mcs51*.sum; do
-            test -s "$summary"
-            cat "$summary"
-            grep -Eq '^Summary for .*: +0 failures, +[1-9][0-9]* tests,' "$summary"
+          mkdir -p "$RUNNER_TEMP/toolchains"
+          printf 'SVN r%s %s\n' "$SDCC_REVISION" "$SDCC_SVN_URL" > "$RUNNER_TEMP/build-logs/upstream.txt"
+          for variant in baseline patched; do
+            (
+              cd "$RUNNER_TEMP/$variant"
+              ./configure --prefix=/opt/sdcc --disable-pic14-port --disable-pic16-port --disable-doc
+              make -j2
+              make DESTDIR="$RUNNER_TEMP/$variant-install" install
+              bin="$RUNNER_TEMP/$variant-install/opt/sdcc/bin"
+              for tool in sdcc sdcpp sdas8051 sdld sdar ucsim_51; do test -x "$bin/$tool"; done
+              test -s "$bin/../share/sdcc/lib/mcs51-small/mcs51.lib"
+              "$bin/sdcc" --version
+              sha256sum "$bin/sdcc"
+              tar -C "$bin/.." -czf "$RUNNER_TEMP/toolchains/$variant.tar.gz" .
+            ) 2>&1 | tee "$RUNNER_TEMP/build-logs/$variant.log"
           done
-
-      - name: Preserve regression summaries
-        if: always() && !inputs.flags_only
+      - name: Verify jump-table dispatch
+        run: |
+          python3 -I ci/check-dispatch.py \
+            "$RUNNER_TEMP/baseline-install/opt/sdcc/bin/sdcc" \
+            "$RUNNER_TEMP/patched-install/opt/sdcc/bin/sdcc"
+      - name: Upload upstream toolchains
         uses: actions/upload-artifact@v7
         with:
-          name: regression-${{ matrix.variant }}-${{ matrix.suite }}-${{ github.run_id }}
-          path: sdcc-test/support/regression/results/*.sum
-
-      - name: Check AC/OV liveness
-        if: matrix.variant != 'baseline' && matrix.suite == 'small'
-        run: |
-          export PATH="$PWD/sdcc-test/bin:$PATH"
-          sdcc-test/src/sdcc --version
-          sha256sum sdcc-test/src/sdcc
-          python3 tb/flags.py sdcc-test/src/sdcc tb/tmp/flags
-          python3 tb/isr.py sdcc-test/src/sdcc tb/tmp/flags/isr
-          python3 tb/cast.py sdcc-test/src/sdcc tb/tmp/flags/cast
-          sdas8051 -plosgff tb/tmp/flags/cast/cast.asm
-          python3 tb/shift.py sdcc-test/src/sdcc tb/tmp/flags/shift
-          sdas8051 -plosgff tb/tmp/flags/shift/default.asm
-          sdas8051 -plosgff tb/tmp/flags/shift/no-middle-prop.asm
-          python3 tb/retrack.py sdcc-test/src/sdcc tb/tmp/flags/retrack
-          sdas8051 -plosgff tb/tmp/flags/retrack/retrack.asm
-          python3 tb/rtrack.py sdcc-test/src/sdcc tb/tmp/flags/rtrack
-          s51=sdcc-test/sim/ucsim/src/sims/s51.src/ucsim_51; "$s51" -v
-          python3 tb/bank.py sdcc-test/src/sdcc "$(command -v sdas8051)" "$(command -v sdld)" "$s51" tb/tmp/flags/bank
-          python3 tb/inline.py sdcc-test/src/sdcc tb/tmp/flags/inline
-          python3 tb/bit_effects.py sdcc-test/src/sdcc tb/tmp/flags/bit_effects
-          python3 tb/jumptable.py sdcc-test/src/sdcc tb/tmp/flags/jumptable
-          python3 tb/opt.py sdcc-test/src/sdcc tb/tmp/flags/opt ${{ matrix.variant }}
-          python3 tb/helpers.py sdcc-test/src/sdcc sdcc-test/device/lib sdcc-test/device/include tb/tmp/flags/helpers
-          sdcc-test/src/sdcc -mmcs51 --model-huge -S -o tb/tmp/flags/labels.asm tb/labels.c
-          sdas8051 -plosgff tb/tmp/flags/labels.asm
-
-      - name: Preserve flag diagnostics
-        if: always() && matrix.variant != 'baseline' && matrix.suite == 'small'
+          name: upstream-toolchains
+          path: ${{ runner.temp }}/toolchains/*.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+      - name: Upload build and dispatch diagnostics
+        if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: flags-${{ matrix.variant }}-${{ github.run_id }}
-          path: tb/tmp/flags/
+          name: upstream-build-diagnostics
+          path: |
+            ${{ runner.temp }}/build-logs/
+            ${{ runner.temp }}/dispatch/
+          if-no-files-found: warn
 
-      - name: Run testbench
-        if: matrix.variant == 'new_peep' && matrix.suite == 'small'
-        run: |
-          mkdir -p tb/tmp
-          export PATH="$PWD/sdcc-test/bin:$PATH"
-          sdcc-test/src/sdcc -mmcs51 --peep-asm --fverbose-asm -I sdcc-test/device/include -S -o tb/tmp/tests.asm tb/tests.c
-          bash tb/check.sh tb/tmp/tests.asm
-          sdas8051 -plosgff tb/tmp/tests.asm
-          sdcc-test/src/sdcc -mmcs51 --peep-asm --fverbose-asm --peep-file peep_mcs51_obsolete.def -I sdcc-test/device/include -S -o tb/tmp/tests-obsolete.asm tb/tests.c
-          bash tb/check.sh tb/tmp/tests-obsolete.asm --obsolete
-          sdas8051 -plosgff tb/tmp/tests-obsolete.asm
-
-  cross-win64:
-    if: ${{ !inputs.flags_only }}
+  regression:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ inputs.snapshot_only && fromJSON('["patched"]') || fromJSON('["baseline", "patched"]') }}
-
+        variant: [baseline, patched]
+    env:
+      VARIANT: ${{ matrix.variant }}
     steps:
       - uses: actions/checkout@v6
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential bison flex libboost-graph-dev python3 m4 autoconf subversion texinfo gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix libz-mingw-w64-dev
-
-      - name: Restore SDCC build cache
-        uses: actions/cache/restore@v5
         with:
-          path: sdcc
-          key: sdcc-configure-v2-${{ needs.build.outputs.svn-rev }}
-          fail-on-cache-miss: true
-
-      - name: Cache extra headers
-        id: cache-headers
-        uses: actions/cache@v5
-        with:
-          path: extra-include
-          key: extra-include-boost1.89.0-gala
-
-      - name: Install Boost and gala headers
-        if: steps.cache-headers.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p extra-include
-          cd extra-include
-          wget -q "https://github.com/boostorg/boost/releases/download/boost-1.89.0/boost-1.89.0-b2-nodocs.7z"
-          7z x boost-1.89.0-b2-nodocs.7z
-          mv boost-1.89.0/boost .
-          git clone --depth 1 https://github.com/freetdi/gala.git
-          rm -rf boost-1.89.0 boost-1.89.0-b2-nodocs.7z
-
-      - name: Prepare cross-compile tree
-        run: |
-          svn export sdcc sdcc-cross
-          cp sdcc/configure sdcc/aclocal.m4 sdcc-cross/
-
-      - name: Apply patches
-        if: matrix.variant == 'patched'
-        run: |
-          for p in patches/*.patch; do
-            [ -f "$p" ] || continue
-            case "$(basename "$p")" in *sdccman*) echo "skip doc patch (not built here): $p"; continue;; esac
-            echo "Applying $p"
-            patch -d sdcc-cross/src -p0 < "$p"
-          done
-
-      - name: Cross-compile for Windows x64
-        run: |
-          cd sdcc-cross
-          export CROSSCOMPILING=1
-          export CC_FOR_BUILD=gcc
-          export CXX_FOR_BUILD=g++
-          export HOST=x86_64-w64-mingw32
-          export CC=x86_64-w64-mingw32-gcc-posix
-          export CXX=x86_64-w64-mingw32-g++-posix
-          EXTRA="-I $(realpath ../extra-include)"
-          export TARGETCFLAGS="-s -O2 $EXTRA --static"
-          export TARGETCXXFLAGS="-s -O2 $EXTRA --static -std=c++20"
-          export TARGETLDFLAGS="-s -static -static-libgcc -static-libstdc++"
-          ./configure \
-            --build="$(gcc -dumpmachine)" \
-            --host=$HOST \
-            --prefix=/sdcc \
-            --datarootdir=/sdcc \
-            'docdir=${datarootdir}/doc' \
-            include_dir_suffix=include \
-            non_free_include_dir_suffix=non-free/include \
-            lib_dir_suffix=lib \
-            non_free_lib_dir_suffix=non-free/lib \
-            sdccconf_h_dir_separator=\\\\ \
-            --disable-device-lib \
-            --disable-pic14-port \
-            --disable-pic16-port \
-            --disable-doc \
-            CFLAGS="$TARGETCFLAGS" \
-            CXXFLAGS="$TARGETCXXFLAGS" \
-            LDFLAGS="$TARGETLDFLAGS"
-          make -j$(nproc)
-          rm src/sdcc.exe
-          make -C src LDFLAGS="$TARGETLDFLAGS -Wl,--stack,67108864"
-
-      - name: Preserve cross-build diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: cross-diagnostics-${{ matrix.variant }}-${{ github.run_id }}
-          path: |
-            sdcc-cross/**/config.log
-            sdcc-cross/**/config.h
-          retention-days: 7
-
-      - name: Collect artifacts
-        run: |
-          make -C sdcc-cross DESTDIR="$PWD/cross-stage" install
-          make -C sdcc DESTDIR="$PWD/native-stage" install
-          cp -a native-stage/usr/local/share/sdcc/. cross-stage/sdcc/
-          mv cross-stage/sdcc dist
-          mkdir -p dist/peep
-          cp peep_mcs51.def dist/peep/
-          cp sdcc/COPYING sdcc/LICENSE dist/
-          {
-            echo 'SDCC, refined for MCS51'
-            echo "upstream-version=$(cat sdcc/.version)"
-            echo 'upstream-svn-revision=${{ needs.build.outputs.svn-rev }}'
-            echo 'upstream-source=https://svn.code.sf.net/p/sdcc/code/!svn/bc/${{ needs.build.outputs.svn-rev }}/trunk/sdcc/'
-            echo 'patch-commit=${{ github.sha }}'
-            echo 'patch-source=${{ github.server_url }}/${{ github.repository }}/tree/${{ github.sha }}'
-            echo 'variant=${{ matrix.variant }}'
-            echo 'target=x86_64-w64-mingw32'
-            echo 'build-utc=${{ needs.build.outputs.timestamp }}'
-            echo 'ci=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
-            echo 'device-libraries=native baseline build of the same SVN revision'
-            echo 'extra-peephole-rules=optional: --peep-file peep/peep_mcs51.def'
-            echo 'configure-options:'
-            (cd sdcc-cross && ./config.status --config)
-          } > dist/build-info.txt
-          for tool in sdcc sdcpp sdas8051 sdld; do
-            echo "Checking dist/bin/$tool.exe"
-            test -f "dist/bin/$tool.exe"
-          done
-          echo 'Checking dist/include/stdint.h'
-          test -f dist/include/stdint.h
-          for model in small medium large huge; do
-            echo "Checking dist/lib/mcs51-$model"
-            test -d "dist/lib/mcs51-$model"
-          done
-
-      - name: Upload Windows x64 binaries
-        uses: actions/upload-artifact@v7
-        with:
-          name: sdcc-w64-r${{ needs.build.outputs.svn-rev }}-${{ needs.build.outputs.timestamp }}-${{ needs.build.outputs.sha-short }}-${{ matrix.variant }}
-          path: dist/
-          retention-days: 7
-          if-no-files-found: error
-
-  snapshot-win64:
-    needs: [build, cross-win64]
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v6
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: sdcc-w64-r${{ needs.build.outputs.svn-rev }}-${{ needs.build.outputs.timestamp }}-${{ needs.build.outputs.sha-short }}-patched
-          path: snapshot
-      - name: Verify standalone toolchain
-        shell: pwsh
+          name: upstream-toolchains
+          path: ${{ runner.temp }}/toolchains
+      - name: Run official test-mcs51-small with the selected toolchain
         run: |
-          $bin = (Resolve-Path snapshot/bin).Path
-          foreach ($tool in 'sdcc.exe', 'sdcpp.exe', 'sdas8051.exe', 'sdld.exe') {
-            if (!(Test-Path "$bin/$tool")) { throw "Missing tool: $tool" }
-          }
-          $env:PATH = "$bin;$env:SystemRoot/System32;$env:SystemRoot"
-          foreach ($variable in 'SDCC_HOME', 'SDCC_INCLUDE', 'SDCC_LIB') {
-            Remove-Item "Env:$variable" -ErrorAction SilentlyContinue
-          }
-          & "$bin/sdcc.exe" --version
-          if ($LASTEXITCODE) { throw 'Compiler failed' }
-          New-Item -ItemType Directory -Force smoke | Out-Null
-          foreach ($model in 'small', 'medium', 'large', 'huge') {
-            & "$bin/sdcc.exe" -mmcs51 "--model-$model" -o "smoke/$model.ihx" tb/snapshot.c
-            if ($LASTEXITCODE -or !(Test-Path "smoke/$model.ihx")) { throw "Compile/link failed: $model" }
-          }
-      - name: Package snapshot
-        shell: pwsh
-        run: |
-          $date = '${{ needs.build.outputs.timestamp }}'.Substring(0, 8)
-          $name = "sdcc-i51-snapshot-x86_64-w64-mingw32-$date-${{ needs.build.outputs.svn-rev }}-g${{ needs.build.outputs.sha-short }}"
-          New-Item -ItemType Directory -Force package | Out-Null
-          Compress-Archive -Path snapshot/* -DestinationPath "package/$name.zip"
-          $hash = (Get-FileHash "package/$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $name.zip" | Set-Content -Encoding ascii "package/$name.zip.sha256"
-          "SNAPSHOT_NAME=$name" >> $env:GITHUB_ENV
-      - uses: actions/upload-artifact@v7
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex libboost-graph-dev libncurses-dev m4 subversion
+          mkdir "$RUNNER_TEMP/installed"
+          tar -C "$RUNNER_TEMP/installed" -xzf "$RUNNER_TEMP/toolchains/$VARIANT.tar.gz"
+          svn export --ignore-externals --non-interactive -r "$SDCC_REVISION" \
+            "$SDCC_SVN_URL@$SDCC_REVISION" "$RUNNER_TEMP/sdcc"
+          printf '%s  ci/jumptable.patch\n' "$PATCH_SHA256" | sha256sum -c -
+          if [[ $VARIANT == patched ]]; then
+            patch --directory="$RUNNER_TEMP/sdcc" --strip=1 --fuzz=0 --batch --forward < ci/jumptable.patch
+          else
+            # Add only the new regression test, never the optimizer change, to the baseline suite.
+            git -C "$RUNNER_TEMP/sdcc" apply --include=support/regression/tests/mcs51-switch-liveness.c < ci/jumptable.patch
+          fi
+          cd "$RUNNER_TEMP/sdcc"
+          ./configure --no-recursion --disable-pic14-port --disable-pic16-port --disable-doc
+          installed="$RUNNER_TEMP/installed"
+          export PATH="$installed/bin:$PATH" SDCC_HOME="$installed"
+          make -C support/regression -j2 test-mcs51-small SDCC="$installed/bin/sdcc" \
+            EMU="$installed/bin/ucsim_51" LIBDIR="$installed/share/sdcc/lib/mcs51-small" \
+            2>&1 | tee "$RUNNER_TEMP/regression.log"
+          # Upstream make can exit zero even if tests fail. Check the fresh summary.
+          summary=support/regression/results/mcs51-small.sum
+          test -s "$summary"
+          grep -Eq "^Summary for 'mcs51-small'[[:space:]]*:[[:space:]]+0 failures,[[:space:]]+[1-9][0-9]* tests,[[:space:]]+[1-9][0-9]* test cases," "$summary"
+          liveness=support/regression/results/mcs51-small/tst_mcs51-switch-liveness.out
+          # Nine inputs with five assertions each, plus three different high bytes.
+          if ! grep -Eq '^--- Summary:[[:space:]]*0/48/1:' "$liveness"; then
+            echo "Missing or non-passing liveness test result: $liveness" >&2
+            exit 1
+          fi
+      - name: Upload upstream regression results
+        if: always()
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.SNAPSHOT_NAME }}
-          path: package/
-          retention-days: 30
-          compression-level: 0
-          if-no-files-found: error
+          name: upstream-regression-${{ matrix.variant }}
+          path: |
+            ${{ runner.temp }}/regression.log
+            ${{ runner.temp }}/sdcc/support/regression/results/mcs51-small.sum
+            ${{ runner.temp }}/sdcc/support/regression/results/mcs51-small/**/*.out
+          if-no-files-found: warn
 
   boil:
-    if: ${{ !inputs.flags_only && !inputs.snapshot_only }}
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        variant: [baseline, patched, new_peep]
         project: [ch55xduino, ch554_sdcc, contiki, ch55x_jtag, sigrok_fx2lafw, ch552_daplink,
                   ch552_usb_knob, ch552_usb_oled, hml_stc89, hml_8051, hml_stc12, stc_solder_iron,
                   stc_diyclock, fwlib_stc8, 8051_examples, hd44780, usb_blaster_ch552]
-
+    env:
+      PROJECT: ${{ matrix.project }}
     steps:
       - uses: actions/checkout@v6
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential bison flex libboost-graph-dev python3 python-is-python3 m4 autoconf automake libtool subversion texinfo
-
-      - name: Restore SDCC build cache
-        uses: actions/cache/restore@v5
         with:
-          path: sdcc
-          key: sdcc-configure-v2-${{ needs.build.outputs.svn-rev }}
-          fail-on-cache-miss: true
-
-      - name: Prepare build tree
-        run: cp -a sdcc sdcc-build
-
-      - name: Apply patches
-        if: matrix.variant != 'baseline'
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: upstream-toolchains
+          path: ${{ runner.temp }}/toolchains
+      - name: Prepare network-free public build sandbox
         run: |
-          for p in patches/*.patch; do
-            [ -f "$p" ] || continue
-            case "$(basename "$p")" in *sdccman*) continue;; esac
-            patch -d sdcc-build/src -p0 < "$p"
-          done
-
-      - name: Append new peephole rules
-        if: matrix.variant == 'new_peep'
-        run: cat peep_mcs51.def >> sdcc-build/src/mcs51/peeph.def
-
-      - name: Rebuild patched SDCC
-        if: matrix.variant != 'baseline'
-        run: make -C sdcc-build -j$(nproc)
-
-      - name: Install SDCC
-        run: sudo make -C sdcc-build install || true
-
-      - name: Wrap SDCC for verbose peephole output
-        run: |
-          SDCC_BIN=$(command -v sdcc)
-          sudo mv "$SDCC_BIN" "${SDCC_BIN}.real"
           printf '%s\n' \
-            '#!/bin/bash' \
-            'args=()' \
-            'for a in "$@"; do' \
-            '  [ "$a" != "--no-peep-comments" ] && args+=("$a")' \
-            'done' \
-            'exec -a sdcc "'"${SDCC_BIN}.real"'" --fverbose-asm ${SDCC_EXTRA_FLAGS:+$SDCC_EXTRA_FLAGS} "${args[@]}"' \
-            | sudo tee "$SDCC_BIN" > /dev/null
-          sudo chmod +x "$SDCC_BIN"
-
-      - name: Clone and compile ${{ matrix.project }}
-        run: |
-          PROJECT="${{ matrix.project }}"
-          OUTDIR="results/$PROJECT"
-          mkdir -p "$OUTDIR"
-          ABS_OUTDIR=$(realpath "$OUTDIR")
-          SAFE_REGBANK="ch55xduino ch554_sdcc ch55x_jtag sigrok_fx2lafw ch552_daplink ch552_usb_knob ch552_usb_oled usb_blaster_ch552"
-          if [[ "${{ matrix.variant }}" != "baseline" ]] && echo "$SAFE_REGBANK" | grep -qw "$PROJECT"; then
-            export SDCC_EXTRA_FLAGS="--fixed-regbank"
-          fi
-          collect_sdcc() {
-            find "$1" ${2:+"-maxdepth" "$2"} -type f \
-              \( -name "*.asm" -o -name "*.lst" -o -name "*.rel" -o -name "*.sym" \
-              -o -name "*.ihx" -o -name "*.hex" -o -name "*.map" -o -name "*.mem" \
-              -o -name "*.lk" -o -name "*.noi" -o -name "*.dumpcustom*" \) \
-              -exec cp {} "$ABS_OUTDIR/" \;
-          }
-          case "$PROJECT" in
-            ch55xduino)
-              git clone --depth 1 --branch ch55xduino https://github.com/DeqingSun/ch55xduino.git
-              CORES=ch55xduino/ch55xduino/ch55x/cores/ch55xduino
-              ABS_CORES=$(realpath "$CORES")
-              CHIP_INC=$(find ch55xduino -name "ch5xx.h" -printf "%h\n" 2>/dev/null | xargs -I{} dirname {} | head -1)
-              echo "ch5xx.h include parent: ${CHIP_INC:-(not found)}"
-              cd "$ABS_CORES"
-              for f in *.c; do
-                [ -f "$f" ] || continue
-                sdcc -c -mmcs51 --model-large --int-long-reent --fverbose-asm \
-                  -Ddouble=float -DCH552 -DF_CPU=16000000 \
-                  -I. ${CHIP_INC:+-I"$CHIP_INC"} "$f" || true
-              done
-              collect_sdcc . 1
-              cd -
-              ;;
-            ch554_sdcc)
-              git clone --depth 1 https://github.com/Blinkinlabs/ch554_sdcc.git
-              ABS_INCDIR=$(realpath ch554_sdcc/include)
-              for d in ch554_sdcc/examples/*/; do
-                [ -d "$d" ] || continue
-                name=$(basename "$d")
-                for f in "$d"*.c; do
-                  [ -f "$f" ] || continue
-                  base=$(basename "$f" .c)
-                  cp "$f" "$ABS_OUTDIR/${name}__${base}.c"
-                  cd "$ABS_OUTDIR"
-                  sdcc -c -mmcs51 --model-small --fverbose-asm \
-                    -DFREQ_SYS=12000000 \
-                    -I"$ABS_INCDIR" \
-                    "${name}__${base}.c" || true
-                  rm -f "${name}__${base}.c"
-                  cd -
-                done
-              done
-              ;;
-            contiki)
-              git clone --depth 1 https://github.com/contiki-os/contiki.git
-              ABS_CTK=$(realpath contiki)
-              INC="-I$ABS_CTK -I$ABS_CTK/core -I$ABS_CTK/platform/cc2530dk -I$ABS_CTK/cpu/cc253x -I$ABS_CTK/cpu/cc253x/cc2530dk"
-              cd "$ABS_OUTDIR"
-              for f in \
-                "$ABS_CTK"/cpu/cc253x/*.c \
-                "$ABS_CTK"/platform/cc2530dk/*.c; do
-                [ -f "$f" ] || continue
-                sdcc -c -mmcs51 --model-large --stack-auto --fverbose-asm $INC "$f" 2>/dev/null || true
-              done
-              rm -f "$ABS_OUTDIR"/*.c
-              cd -
-              ;;
-            ch55x_jtag)
-              git clone --recurse-submodules --depth 1 https://github.com/diodep/ch55x_jtag.git
-              cd ch55x_jtag/src
-              make EXTRA_FLAGS="--opt-code-speed --fverbose-asm" || true
-              collect_sdcc . 1
-              cd ../..
-              ;;
-            sigrok_fx2lafw)
-              git clone --recurse-submodules --depth 1 https://github.com/sigrokproject/sigrok-firmware-fx2lafw.git
-              cd sigrok-firmware-fx2lafw
-              ./autogen.sh
-              ./configure
-              make || true
-              collect_sdcc .
-              cd ..
-              ;;
-            ch552_daplink)
-              git clone --depth 1 https://github.com/wagiminator/CH552-DAPLink.git
-              cd CH552-DAPLink/software
-              make all || true
-              collect_sdcc . 2
-              cd ../..
-              ;;
-            ch552_usb_knob)
-              git clone --depth 1 https://github.com/wagiminator/CH552-USB-Knob.git
-              for d in CH552-USB-Knob/software/*/; do
-                [ -f "$d/makefile" ] || continue
-                cd "$d"
-                make all || true
-                collect_sdcc . 2
-                cd -
-              done
-              ;;
-            ch552_usb_oled)
-              git clone --depth 1 https://github.com/wagiminator/CH552-USB-OLED.git
-              for d in CH552-USB-OLED/software/*/; do
-                [ -f "$d/makefile" ] || continue
-                cd "$d"
-                make all || true
-                collect_sdcc . 2
-                cd -
-              done
-              ;;
-            hml_stc89)
-              git clone --depth 1 https://github.com/MCU-ZHISHAN-IoT/HML_FwLib_STC89.git
-              cd HML_FwLib_STC89
-              make MCU=stc89c52rc all || true
-              collect_sdcc .
-              cd ..
-              ;;
-            hml_8051)
-              git clone --depth 1 https://github.com/MCU-ZHISHAN-IoT/HML_FwLib_8051.git
-              cd HML_FwLib_8051
-              make MCU=at89s52 all || true
-              collect_sdcc .
-              cd ..
-              ;;
-            hml_stc12)
-              git clone --depth 1 https://github.com/IOsetting/HML_FwLib_STC12.git
-              ABS_REPO=$(realpath HML_FwLib_STC12)
-              cd "$ABS_OUTDIR"
-              find "$ABS_REPO" -name "*.c" | while read f; do
-                sdcc -c -mmcs51 --model-small --fverbose-asm -I"$ABS_REPO/inc" "$f" 2>/dev/null || true
-              done
-              rm -f "$ABS_OUTDIR"/*.c
-              cd -
-              ;;
-            stc_solder_iron)
-              git clone --depth 1 https://github.com/atc1441/ATC_stc_solder_iron.git
-              cd ATC_stc_solder_iron
-              sdcc -c -mmcs51 --model-small --fverbose-asm -Isrc src/main.c 2>/dev/null || true
-              collect_sdcc . 1
-              cd ..
-              ;;
-            stc_diyclock)
-              git clone --depth 1 https://github.com/zerog2k/stc_diyclock.git
-              cd stc_diyclock/src
-              for f in *.c; do sdcc -c -mmcs51 --model-small --std-c99 -I. "$f" 2>/dev/null || true; done
-              collect_sdcc . 1
-              cd ../..
-              ;;
-            fwlib_stc8)
-              git clone --depth 1 https://github.com/IOsetting/FwLib_STC8.git
-              cd FwLib_STC8
-              INCS="-Iinclude -Iinclude/fw_hal -DSTC8H1K08"
-              for f in src/*.c; do sdcc -c -mmcs51 --model-small --std-c99 $INCS "$f" 2>/dev/null || true; done
-              for d in demo/adc demo/timer demo/uart demo/spi demo/i2c demo/iap; do
-                for f in "$d"/*.c; do [ -f "$f" ] && sdcc -c -mmcs51 --model-small --std-c99 $INCS -I"$d" "$f" 2>/dev/null || true; done
-              done
-              collect_sdcc . 2
-              cd ..
-              ;;
-            8051_examples)
-              git clone --depth 1 https://github.com/hungtcs-lab/8051-examples.git
-              cd 8051-examples
-              find . -name '*.c' | while read f; do
-                d=$(dirname "$f")
-                sdcc -c -mmcs51 --model-small --std-c99 -I"$d" "$f" 2>/dev/null || true
-              done
-              collect_sdcc . 4
-              cd ..
-              ;;
-            hd44780)
-              git clone --depth 1 https://github.com/apachiww/hd44780_for_sdcc_51.git
-              cd hd44780_for_sdcc_51
-              for f in src/*.c examples/*.c; do
-                [ -f "$f" ] && sdcc -c -mmcs51 --model-small --std-c99 -Iinc -Isrc "$f" 2>/dev/null || true
-              done
-              collect_sdcc . 2
-              cd ..
-              ;;
-            usb_blaster_ch552)
-              git clone --depth 1 https://github.com/rtek1000/USB-Blaster_CH552.git
-              cd USB-Blaster_CH552
-              make EXTRA_FLAGS="--opt-code-speed --fverbose-asm" || true
-              collect_sdcc . 1
-              cd ..
-              ;;
-          esac
-          echo "$PROJECT: $(ls "$OUTDIR"/* 2>/dev/null | wc -l) files"
-
-      - name: Upload artifact
+            'FROM ubuntu:24.04' \
+            'RUN apt-get update && apt-get install -y --no-install-recommends build-essential python-is-python3 autoconf automake libtool pkg-config libboost-graph1.83.0 libncurses6 && rm -rf /var/lib/apt/lists/*' \
+            | docker build --tag jt-public -
+      - name: Build the same public checkout twice and compare outputs
+        run: bash ci/run-project-pair.sh "$PROJECT"
+      - name: Upload paired outputs and comparison
+        if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: projects-build-${{ matrix.project }}-${{ matrix.variant }}
-          path: results/
+          name: upstream-pair-${{ matrix.project }}
+          path: ${{ runner.temp }}/pair-results/
+          include-hidden-files: true
           if-no-files-found: error
-
-  blob:
-    if: ${{ !inputs.flags_only && !inputs.snapshot_only }}
-    needs: [build, boil]
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-    steps:
-      - name: Download baseline
-        uses: actions/download-artifact@v8
-        with:
-          pattern: projects-build-*-baseline
-          path: blob/baseline
-          merge-multiple: true
-
-      - name: Download patched
-        uses: actions/download-artifact@v8
-        with:
-          pattern: projects-build-*-patched
-          path: blob/patched
-          merge-multiple: true
-
-      - name: Download new_peep
-        uses: actions/download-artifact@v8
-        with:
-          pattern: projects-build-*-new_peep
-          path: blob/new_peep
-          merge-multiple: true
-
-      - name: Upload combined blob
-        uses: actions/upload-artifact@v7
-        with:
-          name: artifacts-blob-r${{ needs.build.outputs.svn-rev }}-${{ needs.build.outputs.timestamp }}-${{ needs.build.outputs.sha-short }}
-          path: blob/
-
-      - name: Delete intermediate artifacts
-        run: |
-          gh api --paginate repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts \
-            --jq '.artifacts[] | select(.name | startswith("projects-build-")) | .id' \
-          | while read id; do
-            gh api --method DELETE repos/${{ github.repository }}/actions/artifacts/$id
-          done
-        env:
-          GH_TOKEN: ${{ github.token }}
