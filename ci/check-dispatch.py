@@ -30,6 +30,17 @@ def read_output(stem):
     return sizes, bodies
 
 
+def expected_body(old, remove):
+    if not remove:
+        return old
+    # Rule 303 exposes the adjacent pair to upstream 177.g. Both forms
+    # leave A and R6 equal to DPL, and the pair still takes three bytes.
+    i = old.index(COPY)
+    if old[i-1:i+2] != ['mov r6,dpl', COPY, 'mov a,r6']:
+        raise ValueError('Unexpected high-byte copy context')
+    return old[:i-1] + ['mov a,dpl', 'mov r6,a'] + old[i+2:]
+
+
 def compare(before, after, reader, *, optimize=True):
     sizes, bodies = before
     new_sizes, new_bodies = after
@@ -67,10 +78,8 @@ def compare(before, after, reader, *, optimize=True):
             start = old.index('jmp @a+dptr') + 2  # skip the table label
             if sum(line.startswith('sjmp ') for line in old[start:start + 7]) != 7:
                 raise ValueError(f'{name}: expected seven short jumps')
-        expected = old.copy()
         remove = optimize and name == 'vector_dead'
-        if remove:
-            expected.remove(COPY)
+        expected = expected_body(old, remove)
         if new != expected:
             diff = difflib.unified_diff(expected, new, 'expected', 'actual', lineterm='')
             raise ValueError(name + '\n' + '\n'.join(diff))
@@ -138,9 +147,7 @@ def check_regression(root, baseline, patched):
                 or old.count('jmp @a+dptr') != 1 or old.count('movc a,@a+pc') != 2
                 or sum(line.startswith('jc ') for line in old) != 1 + (name == 'vectorTaken')):
             raise ValueError(f'{name}: regression fixture no longer exercises the expected paths')
-        expected = old.copy()
-        if dead:
-            expected.remove(COPY)
+        expected = expected_body(old, dead)
         if new != expected:
             raise ValueError(name + '\n' + '\n'.join(difflib.unified_diff(expected, new, lineterm='')))
         print(f'{name}: {COPY} {"removed" if dead else "preserved"}')
