@@ -1,4 +1,4 @@
-name: Upstream MCS51 jump-table comparison
+name: Upstream MCS51 LJMP table liveness
 
 on:
   workflow_dispatch:
@@ -12,24 +12,24 @@ defaults:
 
 env:
   SDCC_REVISION: '17573'
-  PATCH_SHA256: '1389caeeb764be5c01adc90d3f92e1b1103fb12c84f13831887f1f187de95b32'
+  PATCH_SHA256: 'e582e15b54c4a13ccdfda337a39a8130beb88be788d5ca4dfe0a3193d9967187'
   SDCC_SVN_URL: https://svn.code.sf.net/p/sdcc/code/trunk/sdcc
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Require the single upstream patch
         run: |
-          if [[ ! -s ci/jumptable.patch || -L ci/jumptable.patch ]]; then
-            echo 'Expected ci/jumptable.patch: nonempty unified diff with -p1 paths from the SDCC root.' >&2
+          if [[ ! -s ci/jumptable-edges.patch || -L ci/jumptable-edges.patch ]]; then
+            echo 'Expected ci/jumptable-edges.patch: nonempty unified diff with -p1 paths from the SDCC root.' >&2
             exit 1
           fi
-          printf '%s  ci/jumptable.patch\n' "$PATCH_SHA256" | sha256sum -c -
+          printf '%s  ci/jumptable-edges.patch\n' "$PATCH_SHA256" | sha256sum -c -
       - name: Install upstream build dependencies
         run: |
           sudo apt-get update
@@ -39,10 +39,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/build-logs"
           svn export --ignore-externals --non-interactive -r "$SDCC_REVISION" \
             "$SDCC_SVN_URL@$SDCC_REVISION" "$RUNNER_TEMP/baseline"
+          tar -C "$RUNNER_TEMP/baseline" -czf "$RUNNER_TEMP/upstream.tar.gz" .
           cp -a "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/patched"
           patch --directory="$RUNNER_TEMP/patched" --strip=1 --fuzz=0 --batch --forward \
-            < ci/jumptable.patch | tee "$RUNNER_TEMP/build-logs/patch.log"
-          sha256sum ci/jumptable.patch > "$RUNNER_TEMP/build-logs/patch.sha256"
+            < ci/jumptable-edges.patch | tee "$RUNNER_TEMP/build-logs/patch.log"
+          sha256sum ci/jumptable-edges.patch > "$RUNNER_TEMP/build-logs/patch.sha256"
       - name: Build and install both variants separately
         run: |
           mkdir -p "$RUNNER_TEMP/toolchains"
@@ -59,17 +60,25 @@ jobs:
               make DESTDIR="$RUNNER_TEMP/$variant-install" install
               bin="$RUNNER_TEMP/$variant-install/opt/sdcc/bin"
               for tool in sdcc sdcpp sdas8051 sdld sdar ucsim_51; do test -x "$bin/$tool"; done
+              # make install skips the two stack-auto ports in device/lib/ports.mk.
+              for port in mcs51-{small,large}-stack-auto; do
+                test -s "device/lib/build/$port/mcs51.lib"
+                cp -a "device/lib/build/$port" "$bin/../share/sdcc/lib/"
+              done
               test -s "$bin/../share/sdcc/lib/mcs51-small/mcs51.lib"
               "$bin/sdcc" --version
               sha256sum "$bin/sdcc"
               tar -C "$bin/.." -czf "$RUNNER_TEMP/toolchains/$variant.tar.gz" .
             ) 2>&1 | tee "$RUNNER_TEMP/build-logs/$variant.log"
           done
-      - name: Verify jump-table dispatch
-        run: |
-          python3 -I ci/check-dispatch.py \
-            "$RUNNER_TEMP/baseline-install/opt/sdcc/bin/sdcc" \
-            "$RUNNER_TEMP/patched-install/opt/sdcc/bin/sdcc"
+      - name: Verify dead and live copies in the new test
+        run: python3 -I ci/check-edges.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: upstream-source
+          path: ${{ runner.temp }}/upstream.tar.gz
+          compression-level: 0
+          if-no-files-found: error
       - name: Upload upstream toolchains
         uses: actions/upload-artifact@v7
         with:
@@ -95,8 +104,10 @@ jobs:
       fail-fast: false
       matrix:
         variant: [baseline, patched]
+        model: [small, medium, large, huge, small-stack-auto, large-stack-auto]
     env:
       VARIANT: ${{ matrix.variant }}
+      PORT_NAME: mcs51-${{ matrix.model }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -105,48 +116,45 @@ jobs:
         with:
           name: upstream-toolchains
           path: ${{ runner.temp }}/toolchains
-      - name: Run official test-mcs51-small with the selected toolchain
+      - uses: actions/download-artifact@v8
+        with:
+          name: upstream-source
+          path: ${{ runner.temp }}
+      - name: Run the same upstream suite and switch test with both compilers
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bison flex libboost-graph-dev libncurses-dev m4 subversion
-          mkdir "$RUNNER_TEMP/installed"
+          sudo apt-get install -y build-essential bison flex libboost-graph-dev libncurses-dev m4 autoconf-archive
+          mkdir "$RUNNER_TEMP/installed" "$RUNNER_TEMP/sdcc"
           tar -C "$RUNNER_TEMP/installed" -xzf "$RUNNER_TEMP/toolchains/$VARIANT.tar.gz"
-          svn export --ignore-externals --non-interactive -r "$SDCC_REVISION" \
-            "$SDCC_SVN_URL@$SDCC_REVISION" "$RUNNER_TEMP/sdcc"
-          printf '%s  ci/jumptable.patch\n' "$PATCH_SHA256" | sha256sum -c -
-          if [[ $VARIANT == patched ]]; then
-            patch --directory="$RUNNER_TEMP/sdcc" --strip=1 --fuzz=0 --batch --forward < ci/jumptable.patch
-          else
-            # Add only the new regression test, never the optimizer change, to the baseline suite.
-            git -C "$RUNNER_TEMP/sdcc" apply --include=support/regression/tests/mcs51-switch-liveness.c < ci/jumptable.patch
-          fi
+          tar -C "$RUNNER_TEMP/sdcc" -xzf "$RUNNER_TEMP/upstream.tar.gz"
+          printf '%s  ci/jumptable-edges.patch\n' "$PATCH_SHA256" | sha256sum -c -
+          git -C "$RUNNER_TEMP/sdcc" apply --include=support/regression/tests/mcs51-switch-edges.c < ci/jumptable-edges.patch
           cd "$RUNNER_TEMP/sdcc"
           ./configure --no-recursion --disable-pic14-port --disable-pic16-port --disable-doc
           installed="$RUNNER_TEMP/installed"
           export PATH="$installed/bin:$PATH" SDCC_HOME="$installed"
-          make -C support/regression -j2 test-mcs51-small SDCC="$installed/bin/sdcc" \
-            EMU="$installed/bin/ucsim_51" LIBDIR="$installed/share/sdcc/lib/mcs51-small" \
-            2>&1 | tee "$RUNNER_TEMP/regression.log"
-          # Upstream make can exit zero even if tests fail. Check the fresh summary.
-          summary=support/regression/results/mcs51-small.sum
-          test -s "$summary"
-          grep -Eq "^Summary for 'mcs51-small'[[:space:]]*:[[:space:]]+0 failures,[[:space:]]+[1-9][0-9]* tests,[[:space:]]+[1-9][0-9]* test cases," "$summary"
-          liveness=support/regression/results/mcs51-small/tst_mcs51-switch-liveness.out
-          # Nine inputs with five assertions each, plus three different high bytes.
-          if ! grep -Eq '^--- Summary:[[:space:]]*0/48/1:' "$liveness"; then
-            echo "Missing or non-passing liveness test result: $liveness" >&2
-            exit 1
-          fi
+          lib="$installed/share/sdcc/lib/$PORT_NAME"
+          test -s "$lib/mcs51.lib"
+          sha256sum "$installed/bin/sdcc" "$lib/mcs51.lib"
+          make -C support/regression -j2 "test-$PORT_NAME" SDCC="$installed/bin/sdcc" \
+            EMU="$installed/bin/ucsim_51" LIBDIR="$lib" 2>&1 | tee "$RUNNER_TEMP/regression.log"
+          results=support/regression/results
+          cat "$results/$PORT_NAME.sum" >> "$GITHUB_STEP_SUMMARY"
+          grep -Eq '^--- Summary:[[:space:]]*0/16/1:' "$results/$PORT_NAME/tst_mcs51-switch-edges.out"
+          grep -Eq "^Summary for '$PORT_NAME'[[:space:]]*:[[:space:]]+0 failures,[[:space:]]+[1-9][0-9]* tests,[[:space:]]+[1-9][0-9]{3,} test cases," "$results/$PORT_NAME.sum"
+      - name: Archive individual results
+        if: always()
+        run: tar -C "$RUNNER_TEMP/sdcc/support/regression" -czf "$RUNNER_TEMP/results.tar.gz" results
       - name: Upload upstream regression results
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: upstream-regression-${{ matrix.variant }}
+          name: upstream-regression-${{ matrix.variant }}-${{ matrix.model }}
           path: |
             ${{ runner.temp }}/regression.log
-            ${{ runner.temp }}/sdcc/support/regression/results/mcs51-small.sum
-            ${{ runner.temp }}/sdcc/support/regression/results/mcs51-small/**/*.out
-          if-no-files-found: warn
+            ${{ runner.temp }}/sdcc/support/regression/results/*.sum
+            ${{ runner.temp }}/results.tar.gz
+          if-no-files-found: error
 
   boil:
     needs: build
@@ -176,6 +184,11 @@ jobs:
             | docker build --tag jt-public -
       - name: Build the same public checkout twice and compare outputs
         run: bash ci/run-project-pair.sh "$PROJECT"
+      - name: Check TIM_calculateValue in the public STC12 build
+        if: ${{ !cancelled() && matrix.project == 'hml_stc12' }}
+        run: |
+          raw="$RUNNER_TEMP/pair-results/raw"
+          python3 -I ci/check_tim.py "$raw"/{baseline,patched}/src/tim.{asm,rel}
       - name: Upload paired outputs and comparison
         if: always()
         uses: actions/upload-artifact@v7
