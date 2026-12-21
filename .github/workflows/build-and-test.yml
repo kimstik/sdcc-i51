@@ -1,4 +1,4 @@
-name: Upstream MCS51 jump-table comparison
+name: Upstream MCS51 bit and boolean comparison
 
 on:
   workflow_dispatch:
@@ -11,90 +11,47 @@ defaults:
     shell: bash
 
 env:
-  SDCC_REVISION: '17573'
-  PATCH_SHA256: '1389caeeb764be5c01adc90d3f92e1b1103fb12c84f13831887f1f187de95b32'
+  SDCC_REVISION: '17574'
   SDCC_SVN_URL: https://svn.code.sf.net/p/sdcc/code/trunk/sdcc
 
 jobs:
-  build:
+  source:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Require the single upstream patch
+      - name: Check the two patches and export pristine SDCC once
         run: |
-          if [[ ! -s ci/jumptable.patch || -L ci/jumptable.patch ]]; then
-            echo 'Expected ci/jumptable.patch: nonempty unified diff with -p1 paths from the SDCC root.' >&2
-            exit 1
-          fi
-          printf '%s  ci/jumptable.patch\n' "$PATCH_SHA256" | sha256sum -c -
-      - name: Install upstream build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential bison flex libboost-graph-dev libncurses-dev m4 autoconf automake autoconf-archive subversion texinfo
-      - name: Export upstream and apply the single patch
-        run: |
-          mkdir -p "$RUNNER_TEMP/build-logs"
-          svn export --ignore-externals --non-interactive -r "$SDCC_REVISION" \
-            "$SDCC_SVN_URL@$SDCC_REVISION" "$RUNNER_TEMP/baseline"
-          cp -a "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/patched"
-          patch --directory="$RUNNER_TEMP/patched" --strip=1 --fuzz=0 --batch --forward \
-            < ci/jumptable.patch | tee "$RUNNER_TEMP/build-logs/patch.log"
-          sha256sum ci/jumptable.patch > "$RUNNER_TEMP/build-logs/patch.sha256"
-      - name: Build and install both variants separately
-        run: |
-          mkdir -p "$RUNNER_TEMP/toolchains"
-          printf 'SVN r%s %s\n' "$SDCC_REVISION" "$SDCC_SVN_URL" > "$RUNNER_TEMP/build-logs/upstream.txt"
-          for variant in baseline patched; do
-            (
-              cd "$RUNNER_TEMP/$variant"
-              # Build all mcs51 models, but not unrelated ports and their device libraries.
-              ./configure --prefix=/opt/sdcc --disable-doc \
-                --disable-{z80,z180,r2k,r2ka,r3ka,r4k,r5k,r6k,sm83,tlcs90,ez80,z80n,r800}-port \
-                --disable-{ds390,ds400,pic14,pic16,hc08,s08,stm8,pdk13,pdk14,pdk15}-port \
-                --disable-{mos6502,mos65c02,huc6280,f8,f8l}-port
-              make -j2
-              make DESTDIR="$RUNNER_TEMP/$variant-install" install
-              bin="$RUNNER_TEMP/$variant-install/opt/sdcc/bin"
-              for tool in sdcc sdcpp sdas8051 sdld sdar ucsim_51; do test -x "$bin/$tool"; done
-              test -s "$bin/../share/sdcc/lib/mcs51-small/mcs51.lib"
-              "$bin/sdcc" --version
-              sha256sum "$bin/sdcc"
-              tar -C "$bin/.." -czf "$RUNNER_TEMP/toolchains/$variant.tar.gz" .
-            ) 2>&1 | tee "$RUNNER_TEMP/build-logs/$variant.log"
+          sha256sum -c <<'EOF'
+          a1faa6b8133a55e9521ca47b4a79e197bec9ad815da538e06ae15833979a56ee  ci/01-genAnd.patch
+          10c1f9e1db5492cb3ec06f9ad10b393c6bc04f9308527bbb66846762ff54534a  ci/02-bit51.patch
+          EOF
+          if ! command -v svn; then sudo apt-get update && sudo apt-get install -y subversion; fi
+          for attempt in 1 2 3; do
+            if svn export --ignore-externals --non-interactive -r "$SDCC_REVISION" \
+                 "$SDCC_SVN_URL@$SDCC_REVISION" "$RUNNER_TEMP/source-$attempt"; then
+              tar -C "$RUNNER_TEMP/source-$attempt" -czf "$RUNNER_TEMP/upstream.tar.gz" .
+              break
+            fi
           done
-      - name: Verify jump-table dispatch
-        run: |
-          python3 -I ci/check-dispatch.py \
-            "$RUNNER_TEMP/baseline-install/opt/sdcc/bin/sdcc" \
-            "$RUNNER_TEMP/patched-install/opt/sdcc/bin/sdcc"
-      - name: Upload upstream toolchains
-        uses: actions/upload-artifact@v7
+          sha256sum "$RUNNER_TEMP/upstream.tar.gz"
+      - uses: actions/upload-artifact@v7
         with:
-          name: upstream-toolchains
-          path: ${{ runner.temp }}/toolchains/*.tar.gz
+          name: upstream-source
+          path: ${{ runner.temp }}/upstream.tar.gz
           compression-level: 0
           if-no-files-found: error
-      - name: Upload build and dispatch diagnostics
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: upstream-build-diagnostics
-          path: |
-            ${{ runner.temp }}/build-logs/
-            ${{ runner.temp }}/dispatch/
-          if-no-files-found: warn
 
-  regression:
-    needs: build
+  build:
+    needs: source
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        variant: [baseline, patched]
+        variant: [baseline, genAnd, bit51, both]
     env:
       VARIANT: ${{ matrix.variant }}
     steps:
@@ -103,55 +60,127 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: upstream-toolchains
-          path: ${{ runner.temp }}/toolchains
-      - name: Run official test-mcs51-small with the selected toolchain
+          name: upstream-source
+          path: ${{ runner.temp }}
+      - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bison flex libboost-graph-dev libncurses-dev m4 subversion
-          mkdir "$RUNNER_TEMP/installed"
+          sudo apt-get install -y build-essential bison flex libboost-graph-dev libncurses-dev m4 autoconf automake autoconf-archive texinfo
+      - name: Build the selected compiler and its libraries
+        run: |
+          mkdir "$RUNNER_TEMP/sdcc" "$RUNNER_TEMP/toolchains"
+          tar -C "$RUNNER_TEMP/sdcc" -xzf "$RUNNER_TEMP/upstream.tar.gz"
+          apply_patch() { patch --directory="$RUNNER_TEMP/sdcc" --strip=1 --fuzz=0 --batch --forward < "$1"; }
+          case "$VARIANT" in
+            baseline) ;;
+            genAnd) apply_patch ci/01-genAnd.patch ;;
+            bit51) apply_patch ci/02-bit51.patch ;;
+            both) apply_patch ci/01-genAnd.patch; apply_patch ci/02-bit51.patch ;;
+            *) exit 1 ;;
+          esac
+          cd "$RUNNER_TEMP/sdcc"
+          sha256sum src/mcs51/{gen,ralloc}.c
+          ./configure --prefix=/opt/sdcc --disable-doc \
+            --disable-{z80,z180,r2k,r2ka,r3ka,r4k,r5k,r6k,sm83,tlcs90,ez80,z80n,r800}-port \
+            --disable-{ds390,ds400,pic14,pic16,hc08,s08,stm8,pdk13,pdk14,pdk15}-port \
+            --disable-{mos6502,mos65c02,huc6280,f8,f8l}-port
+          make -j2
+          make DESTDIR="$RUNNER_TEMP/installed" install
+          cd "$RUNNER_TEMP/installed/opt/sdcc"
+          for tool in sdcc sdcpp sdas8051 sdld sdar ucsim_51; do test -x "bin/$tool"; done
+          bin/sdcc --version
+          sha256sum bin/sdcc
+          tar -czf "$RUNNER_TEMP/toolchains/$VARIANT.tar.gz" .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: compiler-${{ matrix.variant }}
+          path: ${{ runner.temp }}/toolchains/*.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+  controls:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: compiler-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/toolchains
+      - name: Check both bug reproducers and the cost of a live flag
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libboost-graph-dev libncurses-dev
+          python3 -I ci/check-bit51.py "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: bit51-controls
+          path: ${{ runner.temp }}/controls/
+
+  regression:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, genAnd, bit51, both]
+        # Exactly the six ports in upstream test-mcs51 after EXCLUDE_PORTS.
+        model: [small, medium, large, huge, small-stack-auto, large-stack-auto]
+    env:
+      VARIANT: ${{ matrix.variant }}
+      PORT_NAME: mcs51-${{ matrix.model }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: upstream-source
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: compiler-${{ matrix.variant }}
+          path: ${{ runner.temp }}/toolchains
+      - name: Run the unmodified upstream suite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex libboost-graph-dev libncurses-dev m4
+          mkdir "$RUNNER_TEMP/sdcc" "$RUNNER_TEMP/installed"
+          tar -C "$RUNNER_TEMP/sdcc" -xzf "$RUNNER_TEMP/upstream.tar.gz"
           tar -C "$RUNNER_TEMP/installed" -xzf "$RUNNER_TEMP/toolchains/$VARIANT.tar.gz"
-          svn export --ignore-externals --non-interactive -r "$SDCC_REVISION" \
-            "$SDCC_SVN_URL@$SDCC_REVISION" "$RUNNER_TEMP/sdcc"
-          printf '%s  ci/jumptable.patch\n' "$PATCH_SHA256" | sha256sum -c -
-          if [[ $VARIANT == patched ]]; then
-            patch --directory="$RUNNER_TEMP/sdcc" --strip=1 --fuzz=0 --batch --forward < ci/jumptable.patch
-          else
-            # Add only the new regression test, never the optimizer change, to the baseline suite.
-            git -C "$RUNNER_TEMP/sdcc" apply --include=support/regression/tests/mcs51-switch-liveness.c < ci/jumptable.patch
-          fi
           cd "$RUNNER_TEMP/sdcc"
           ./configure --no-recursion --disable-pic14-port --disable-pic16-port --disable-doc
-          installed="$RUNNER_TEMP/installed"
-          export PATH="$installed/bin:$PATH" SDCC_HOME="$installed"
-          make -C support/regression -j2 test-mcs51-small SDCC="$installed/bin/sdcc" \
-            EMU="$installed/bin/ucsim_51" LIBDIR="$installed/share/sdcc/lib/mcs51-small" \
-            2>&1 | tee "$RUNNER_TEMP/regression.log"
-          # Upstream make can exit zero even if tests fail. Check the fresh summary.
-          summary=support/regression/results/mcs51-small.sum
-          test -s "$summary"
-          grep -Eq "^Summary for 'mcs51-small'[[:space:]]*:[[:space:]]+0 failures,[[:space:]]+[1-9][0-9]* tests,[[:space:]]+[1-9][0-9]* test cases," "$summary"
-          liveness=support/regression/results/mcs51-small/tst_mcs51-switch-liveness.out
-          # Nine inputs with five assertions each, plus three different high bytes.
-          if ! grep -Eq '^--- Summary:[[:space:]]*0/48/1:' "$liveness"; then
-            echo "Missing or non-passing liveness test result: $liveness" >&2
-            exit 1
-          fi
-      - name: Upload upstream regression results
+          bash "$GITHUB_WORKSPACE/ci/regression.sh" stock
+      - name: Run the additional genAnd test separately
+        if: ${{ !cancelled() && (matrix.variant == 'genAnd' || matrix.variant == 'both') }}
+        run: |
+          cd "$RUNNER_TEMP/sdcc"
+          git apply --include=support/regression/tests/mcs51-bit-bool.c < "$GITHUB_WORKSPACE/ci/01-genAnd.patch"
+          bash "$GITHUB_WORKSPACE/ci/regression.sh" extra
+      - name: Archive summaries and individual results
         if: always()
-        uses: actions/upload-artifact@v7
+        run: |
+          cd "$RUNNER_TEMP/sdcc/support/regression"
+          tar -czf "$RUNNER_TEMP/results.tar.gz" results
+      - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          name: upstream-regression-${{ matrix.variant }}
+          name: regression-${{ matrix.variant }}-${{ matrix.model }}
           path: |
-            ${{ runner.temp }}/regression.log
-            ${{ runner.temp }}/sdcc/support/regression/results/mcs51-small.sum
-            ${{ runner.temp }}/sdcc/support/regression/results/mcs51-small/**/*.out
+            ${{ runner.temp }}/results.tar.gz
+            ${{ runner.temp }}/*.sum
+            ${{ runner.temp }}/*.log
           if-no-files-found: warn
 
   boil:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -166,7 +195,8 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: upstream-toolchains
+          pattern: compiler-*
+          merge-multiple: true
           path: ${{ runner.temp }}/toolchains
       - name: Prepare network-free public build sandbox
         run: |
@@ -174,13 +204,13 @@ jobs:
             'FROM ubuntu:24.04' \
             'RUN apt-get update && apt-get install -y --no-install-recommends build-essential python-is-python3 autoconf automake libtool pkg-config libboost-graph1.83.0 libncurses6 && rm -rf /var/lib/apt/lists/*' \
             | docker build --tag jt-public -
-      - name: Build the same public checkout twice and compare outputs
+      - name: Build one checkout with all four compilers
         run: bash ci/run-project-pair.sh "$PROJECT"
-      - name: Upload paired outputs and comparison
+      - name: Upload all four builds and comparisons
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: upstream-pair-${{ matrix.project }}
+          name: bit51-${{ matrix.project }}
           path: ${{ runner.temp }}/pair-results/
           include-hidden-files: true
           if-no-files-found: error

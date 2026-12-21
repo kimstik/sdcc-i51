@@ -169,7 +169,7 @@ if [[ $project == ch55x_jtag ]]; then
 fi
 tar --exclude=.git -C "$work/checkout" -cf - . | tar -C "$work/source" -xf -
 
-for variant in baseline patched; do
+for variant in baseline genAnd bit51 both; do
   tools="$work/$variant-tools"
   build="$work/$variant"
   mkdir "$tools" "$build"

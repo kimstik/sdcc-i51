@@ -10,7 +10,9 @@ import stat
 import sys
 
 
-VARIANTS = ("baseline", "patched")
+VARIANTS = ("baseline", "genAnd", "bit51", "both")
+PAIRS = (("baseline", "genAnd"), ("baseline", "bit51"), ("genAnd", "both"),
+         ("bit51", "both"), ("baseline", "both"))
 AREA = re.compile(rb"A[ \t]+CSEG[ \t]+size[ \t]+([0-9A-Fa-f]+)(?:[ \t]|$)")
 REL_HEADER = re.compile(rb"([XDQ])[HL][234]?")
 RADIX = {b"X": 16, b"D": 10, b"Q": 8}
@@ -32,14 +34,6 @@ def cseg(data):
 def asm_lines(data):
     # Ignore standalone comments only. Keep directives, labels, operands and quoted semicolons.
     return [line for raw in data.splitlines() if (line := raw.strip()) and not line.startswith(b';')]
-
-
-def vector_sites(lines):
-    # Count potential dispatch sites, not optimizer hits or proof of eligibility.
-    ops = [b' '.join(line.split()).replace(b', ', b',') for line in lines]
-    return sum(op == b'jmp @a+dptr' and ops[i - 9:i].count(b'movc a,@a+pc') == 2
-               and i + 2 < len(ops) and ops[i + 1].endswith(b':') and ops[i + 2].startswith(b'.db ')
-               for i, op in enumerate(ops) if i >= 9)
 
 
 def is_type(path, predicate):
@@ -105,8 +99,8 @@ def collect(work, results, variant):
     return statuses, modules, issues
 
 
-def compare(project, work, results):
-    base, patched = (collect(work, results, variant) for variant in VARIANTS)
+def compare_pair(project, work, results, base, patched):
+    results.mkdir()
     base_status, base_files, base_issues = base
     patched_status, patched_files, patched_issues = patched
     commands = []
@@ -130,7 +124,7 @@ def compare(project, work, results):
     for name in sorted(base_files.keys() | patched_files.keys() | units):
         asm_source = project == "sigrok_fx2lafw" and (work / "source" / (name + ".a51")).is_file()
         sides = []
-        for variant, files, statuses in zip(VARIANTS, (base_files, patched_files), (base_status, patched_status)):
+        for variant, files, statuses in zip(('baseline', 'patched'), (base_files, patched_files), (base_status, patched_status)):
             outputs = files.get(name, {})
             size = None
             issues = []
@@ -175,10 +169,6 @@ def compare(project, work, results):
                     before, after = asm_lines(a), asm_lines(b)
                     changed['asm_without_comment_lines'] = before != after
                     counts['changed_asm_without_comment_lines'] += before != after
-                    left['possible_pc_vectors'] = vector_sites(before)
-                    right['possible_pc_vectors'] = vector_sites(after)
-                    counts['baseline_possible_pc_vectors'] += left['possible_pc_vectors']
-                    counts['patched_possible_pc_vectors'] += right['possible_pc_vectors']
                 if a != b:
                     counts[f"changed_{ext[1:]}"] += 1
                     output = results / "diffs" / (name + ext + ".diff")
@@ -205,6 +195,15 @@ def compare(project, work, results):
     # Only trusted labels and numbers go to the Actions log; filenames remain in the artifact.
     print(project + ": " + ", ".join(f"{key}={value}" for key, value in sorted(counts.items())))
     return int(fatal)
+
+
+def compare(project, work, results):
+    builds = {v: collect(work, results, v) for v in VARIANTS}
+    failed = 0
+    for a, b in PAIRS:
+        label = a + '-vs-' + b
+        failed |= compare_pair(project + '/' + label, work, results / label, builds[a], builds[b])
+    return failed
 
 
 if __name__ == "__main__":

@@ -1,0 +1,74 @@
+diff --git a/src/mcs51/ralloc.c b/src/mcs51/ralloc.c
+index 25fd3ed..a0f6669 100644
+--- a/src/mcs51/ralloc.c
++++ b/src/mcs51/ralloc.c
+@@ -1966,7 +1966,7 @@ rematStr (symbol * sym)
+ /* isBitVar - returns true if sym is a good candidate for allocation */
+ /*            to a bit                                              */
+ /*------------------------------------------------------------------*/
+-static bool isFlagVar (symbol *sym)
++static bool isFlagVar (symbol *sym, const bitVect *liveAtCall)
+ {
+   if (IS_BIT (sym->type))
+    return (true);
+@@ -1974,6 +1974,10 @@ static bool isFlagVar (symbol *sym)
+   if (!(IS_SPEC(sym->type) && SPEC_NOUN (sym->type) == V_BOOL && !sym->addrtaken))
+     return (false);
+ 
++  /* Without bit registers, getRegBit would spill the _Bool instead of trying a GPR. */
++  if (bitVectIsZero (_G.allBitregs) && !bitVectBitValue (liveAtCall, sym->key))
++    return (false);
++
+   bitVect *defs = bitVectCopy (sym->defs);
+   bitVect *uses = bitVectCopy (sym->uses);
+   int key;
+@@ -2026,12 +2030,21 @@ static bool isFlagVar (symbol *sym)
+ /* regTypeNum - computes the type & number of registers required   */
+ /*-----------------------------------------------------------------*/
+ static void
+-regTypeNum (eBBlock * ebbs)
++regTypeNum (eBBlock **ebbs, int count)
+ {
+   symbol *sym;
+   int k;
+   iCode *ic;
+ 
++  bitVect *liveAtCall = NULL;
++
++  // A GPR live across a call may need a push and pop instead of a direct spill.
++  if (bitVectIsZero (_G.allBitregs))
++    for (int i = 0; i < count; i++)
++      for (ic = ebbs[i]->sch; ic; ic = ic->next)
++        if (ic->op == CALL || ic->op == PCALL)
++          liveAtCall = bitVectInplaceUnion (liveAtCall, ic->rlive);
++
+   /* for each live range do */
+   for (sym = hTabFirstItem (liveRanges, &k); sym; sym = hTabNextItem (liveRanges, &k))
+     {
+@@ -2089,7 +2102,7 @@ regTypeNum (eBBlock * ebbs)
+           /* determine the type of register required */
+           if (sym->nRegs == 1 && IS_PTR (sym->type) && sym->uptr)
+             sym->regType = REG_PTR;
+-          else if (isFlagVar (sym))
++          else if (isFlagVar (sym, liveAtCall))
+             sym->regType = REG_BIT;
+           else
+             sym->regType = REG_GPR;
+@@ -2100,6 +2113,8 @@ regTypeNum (eBBlock * ebbs)
+         /* see how things go                  */
+         sym->nRegs = 0;
+     }
++
++  freeBitVect (liveAtCall);
+ }
+ 
+ /*-----------------------------------------------------------------*/
+@@ -3401,7 +3416,7 @@ mcs51_assignRegisters (ebbIndex * ebbi)
+ 
+   /* first determine for each live range the number of
+      registers & the type of registers required for each */
+-  regTypeNum (*ebbs);
++  regTypeNum (ebbs, count);
+ 
+   /* and serially allocate registers */
+   serialRegAssign (ebbs, count);
