@@ -25,8 +25,8 @@ jobs:
       - name: Check the two patches and export pristine SDCC once
         run: |
           sha256sum -c <<'EOF'
-          a1faa6b8133a55e9521ca47b4a79e197bec9ad815da538e06ae15833979a56ee  ci/01-genAnd.patch
-          10c1f9e1db5492cb3ec06f9ad10b393c6bc04f9308527bbb66846762ff54534a  ci/02-bit51.patch
+          a1faa6b8133a55e9521ca47b4a79e197bec9ad815da538e06ae15833979a56ee  ci/genAnd.patch
+          9e242513a06690c547187ecf72830abf0fff8c3f2462614799505ca1e14e1116  ci/bit51.patch
           EOF
           if ! command -v svn; then sudo apt-get update && sudo apt-get install -y subversion; fi
           for attempt in 1 2 3; do
@@ -73,9 +73,9 @@ jobs:
           apply_patch() { patch --directory="$RUNNER_TEMP/sdcc" --strip=1 --fuzz=0 --batch --forward < "$1"; }
           case "$VARIANT" in
             baseline) ;;
-            genAnd) apply_patch ci/01-genAnd.patch ;;
-            bit51) apply_patch ci/02-bit51.patch ;;
-            both) apply_patch ci/01-genAnd.patch; apply_patch ci/02-bit51.patch ;;
+            genAnd) apply_patch ci/genAnd.patch ;;
+            bit51) apply_patch ci/bit51.patch ;;
+            both) apply_patch ci/genAnd.patch; apply_patch ci/bit51.patch ;;
             *) exit 1 ;;
           esac
           cd "$RUNNER_TEMP/sdcc"
@@ -86,6 +86,11 @@ jobs:
             --disable-{mos6502,mos65c02,huc6280,f8,f8l}-port
           make -j2
           make DESTDIR="$RUNNER_TEMP/installed" install
+          # The regression ports use built libraries omitted from device/lib/ports.mk (RELPORTS).
+          for port in mcs51-{small,large}-stack-auto; do
+            test -s "device/lib/build/$port/mcs51.lib"
+            cp -a "device/lib/build/$port" "$RUNNER_TEMP/installed/opt/sdcc/share/sdcc/lib/"
+          done
           cd "$RUNNER_TEMP/installed/opt/sdcc"
           for tool in sdcc sdcpp sdas8051 sdld sdar ucsim_51; do test -x "bin/$tool"; done
           bin/sdcc --version
@@ -160,7 +165,7 @@ jobs:
         if: ${{ !cancelled() && (matrix.variant == 'genAnd' || matrix.variant == 'both') }}
         run: |
           cd "$RUNNER_TEMP/sdcc"
-          git apply --include=support/regression/tests/mcs51-bit-bool.c < "$GITHUB_WORKSPACE/ci/01-genAnd.patch"
+          git apply --include=support/regression/tests/mcs51-bit-bool.c < "$GITHUB_WORKSPACE/ci/genAnd.patch"
           bash "$GITHUB_WORKSPACE/ci/regression.sh" extra
       - name: Archive summaries and individual results
         if: always()
