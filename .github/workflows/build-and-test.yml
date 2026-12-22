@@ -85,7 +85,7 @@ jobs:
       fail-fast: false
       matrix:
         variant: ${{ inputs.flags_only && fromJSON('["patched"]') || fromJSON('["baseline", "patched", "new_peep"]') }}
-        suite: ${{ !inputs.flags_only && github.event.inputs.full_test == 'true' && fromJSON('["small", "full"]') || fromJSON('["small"]') }}
+        suite: ${{ !inputs.flags_only && (github.event.inputs.full_test == 'true' || (github.event_name == 'push' && github.ref_name == 'cumulative-469')) && fromJSON('["small", "full"]') || fromJSON('["small"]') }}
 
     steps:
       - uses: actions/checkout@v6
@@ -105,18 +105,9 @@ jobs:
       - name: Prepare test tree
         run: cp -a sdcc sdcc-test
 
-      - name: Apply patches
+      - name: Apply MCS51 series and extensions
         if: matrix.variant != 'baseline'
-        run: |
-          applied=0
-          for p in patches/*.patch; do
-            [ -f "$p" ] || continue
-            case "$(basename "$p")" in *sdccman*) echo "skip doc patch (not built here): $p"; continue;; esac
-            echo "Applying $p"
-            patch -d sdcc-test/src -p0 < "$p"
-            applied=$((applied + 1))
-          done
-          echo "Applied $applied patch(es)"
+        run: bash extensions/apply.sh sdcc-test
 
       - name: Append new peephole rules
         if: matrix.variant == 'new_peep'
@@ -167,6 +158,7 @@ jobs:
           python3 tb/bank.py sdcc-test/src/sdcc "$(command -v sdas8051)" "$(command -v sdld)" "$s51" tb/tmp/flags/bank
           python3 tb/inline.py sdcc-test/src/sdcc tb/tmp/flags/inline
           python3 tb/bit_effects.py sdcc-test/src/sdcc tb/tmp/flags/bit_effects
+          python3 tb/extensions.py sdcc-test/src/sdcc sdcc-test tb/tmp/flags/extensions
           python3 tb/jumptable.py sdcc-test/src/sdcc tb/tmp/flags/jumptable
           python3 tb/opt.py sdcc-test/src/sdcc tb/tmp/flags/opt ${{ matrix.variant }}
           python3 tb/helpers.py sdcc-test/src/sdcc sdcc-test/device/lib sdcc-test/device/include tb/tmp/flags/helpers
@@ -240,15 +232,9 @@ jobs:
           svn export sdcc sdcc-cross
           cp sdcc/configure sdcc/aclocal.m4 sdcc-cross/
 
-      - name: Apply patches
+      - name: Apply MCS51 series and extensions
         if: matrix.variant == 'patched'
-        run: |
-          for p in patches/*.patch; do
-            [ -f "$p" ] || continue
-            case "$(basename "$p")" in *sdccman*) echo "skip doc patch (not built here): $p"; continue;; esac
-            echo "Applying $p"
-            patch -d sdcc-cross/src -p0 < "$p"
-          done
+        run: bash extensions/apply.sh sdcc-cross
 
       - name: Cross-compile for Windows x64
         run: |
@@ -303,6 +289,10 @@ jobs:
           mv cross-stage/sdcc dist
           mkdir -p dist/peep
           cp peep_mcs51.def dist/peep/
+          if [ "${{ matrix.variant }}" = patched ]; then
+            cp -r extensions dist/
+            sha256sum extensions/*.patch > dist/extensions/SHA256SUMS
+          fi
           cp sdcc/COPYING sdcc/LICENSE dist/
           {
             echo 'SDCC, refined for MCS51'
@@ -312,6 +302,9 @@ jobs:
             echo 'patch-commit=${{ github.sha }}'
             echo 'patch-source=${{ github.server_url }}/${{ github.repository }}/tree/${{ github.sha }}'
             echo 'variant=${{ matrix.variant }}'
+            if [ "${{ matrix.variant }}" = patched ]; then
+              echo 'extensions=genAnd bit51 jumptable-edges'
+            fi
             echo 'target=x86_64-w64-mingw32'
             echo 'build-utc=${{ needs.build.outputs.timestamp }}'
             echo 'ci=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
@@ -415,14 +408,9 @@ jobs:
       - name: Prepare build tree
         run: cp -a sdcc sdcc-build
 
-      - name: Apply patches
+      - name: Apply MCS51 series and extensions
         if: matrix.variant != 'baseline'
-        run: |
-          for p in patches/*.patch; do
-            [ -f "$p" ] || continue
-            case "$(basename "$p")" in *sdccman*) continue;; esac
-            patch -d sdcc-build/src -p0 < "$p"
-          done
+        run: bash extensions/apply.sh sdcc-build
 
       - name: Append new peephole rules
         if: matrix.variant == 'new_peep'

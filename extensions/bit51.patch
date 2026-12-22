@@ -1,0 +1,42 @@
+diff --git a/src/mcs51/ralloc.c b/src/mcs51/ralloc.c
+index 25fd3ed..b003bba 100644
+--- a/src/mcs51/ralloc.c
++++ b/src/mcs51/ralloc.c
+@@ -1739,6 +1739,37 @@ fillGaps (void)
+       sym->usl.spillLoc->allocreq--;
+       freeAllRegs ();
+     }
++
++  // In leaf functions without bit registers, try otherwise unused GPRs for spilled _Bool flags.
++  if (!currFunc || !bitVectIsZero (_G.allBitregs) || IFFUNC_HASFCALL (currFunc->type) ||
++      IFFUNC_ISISR (currFunc->type) || IFFUNC_CALLEESAVES (currFunc->type))
++    return;
++
++  for (int i = 0; i < mcs51_nRegs; i++)
++    if (bitVectBitValue (currFunc->regsUsed, regs8051[i].rIdx))
++      allocThisReg (&regs8051[i]);
++
++  for (sym = hTabFirstItem (liveRanges, &key); sym; sym = hTabNextItem (liveRanges, &key))
++    {
++      if (!sym->isspilt || !sym->spillA || !sym->isreqv || !sym->islocal || sym->spildir || sym->remat ||
++          sym->regType != REG_BIT || !IS_BOOL (sym->type) || sym->nRegs != 1 ||
++          !sym->prereqv || sym->usl.spillLoc != sym->prereqv || sym->prereqv->allocreq != 1)
++        continue;
++
++      // Only a branch or return may consume the flag. In particular, keep carry operations unchanged.
++      if (bitVectnBitsOn (sym->uses) != 1 || !(ic = hTabItemWithKey (iCodehTab, bitVectFirstBit (sym->uses))) ||
++          (ic->op != IFX && ic->op != RETURN))
++        continue;
++
++      reg_info *reg = allocReg (REG_GPR);
++      if (!reg)
++        break;
++      sym->regs[0] = reg;
++      _G.totRegAssigned = bitVectSetBit (_G.totRegAssigned, sym->key);
++      sym->isspilt = sym->spillA = 0;
++      sym->usl.spillLoc->allocreq--;
++    }
++  freeAllRegs ();
+ }
+ 
+ /*-----------------------------------------------------------------*/

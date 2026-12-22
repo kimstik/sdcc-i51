@@ -1,0 +1,62 @@
+diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
+index 4a7eb1a..95530d9 100644
+--- a/src/mcs51/gen.c
++++ b/src/mcs51/gen.c
+@@ -8156,7 +8156,8 @@ genAnd (iCode * ic, iCode * ifx)
+                   emitcode ("anl", "c,%s", AOP (left)->aopu.aop_dir);
+                 }
+             }
+-          else if ((AOP_TYPE (right) == AOP_DIR || AOP_TYPE (right) == AOP_SFR) && IS_BOOL (operandType (right)) && AOP_TYPE (left) == AOP_CRY)
++          else if (IS_OP_ACCUSE (left) && IS_BOOL (operandType (right)) &&
++                   (AOP_TYPE (right) == AOP_DIR || AOP_TYPE (right) == AOP_SFR || AOP_TYPE (right) == AOP_REG))
+             {
+               MOVA (opGet (right, 0, false, false));
+               emitcode ("anl", "c,acc.0");
+diff --git a/support/regression/tests/mcs51-bit-bool.c b/support/regression/tests/mcs51-bit-bool.c
+new file mode 100644
+index 0000000..ed0e403
+--- /dev/null
++++ b/support/regression/tests/mcs51-bit-bool.c
+@@ -0,0 +1,42 @@
++/* Bitwise AND of a bit in memory or carry with a byte-sized boolean. */
++
++#include <testfwk.h>
++
++#ifndef __SDCC_mcs51
++#define __bit _Bool
++#endif
++
++static __bit flag;
++static volatile _Bool sink;
++
++static __bit
++ready (void)
++{
++  return flag;
++}
++
++static void
++local (unsigned char n)
++{
++  _Bool p = n > 10;
++  sink = flag & p;
++}
++
++static void
++param (_Bool p)
++{
++  sink = ready () & p;
++}
++
++void
++testBitBool (void)
++{
++  for (unsigned char i = 0; i < 4; i++)
++    {
++      flag = i & 1;
++      local (10 + (i >> 1));
++      ASSERT (sink == (i == 3));
++      param (i >> 1);
++      ASSERT (sink == (i == 3));
++    }
++}

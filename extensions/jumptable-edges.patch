@@ -1,0 +1,377 @@
+diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
+--- a/src/mcs51/gen.c
++++ b/src/mcs51/gen.c
+@@ -36,6 +36,7 @@
+ #include "ralloc.h"
+ #include "rtrack.h"
+ #include "gen.h"
++#include "peep.h"
+ #include "dbuf_string.h"
+ 
+ char *aopLiteralGptr (const char *name, const value *val);
+@@ -13586,6 +13587,7 @@
+ gen51Code (iCode * lic)
+ {
+   iCode *ic;
++  bool hasJumpTable = false, hasInline = false;
+   int cln = 0;
+ #ifdef _DEBUG
+   int cseq = 0;
+@@ -13798,6 +13800,7 @@
+           break;
+ 
+         case INLINEASM:
++          hasInline = true;
+           genInline (ic);
+           break;
+ 
+@@ -13845,6 +13848,7 @@
+           break;
+ 
+         case JUMPTABLE:
++          hasJumpTable = true;
+           genJumpTab (ic);
+           break;
+ 
+@@ -13882,7 +13886,12 @@
+   /* now we are ready to call the
+      peep hole optimizer */
+   if (!options.nopeep && !mcs51PreserveLayout ())
+-    peepHole (&genLine.lineHead);
++    {
++      /* Only genJumpTab's original dispatch has a known set of successors. */
++      if (hasJumpTable && !hasInline && !options.asmpeep && !options.peep_file && !options.acall_ajmp)
++        mcs51RemoveDeadMovesAcrossTables (genLine.lineHead);
++      peepHole (&genLine.lineHead);
++    }
+ 
+   mcs51FreeTables ();
+   mcs51_dropUnusedSpills (genLine.lineHead);
+diff --git a/src/mcs51/peep.c b/src/mcs51/peep.c
+--- a/src/mcs51/peep.c
++++ b/src/mcs51/peep.c
+@@ -36,6 +36,7 @@
+   S4O_FOUNDOPCODE,
+   S4O_PUSHPOP,
+   S4O_CONDJMP,
++  S4O_JUMPTABLE,
+   S4O_WR_OP,
+   S4O_RD_OP,
+   S4O_TERM,
+@@ -47,6 +48,7 @@
+ static struct
+ {
+   lineNode *head;
++  bool beforePeep, crossedTable;
+ } _G;
+ 
+ /*-----------------------------------------------------------------*/
+@@ -192,20 +194,22 @@
+   p = label;
+ 
+   /* 2. increment "label jump-to count" */
+-  if (!incLabelJmpToCount (p))
++  if (!_G.beforePeep && !incLabelJmpToCount (p))
+     return NULL;
+ 
+   /* 3. search lineNode with label definition and return it */
++  lineNode *found = NULL;
++  size_t len = strlen (p);
+   for (cpl = _G.head; cpl; cpl = cpl->next)
+-    {
+-      if (cpl->isLabel
+-          && strncmp (p, cpl->line, strlen(p)) == 0
+-          && cpl->line[strlen (p)] == ':')
+-        {
++    if (cpl->isLabel && !strncmp (p, cpl->line, len) && cpl->line[len] == ':')
++      {
++        if (!_G.beforePeep)
+           return cpl;
+-        }
+-    }
+-  return NULL;
++        if (found)
++          return NULL;
++        found = cpl;
++      }
++  return found;
+ }
+ 
+ /*-----------------------------------------------------------------*/
+@@ -387,6 +391,44 @@
+   for (; *line && !isspace ((unsigned char) *line); line++)
+     if (isupper ((unsigned char) *line))
+       return false;
++  return true;
++}
++
++/* The register masks do not describe arbitrary aliases of register RAM,
++   bank changes or implicit uses by calls. Stay within the normal register
++   and stack model on every path of the pre-peephole scan. */
++static bool
++knownRegisterEffects (lineNode *pl)
++{
++  if (!pl->ic || lineIsInst (pl, "lcall") || lineIsInst (pl, "acall") || lineIsInst (pl, "reti"))
++    return false;
++  if (lineIsInst (pl, "ret"))
++    return pl->ic->op == ENDFUNCTION;
++  if (lineIsInst (pl, "jmp"))
++    return pl->ic->op == JUMPTABLE && !strcmp (pl->line, "jmp\t@a+dptr");
++  /* Unknown instructions and directives have no valid 8051 size. */
++  int size = port->peep.getSize (pl);
++  if (size < 1 || size > 3)
++    return false;
++
++  for (int i = 0; i < 2; i++)
++    {
++      const char *arg = lineArg (pl, i);
++      if (!arg || *arg == '#' || mcs51_regname_to_idx (arg) >= 0 || !strcmp (arg, "ab") || !strncmp (arg, "dptr,", 5))
++        continue;
++      if (isdigit ((unsigned char)*arg) && !strcmp (arg + strspn (arg, "0123456789"), "$"))
++        continue;
++      /* Only compiler-allocated objects are known not to alias register RAM. */
++      operand *op = IC_LEFT (pl->ic);
++      if (i && *arg == '_' && IS_TRUE_SYMOP (op) && !IS_OP_VOLATILE (op))
++        {
++          symbol *sym = OP_SYMBOL (op);
++          if (!strcmp (arg, sym->rname) && !IS_EXTERN (sym->etype) && !IS_ABSOLUTE (sym->etype) && !IS_VOLATILE (sym->type) &&
++              (SPEC_OCLS (sym->etype) == data || SPEC_OCLS (sym->etype) == overlay))
++            continue;
++        }
++      return false;
++    }
+   return true;
+ }
+ 
+@@ -461,7 +503,11 @@
+       if (!(*pl)->line || (*pl)->isDebug || (*pl)->isComment)
+         continue;
+ 
+-      if (rIdx >= R7_IDX && rIdx <= R0_IDX && !mcs51BankScan (_G.head, *pl))
++      /* JMP @A+DPTR neither accesses Rn nor changes PSW. Before peepHole,
++         doTermScan validates its LJMP slots and scans each successor.
++         Keep the normal bank check on the slots and their destinations. */
++      bool dispatch = _G.beforePeep && (*pl)->ic && (*pl)->ic->op == JUMPTABLE && !strcmp ((*pl)->line, "jmp\t@a+dptr");
++      if (rIdx >= R7_IDX && rIdx <= R0_IDX && !dispatch && !mcs51BankScan (_G.head, *pl))
+         return S4O_ABORT;
+ 
+       /* don't optimize across inline assembler,
+@@ -472,6 +518,14 @@
+       if ((*pl)->visited)
+         return S4O_VISITED;
+       (*pl)->visited = TRUE;
++
++      if (_G.beforePeep)
++        {
++          if ((*pl)->isLabel)
++            continue; /* No push/pop reference counting before peepHole. */
++          if (!knownRegisterEffects (*pl))
++            return S4O_ABORT;
++        }
+ 
+       /* found untilOp? */
+       if (untilOp && strncmp ((*pl)->line, untilOp, strlen (untilOp)) == 0)
+@@ -595,8 +649,7 @@
+             break;
+           case 'j':
+             if (strncmp ("jmp", (*pl)->line, 3) == 0)
+-              /* "jmp @a+dptr": no chance to trace execution */
+-              return S4O_ABORT;
++              return _G.beforePeep ? S4O_JUMPTABLE : S4O_ABORT;
+             if (strncmp ("jc",  (*pl)->line, 2) == 0 ||
+                 strncmp ("jnc", (*pl)->line, 3) == 0 ||
+                 strncmp ("jz",  (*pl)->line, 2) == 0 ||
+@@ -801,6 +854,27 @@
+                   return FALSE;
+               }
+             continue;
++          case S4O_JUMPTABLE:
++            {
++              /* genJumpTab emits a fresh base label followed by one LJMP
++                 per index. Follow the actual slots with shared visited flags;
++                 byte vectors and empty tables are not supported. */
++              iCode *ic = (*pl)->ic;
++              lineNode *slot = (*pl)->next;
++              if (!slot || !slot->isLabel || slot->ic != ic || !IC_JTLABELS (ic))
++                return false;
++              for (set *s = IC_JTLABELS (ic); s; s = s->next)
++                {
++                  slot = slot->next;
++                  if (!slot || slot->ic != ic || !lineIsInst (slot, "ljmp"))
++                    return false;
++                  lineNode *branch = slot;
++                  if (!doTermScan (&branch, pReg))
++                    return false;
++                }
++              _G.crossedTable = true;
++              return true; /* no fall-through */
++            }
+           case S4O_RD_OP:
+           default:
+             /* no go */
+@@ -962,7 +1036,7 @@
+ 
+       ; There must not be:
+       ;    - read access of r0
+-      ;    - "jmp @a+dptr" opcode
++      ;    - an indirect jump with unknown successors
+       ;    - inline assembly
+       ;    - a jump in or out of this area (see checkLabelRef())
+ 
+@@ -978,6 +1052,51 @@
+     return FALSE;
+ 
+   return TRUE;
++}
++
++/* Check register copies before any peephole replacement can reassign
++   iCode or change a table. Leave moves not crossing a table to rule 303. */
++void
++mcs51RemoveDeadMovesAcrossTables (lineNode *head)
++{
++  if (!currFunc || !IS_FUNC (currFunc->type) || FUNC_REGBANK (currFunc->type) || FUNC_ISISR (currFunc->type) ||
++      FUNC_ISNAKED (currFunc->type) || FUNC_CALLEESAVES (currFunc->type) || IFFUNC_ISBANKEDCALL (currFunc->type))
++    return;
++
++  set *dead = NULL;
++  _G.head = head;
++  _G.beforePeep = true;
++  for (lineNode *pl = head; pl; pl = pl->next)
++    {
++      if (!pl->ic || pl->ic->op == SEND || pl->ic->op == RETURN || pl->isInline || !pl->prev || !pl->next ||
++          strncmp (pl->line, "mov\tr", 5))
++        continue;
++      int reg = mcs51_regname_to_idx (pl->line + 4);
++      const char *src = lineArg (pl, 1);
++      if (reg < R7_IDX || reg > R0_IDX || !src || !mcs51InBankZero (head, pl) ||
++          (strcmp (src, "a") && strcmp (src, "b") && strcmp (src, "dpl") && strcmp (src, "dph")))
++        continue;
++      unvisitLines (head);
++      _G.crossedTable = false;
++      if (removeDeadMove (regs8051[reg].dname, pl) && _G.crossedTable)
++        addSet (&dead, pl);
++    }
++  _G.beforePeep = false;
++  if (dead)
++    peepLineGeneration++; /* Invalidate bank facts before unlinking any line. */
++  for (lineNode *pl = setFirstItem (dead); pl; pl = setNextItem (dead))
++    {
++      connectLine (pl->prev, pl->next);
++      if (pl->aln)
++        {
++          freeBitVect (pl->aln->regsRead);
++          freeBitVect (pl->aln->regsWritten);
++          Safe_free (pl->aln);
++        }
++      Safe_free (pl->line);
++      Safe_free (pl);
++    }
++  deleteSet (&dead);
+ }
+ 
+ /*-----------------------------------------------------------------*/
+diff --git a/src/mcs51/peep.h b/src/mcs51/peep.h
+--- a/src/mcs51/peep.h
++++ b/src/mcs51/peep.h
+@@ -22,6 +22,7 @@
+   what you give them.   Help stamp out software-hoarding!
+ -------------------------------------------------------------------------*/
+ 
++void mcs51RemoveDeadMovesAcrossTables (lineNode *head);
+ bool mcs51DeadMove (const char *reg, lineNode *currPl, lineNode *head);
+ bool mcs51notUsed (const char *what, lineNode *endPl, lineNode *head);
+ bool mcs51notUsedFrom (const char *what, const char *label, lineNode *head);
+diff --git a/src/mcs51/rtrack.c b/src/mcs51/rtrack.c
+--- a/src/mcs51/rtrack.c
++++ b/src/mcs51/rtrack.c
+@@ -656,6 +656,13 @@
+     if (f->line == line) return f->text == line->line ? f : NULL;
+   }
+   return NULL;
++}
++
++// The table pre-pass assumes that register RAM aliases refer to bank zero.
++bool mcs51InBankZero (lineNode *head, const lineNode *line)
++{
++  const bankFact *f = bank_fact (head, line);
++  return f && f->in == 1;
+ }
+ 
+ // The register number of an "rN"/"arN" token at s, or of "r%"/"ar%" in a rule replacement (8); -1 otherwise.
+diff --git a/src/mcs51/rtrack.h b/src/mcs51/rtrack.h
+--- a/src/mcs51/rtrack.h
++++ b/src/mcs51/rtrack.h
+@@ -24,6 +24,7 @@
+ void mcs51FreeTables (void);
+ bool mcs51BankGuard (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace);
+ bool mcs51BankScan (lineNode *head, lineNode *line);
++bool mcs51InBankZero (lineNode *head, const lineNode *line);
+ 
+ bool _mcs51_rtrackUpdate (const char *line);
+ bool _mcs51_retrack (lineNode **head);
+diff --git a/support/regression/tests/mcs51-switch-edges.c b/support/regression/tests/mcs51-switch-edges.c
+new file mode 100644
+index 0000000..494d1da
+--- /dev/null
++++ b/support/regression/tests/mcs51-switch-edges.c
+@@ -0,0 +1,60 @@
++/** Liveness of a quotient across a switch.
++ */
++
++#include <testfwk.h>
++#include <stdint.h>
++
++/* Reduced from https://github.com/IOsetting/HML_FwLib_STC12/blob/aa3d1c3e2b2f328d81d15ac92f1347536c2a3c47/src/tim.c#L29-L50 */
++static uint16_t
++foo (uint32_t x, uint8_t i, uint8_t d)
++{
++  uint16_t limit = 0;
++  uint16_t q = x / d;
++
++  switch (i)
++    {
++    case 0: limit = 0x1fff; break;
++    case 1: limit = 0xffff; break;
++    case 2: limit = 0x00ff; break;
++    case 3: limit = 0x03ff; break;
++    }
++  return q >= limit ? 0 : limit + 1u -q;
++}
++
++static uint16_t
++bar (uint32_t x, uint8_t i, uint8_t d)
++{
++  uint16_t limit = 0;
++  uint32_t q = x / d;
++
++  switch (i)
++    {
++    case 0: limit = 0x1fff; break;
++    case 1: limit = 0xffff; break;
++    case 2: limit = 0x00ff; break;
++    case 3: return q >> 16;
++    }
++  return (uint16_t)q >= limit ? 0 : limit + 1u -(uint16_t)q;
++}
++
++void
++testSwitchEdges (void)
++{
++  ASSERT (foo (0x24680054UL, 0, 2) == 0x1fd6);
++  ASSERT (foo (0x24680054UL, 1, 2) == 0xffd6);
++  ASSERT (foo (0x24680054UL, 2, 2) == 0x00d6);
++  ASSERT (foo (0x24680054UL, 3, 2) == 0x03d6);
++  ASSERT (foo (0x24680054UL, 4, 2) == 0);
++  ASSERT (foo (0, 0, 1) == 0x2000);
++  ASSERT (foo (0x1ffe, 0, 1) == 2);
++  ASSERT (foo (0x1fff, 0, 1) == 0);
++  ASSERT (foo (0xffffffffUL, 1, 1) == 0);
++
++  ASSERT (bar (0x24680054UL, 0, 2) == 0x1fd6);
++  ASSERT (bar (0x24680054UL, 1, 2) == 0xffd6);
++  ASSERT (bar (0x24680054UL, 2, 2) == 0x00d6);
++  ASSERT (bar (0x24680054UL, 3, 2) == 0x1234);
++  ASSERT (bar (0x24680054UL, 4, 2) == 0);
++  ASSERT (bar (0, 3, 1) == 0);
++  ASSERT (bar (0xffffffffUL, 3, 1) == 0xffff);
++}
