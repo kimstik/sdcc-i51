@@ -50,6 +50,125 @@ EXPECTED = {0x30: [0x11, 0x55, 0x00, 0x22, 0x55, 0x00, 0x69], 0x38: [0x11, 0x55,
 MODES = {'pa': ['--peep-asm'], 'pax': ['--peep-asm', '--opt-code-size', '--stack-auto', '--xstack']}
 
 
+def check_reload(compiler, out, objects):
+    # Exercise retracking on generated instructions, with the actual helpers.
+    # Use an unknown tag at compile time. The near call clears DPH; XDATA
+    # needs the high byte. Switching from near to XDATA must reload it.
+    source = '''__sfr __at (0x90) P1;
+__data __at (0x30) unsigned char result[5];
+__data __at (0x68) unsigned char cell;
+__xdata __at (0x1268) unsigned char farcell;
+__xdata __at (0x1368) unsigned char other;
+void main(void) {
+  cell = 42; farcell = 18; other = 0;
+  P1 = 0x5a;
+}
+'''
+    lines = ['mov 0x38,#0x12']
+    for i, tag in enumerate((0x40, 0, 0x40, 0)):
+        lines += [f'mov 0x39,#{tag:#04x}', 'mov r3,0x38', 'mov dpl,#0x68', 'mov dph,r3',
+                  'mov b,0x39', 'lcall __gptrget', 'clr c', 'rrc a']
+        if i == 1:
+            lines += ['mov r7,a', 'dec r7']
+        elif i == 2:
+            lines += ['mov b,#0x00']
+        elif i == 3:
+            lines += ['inc r3']  # The write targets 0x1368, not 0x1268.
+        lines += ['mov dph,r3']
+        if i == 1:
+            lines += ['mov a,r7']
+        lines += ['lcall __gptrput']
+        lines += ['mov a,0x68'] if not i else ['mov dptr,#0x1268', 'movx a,@dptr']
+        lines += [f'mov {0x30+i:#04x},a']
+    lines += ['mov dptr,#0x1368', 'movx a,@dptr', 'mov 0x34,a']
+    rule = out / 'reload.def'
+    rule.write_text('replace {\n\tmov\t_P1,#0x5a\n} by {\n' + ''.join('\t' + line.replace(' ', '\t', 1) + '\n' for line in lines) + '}\n', encoding='utf-8')
+    ram = sim.run(compiler, out, 'reload', source, ['--peep-file', str(rule.resolve()), *objects])
+    result = [ram[i] for i in range(0x30, 0x35)]
+    text = (out / 'reload.asm').read_text(encoding='utf-8')
+    loads = [block.split('lcall\t__gptrput')[0].count('mov\tdph,r3')
+             for block in text.split('lcall\t__gptrget')[1:]]
+    print('generic read/modify/write:', result, 'reloads:', loads)
+    return result == [21, 8, 10, 10, 5] and loads == [0, 0, 1, 1]
+
+
+def check_bank_read(compiler, out, objects):
+    # The near helper reads RAM[DPL], even if R4 has no explicit uses left.
+    source = '''__data unsigned char trigger;
+__data __at (0x30) unsigned char result[2];
+void main(void) { trigger = 0x5a; }
+'''
+    rule = out / 'bank_read.def'
+    rule.write_text('''replace restart {
+	mov	_trigger,#0x5a
+} by {
+	mov	0x04,#0x21
+	mov	r7,#0x40
+	mov	ar4,r7
+	mov	dptr,#0x0004
+	mov	b,r4
+	lcall	__gptrget
+	mov	0x30,a
+	mov	r4,#0x00
+	mov	0x31,r4
+}
+''', encoding='utf-8')
+    ram = sim.run(compiler, out, 'bank_read', source, ['--peep-file', str(rule.resolve()), *objects])
+    result = [ram[0x30], ram[0x31]]
+    lines = (out / 'bank_read.asm').read_text(encoding='utf-8').splitlines()
+    forwarded = any(line.split(';')[0].split() == ['mov', 'b,r7'] for line in lines)
+    ok = result == [0x40, 0] and forwarded
+    print('PASS' if ok else 'FAIL', 'generic bank read:', result, 'forwarded:', forwarded)
+    return ok
+
+
+def call_aliases(compiler, out, objects):
+    source = '__data unsigned char reserve[0x40], plain; '
+    caller = source + 'void f(void); void main(void) { f(); plain = 1; } void f(void) { plain = 2; }'
+    main = source + 'void main(void) { plain = 0x5a; }'
+    opaque = source + 'void f(void) __naked { __asm mov 0x30,0x04\nret __endasm; } void main(void) { plain = 0x5a; }'
+    trigger = 'mov\t_plain,#0x5a'
+
+    def check(name, src, match, body, call, expected):
+        rule = out / f'{name}.def'
+        asm = '\n\t'.join(body.split(';'))
+        rule.write_text(f'replace restart {{\n\t{match}\n}} by {{\n\t{asm}\n}}\n', encoding='utf-8')
+        ram = sim.run(compiler, out, name, src, ['--peep-file', str(rule.resolve()), *objects])
+        result = [ram[0x30], ram[0x31]]
+        code = (out / f'{name}.asm').read_text(encoding='utf-8').split('_main:', 1)[1]
+        ok = result == expected and call in code
+        print('PASS' if ok else 'FAIL', name, result)
+        return ok
+
+    # A replacement inherits CALL iCode, not the original callee's effects.
+    setup = 'mov\t0x04,#0x12;mov\t0x05,#0x45;mov\tb,#0x40;mov\tdptr,#0x0005;mov\tr4,#0x35;'
+    for name, call in [('replaced_call', 'lcall\t__gptrget'), ('space_call', 'lcall __gptrget')]:
+        yield check(name, caller, 'lcall\t_f', setup + call + ';mov\t0x30,r4;mov\t0x31,a', call, [0x35, 0x45])
+
+    # A disjoint read does not prove that a later call cannot read R4.
+    setup = 'mov\t0x04,#0x12;mov\tb,#0x40;mov\tdptr,#0x0004;mov\tr0,#0x24;mov\tr4,#0x35;mov\t0x32,@r0;'
+    for name, src, call in [('gptrgetc', main, 'lcall\t__gptrgetc;mov\t0x30,a'), ('opaque', opaque, 'lcall\t_f')]:
+        yield check(name, src, trigger, setup + call + ';mov\tr4,#0x22;mov\t0x31,r4', call.split(';')[0], [0x35, 0x22])
+
+    # No intervening @Ri: only the callee reads RAM[4]. Forwarding A into
+    # R3 must not expose the preceding R4 store to dead-move elimination.
+    setup = 'mov\t0x04,#0x12;mov\tb,#0x40;mov\tdptr,#0x0004;mov\ta,#0x35;mov\tr4,a;clr\tc;mov\tar3,r4;inc\tr3;'
+    for name, src, call in [('getc_direct', main, 'lcall\t__gptrgetc;mov\t0x30,a'), ('opaque_direct', opaque, 'lcall\t_f')]:
+        yield check(name, src, trigger, setup + call + ';mov\tr4,#0x22;mov\t0x31,r4', call.split(';')[0], [0x35, 0x22])
+
+    # The same read can occur after a tail jump, without a CALL iCode.
+    yield check('opaque_tail', opaque, trigger, setup + 'mov\t0x31,#0x22;ljmp\t_f', 'ljmp\t_f', [0x35, 0x22])
+
+    # Likewise for an indirect call: its PCALL iCode names the pointer type, not f.
+    indirect = opaque.replace('void main(void) { plain = 0x5a; }', 'void (*volatile fp)(void) = f; void main(void) { fp (); plain = 1; }')
+    yield check('opaque_pcall', indirect, 'lcall\tsdcc_call_dptr', setup + 'lcall\t_f;mov\tr4,#0x22;mov\t0x31,r4', 'lcall\t_f', [0x35, 0x22])
+
+    # LCALL itself writes the low return byte to R4 when SP is 3.
+    setup = 'mov\t0x3f,sp;mov\tsp,#0x03;mov\t0x24,#0x45;mov\tb,#0x40;mov\tdptr,#0x0024;mov\tr4,#0x35;mov\t0x30,r4;'
+    body = setup + 'lcall\t__gptrget;mov\t0x32,r4;mov\tr4,#0x35;mov\t0x31,r4;mov\tsp,0x3f'
+    yield check('stack_call', main, trigger, body, 'lcall\t__gptrget', [0x35, 0x35])
+
+
 def main():
     compiler = str(pathlib.Path(sys.argv[1]).resolve())
     root, include = pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
@@ -68,7 +187,12 @@ def main():
             ok = result == expected
             failed += not ok
             print(f'{"PASS" if ok else "FAIL"} {mode} 0x{base:02x}: {" ".join(f"{b:02x}" for b in result)} expected {" ".join(f"{b:02x}" for b in expected)}')
-    total = len(MODES) * len(EXPECTED)
+        if mode == 'pa':
+            failed += not check_reload(compiler, out / mode, objects)
+            failed += not check_bank_read(compiler, out / mode, objects)
+            calls = list(call_aliases(compiler, out / mode, objects))
+            failed += calls.count(False)
+    total = len(MODES) * len(EXPECTED) + 2 + len(calls)
     print(f'{total - failed}/{total} helper checks passed')
     return bool(failed)
 

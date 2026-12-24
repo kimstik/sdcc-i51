@@ -1,0 +1,113 @@
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -2295,6 +2295,64 @@
+ }
+ 
+ 
++/* __gptrget preserves DPH for far/code addresses. For near/paged
++   addresses it clears DPH, but the next generic helper overwrites it
++   before reading it. This is not equality for other DPH consumers.
++   Remember copies in the reserved register bank, not reusable class IDs. */
++static unsigned gptr_high_copies (void)
++{
++  unsigned mask = 0;
++  if (bankCurrent == bankEntry && bank_number (bankEntry) >= 0 && tracked[DPH_IDX].copyClass)
++    for (unsigned n = 0; n < 8; n++)
++      if (tracked[rx_slot (n)].copyClass == tracked[DPH_IDX].copyClass)
++        mask |= 1u << n;
++  return mask;
++}
++
++// Only instructions independent of the pointer and the bank selector.
++// A write to Rn kills that copy, not the other seven.
++static bool gptr_independent (unsigned *copies, const char *line)
++{
++  size_t len = strcspn (line, "\t ");
++  bool branch;
++  if (!mcs51ClassifyOpcode (line, len, &branch) || branch) return false;
++  const char *args = line + len;
++  if (!strcmp (args, "\ta") || !strcmp (args, "\tc")) return true;
++  if (!strncmp (line, "mov\ta,r", 7) && line[7] >= '0' && line[7] <= '7' && !line[8]) return true;
++  if (args[0] != '\t' || args[1] != 'r' || args[2] < '0' || args[2] > '7') return false;
++  if (args[3] && (strncmp (line, "mov\t", 4) || strcmp (args + 3, ",a"))) return false;
++  *copies &= ~(1u << (args[2] - '0'));
++  return true;
++}
++
++static bool gptr_reload (unsigned *copies, const char *line, lineNode *next)
++{
++  if (!strcmp (line, "lcall\t__gptrget"))
++    {
++      *copies = gptr_high_copies ();
++      return false;
++    }
++  if (!*copies) return false;
++
++  if (bankCurrent == bankEntry && gptr_independent (copies, line)) return false;
++
++  unsigned mask = *copies;
++  *copies = 0;
++  if (bankCurrent != bankEntry || strncmp (line, "mov\tdph,r", 9) ||
++      line[9] < '0' || line[9] > '7' || line[10] || !(mask & (1u << (line[9] - '0'))))
++    return false;
++  while (next) {
++    if (next->isInline || !next->line || (next->ic && next->ic->op == INLINEASM)) return false;
++    if (!next->isComment && !next->isDebug && !gptr_independent (&mask, next->line)) break;
++    next = next->next;
++  }
++  if (!next) return false;
++  // A tail call uses the same helper ABI.
++  const char *target = lineArg (next, 0);
++  return target && (!strcmp (target, "__gptrput") || !strcmp (target, "__gptrget")) &&
++         (lineIsInst (next, "lcall") || lineIsInst (next, "acall") || lineIsInst (next, "ljmp") || lineIsInst (next, "ajmp"));
++}
++
+ /*-----------------------------------------------------------------*/
+ /* _mcs51_retrack - re-run register tracking on lineNodes at *head  */
+ /*-----------------------------------------------------------------*/
+@@ -2316,6 +2374,7 @@
+     list = list->prev;
+   invalidateAll ();
+ 
++  unsigned highCopies = 0;
+   for (pl = *head; pl; )
+     {
+       const char *p;
+@@ -2336,6 +2395,7 @@
+          of several iCodes leaves no iCode that would tell */
+       if (pl->isInline || pl->ic && pl->ic->op == INLINEASM || !bankAsmFree && options.asmpeep && !pl->ic)
+         {
++          highCopies = 0;
+           invalidateAll ();
+           pl = next;
+           continue;
+@@ -2343,6 +2403,7 @@
+ 
+       if (rtrack_label (pl))
+         {
++          highCopies = 0;
+           const bankFact *f = bank_fact (list, pl);
+           invalidateRelative ();
+           bankCurrent = f && f->in ? f->in : 15;
+@@ -2376,14 +2437,17 @@
+       const bankFact *f = bank_fact (list, pl);
+       char name[SDCC_NAME_MAX + 1], expr[SDCC_NAME_MAX + 32];
+       bool deleted = false;
+-      if (!f)
+-        invalidateAll ();
+-      else if (!bank_equate_parse (p, name, expr))
++      if (!f || bank_equate_parse (p, name, expr))
++        {
++          highCopies = 0;
++          if (!f) invalidateAll ();
++        }
++      else
+         {
+           if (bankCurrent != f->in) invalidateRelative ();
+           bankCurrent = f->in ? f->in : 15;
+           bankScope = (bankView){bankCache.env.item, f->env};
+-          deleted = bank_update (p);
++          deleted = (bankAsmFree && !pl->isInline && gptr_reload (&highCopies, p, next)) || bank_update (p);
+         }
+ 
+       options.verboseAsm = saved_verbose;

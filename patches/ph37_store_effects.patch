@@ -1,0 +1,29 @@
+--- mcs51/peeph.def
++++ mcs51/peeph.def
+@@ -2355,17 +2355,18 @@
+ 	mov	%1,a
+ 	;	Peephole 214.a	removed redundant mov
+ 	add	a,%2
+-} if notSame(%1 %2)
+-
+-replace {
+-	mov	%1,a
+-	add	a,%2
++} if notSame(%1 %2), notVolatile(%1), notSame(%1 '@r0' '@r1')
++
++; An indirect or direct addend can alias the first store.
++replace {
++	mov	%1,a
++	add	a,#%2
+ 	mov	%1,a
+ } by {
+ 	;	Peephole 214.b	removed redundant mov
+-	add	a,%2
+-	mov	%1,a
+-} if notSame(%1 %2)
++	add	a,#%2
++	mov	%1,a
++} if notVolatile(%1), notSame(%1 '@r0' '@r1')
+ 
+ replace {
+ 	mov	r%1,%2

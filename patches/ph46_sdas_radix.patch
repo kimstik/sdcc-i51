@@ -1,0 +1,12 @@
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -499,7 +499,8 @@
+ // A label name rather than an expression such as ".+6" or "(L + 3)".
+ static bool bank_symbol (const char *s, size_t n)
+ {
+-  if (!n || (isdigit ((unsigned char)*s) && s[n - 1] != '$')) return false;
++  // SDAS reads $$, $#, $& and $% as radix prefixes of a number. SDCC names never start with $.
++  if (!n || *s == '$' || (isdigit ((unsigned char)*s) && s[n - 1] != '$')) return false;
+   for (size_t i = 0; i < n; i++) if (!isalnum ((unsigned char)s[i]) && s[i] != '_' && s[i] != '$') return false;
+   return true;
+ }

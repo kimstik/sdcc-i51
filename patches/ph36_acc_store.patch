@@ -1,0 +1,21 @@
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -1455,6 +1455,18 @@
+         {
+           const char* argument = strstr (line, ",") + 1;
+ 
++          /* MOV direct,A is as short as MOV direct,Rn and takes one less
++             machine cycle. The copy can die later; never remove it here. */
++          if (argument[0] == 'r' && argument[1] >= '0' && argument[1] <= '7' &&
++              argEnd (argument) == argument + 2 && tracked[A_IDX].copyClass)
++            {
++              int src = bank_reg_index (argument);
++              if (src >= 0 && tracked[src].copyClass == tracked[A_IDX].copyClass)
++                {
++                  emitcode ("mov", "%.*sa", (int)(argument - (line + 4)), line + 4);
++                  return true;
++                }
++            }
+           rtrack_direct_write (line + 4);
+ 
+           if (argument && !strncmp (argument, "#0x", 3))

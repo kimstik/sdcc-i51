@@ -1,0 +1,36 @@
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -1493,15 +1493,25 @@
+                 {
+                   int src = bank_reg_index (argument);
+                   int orig = copiedFrom[src];
+-                  // B and DPTR bytes can take any Rn directly. Prefer the original
+-                  // over a temporary only if both still denote the same value.
+-                  if (rewrite && (regIdx == B_IDX || regIdx == DPL_IDX || regIdx == DPH_IDX) &&
+-                      *argument == 'r' && register_operand (argument) && orig && track_name (orig) &&
+-                      tracked[src].copyClass && tracked[src].copyClass == tracked[orig].copyClass &&
+-                      tracked[src].copyClass != tracked[regIdx].copyClass && !copiedFrom[orig])
++                  if (rewrite && *argEnd (line + 4) == ',' && *argument == 'r' && register_operand (argument) && argEnd (argument) == lineCodeEnd (argument) &&
++                      tracked[src].copyClass && tracked[src].copyClass != tracked[regIdx].copyClass)
+                     {
+-                      emitcode ("mov", "%s,%s", name, track_name (orig));
+-                      return true;
++                      // An equal A shortens MOV arN,Rm to MOV Rn,A and also feeds B and DPTR directly.
++                      const char *source = NULL;
++                      // A direct SFR store has the same size. Do not extend A's
++                      // lifetime if it was itself a temporary copy of the source.
++                      if (tracked[src].copyClass == tracked[A_IDX].copyClass &&
++                          (regIdx >= REG_RAM || (src >= REG_RAM && copiedFrom[A_IDX] != src)))
++                        source = "a";
++                      // Otherwise prefer the original Rn over a temporary when the encoding permits it.
++                      else if ((regIdx == B_IDX || regIdx == DPL_IDX || regIdx == DPH_IDX) && orig && !copiedFrom[orig] &&
++                               tracked[src].copyClass == tracked[orig].copyClass)
++                        source = track_name (orig);
++                      if (source)
++                        {
++                          emitcode ("mov", "%s,%s", name, source);
++                          return true;
++                        }
+                     }
+                   if (rtrack_data_copy_dst_src (regIdx, src) && rewrite && register_operand (argument))
+                     {

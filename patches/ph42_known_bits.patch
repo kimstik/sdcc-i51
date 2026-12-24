@@ -1,0 +1,799 @@
+--- mcs51/ralloc.h
++++ mcs51/ralloc.h
+@@ -60,8 +60,8 @@
+ 
+   struct rtrackState
+   {
+-    unsigned valueKnown:1;
+-    unsigned char value;        /* only valid when valueKnown is set */
++    unsigned knownMask:8;       /* 0 for unknown, 0xff for an exact byte */
++    unsigned char value;        /* zero outside knownMask */
+     char *symbol;               /* holds symbol if value is known by symbol */
+     unsigned char copyClass;    /* registers sharing a nonzero class hold the same value */
+   }
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -118,7 +118,12 @@
+ {
+   if (!s) return false;
+   while (isspace ((unsigned char)*s)) s++;
+-  const char *end = argEnd (s);
++  // Keep a whole immediate expression: it cannot access DATA, but the
++  // first term alone cannot determine the value written to PSW.
++  const char *end = *s == '#' ? s + strcspn (s, ",;") : argEnd (s);
++  // Whitespace may introduce an expression, not just end an operand.
++  const char *tail = end + strspn (end, " \t");
++  if (*tail && *tail != ',' && *tail != ';') return false;
+   while (end > s && isspace ((unsigned char)end[-1])) end--;
+   if (end == s || end - s >= size) return false;
+   memcpy (out, s, end - s);
+@@ -142,7 +147,8 @@
+     int byte = bank_address (op, v, false);
+     return byte >= 0x80 && !(byte & 7) ? byte + n : -1;
+   }
+-  if (!strcmp (op, "psw")) return 0xd0;
++  if (!STRCASECMP (op, "sp")) return 0x81;
++  if (!STRCASECMP (op, "psw")) return 0xd0;
+   if (!strcmp (op, "acc") || !strcmp (op, "a")) return 0xe0;
+   if (!strcmp (op, "b")) return 0xf0;
+   if (!strcmp (op, "dpl")) return 0x82;
+@@ -204,6 +210,7 @@
+   return -1;
+ }
+ 
++static bool stackMayAlias;                        // SP may have left the linker-allocated stack
+ static bool bankPswC;                              // C code of the function names PSW or an RS bit
+ 
+ static void bank_data (const symbol *sym)
+@@ -229,6 +236,8 @@
+       (SPEC_SCLS (sym->etype) == S_SFR || SPEC_SCLS (sym->etype) == S_SBIT || SPEC_SCLS (sym->etype) == S_DATA || SPEC_SCLS (sym->etype) == S_IDATA))
+     {
+       bank_env_push (&bankAbsolute, sym->rname, SPEC_ADDR (sym->etype));
++      // SP named in C can move the stack anywhere, including over the reserved bank.
++      if (SPEC_SCLS (sym->etype) == S_SFR && SPEC_ADDR (sym->etype) == 0x81) stackMayAlias = true;
+       // PSW byte or its RS1/RS0 bits: the function may select another bank in C
+       if (SPEC_ADDR (sym->etype) == (SPEC_SCLS (sym->etype) == S_SBIT ? 0xd3 : 0xd0) || (SPEC_SCLS (sym->etype) == S_SBIT && SPEC_ADDR (sym->etype) == 0xd4))
+         bankPswC = true;
+@@ -240,7 +249,7 @@
+ 
+ // An assembler expression can enter the middle of a sequence, even in
+ // another INLINEASM. Check the original iCode before genInline consumes it.
+-static bool layoutSensitive (const char *text)
++static bool layoutSensitive (const char *text, bool *stack)
+ {
+   bool literalDptr = false;
+   while (*text)
+@@ -287,6 +296,9 @@
+       bool mov = opLen == 3 && !STRNCASECMP (p, "mov", 3);
+       p += opLen;
+       while (isspace ((unsigned char)*p)) p++;
++      // A register-only destination cannot move SP. Other inline code
++      // may alter the stack even without naming SP (e.g. POP).
++      if (stack && !(mov && p[0] == 'r' && p[1] >= '0' && p[1] <= '7' && p[2] == ',')) *stack = true;
+       // A symbolic or inherited DPTR may point at this function's code.
+       if (movc) {
+         if (!previousLiteral || STRCASECMP (p, "a,@a+dptr")) return true;
+@@ -327,15 +339,17 @@
+   bank_env_clear (&bankAbsolute);
+   bank_env_clear (&bankData);
+   bankPswC = false;
++  stackMayAlias = false;
+   preserveLayout = false;
+   for (; lic; lic = lic->next) {
+     if (lic->op == INLINEASM) {
+       asmFree = false;
+-      if (IC_INLINE (lic) && layoutSensitive (IC_INLINE (lic))) preserveLayout = true;
++      if (IC_INLINE (lic) && layoutSensitive (IC_INLINE (lic), &stackMayAlias)) preserveLayout = true;
+     }
+     bank_object (lic->left); bank_object (lic->right); bank_object (lic->result);
+   }
+   bankAsmFree = asmFree;
++  stackMayAlias |= preserveLayout;
+   bankEntryCount = bankAliases.count;
+   bankEntry = currFunc && !IFFUNC_ISNAKED (currFunc->type) && !IFFUNC_ISISR (currFunc->type) ? 1u << FUNC_REGBANK (currFunc->type) : 15;
+   // Generated code selects another bank only around a call and restores it right after (genCall swapBanks),
+@@ -403,13 +417,27 @@
+     *barrier = true; return 15;
+   }
+   bool bit = !strcmp (inst, "setb") || !strcmp (inst, "clr") || !strcmp (inst, "cpl") || !strcmp (inst, "jbc");
+-  if (!bank_operand (lineArg (&node, 0), dst, sizeof (dst))) return in;
+-  bool haveSrc = bank_operand (lineArg (&node, 1), src, sizeof (src));
++  const char *first = lineArg (&node, 0), *second = lineArg (&node, 1);
++  if (!first) return in;
++  bool haveSrc = bank_operand (second, src, sizeof (src));
++  if (!bank_operand (first, dst, sizeof (dst)) || (second && !haveSrc)) {
++    // Even an unparsed expression can be a write to SP.
++    stackMayAlias = true;
++    *barrier = true; return 15;
++  }
+   if (!strcmp (inst, "mov") && haveSrc && (!strcmp (src, "c") || !strcmp (src, "cy"))) bit = true;
+   int addr = bank_address (dst, v, bit);
+-  if (!strcmp (inst, "xch") && haveSrc && bank_address (src, v, false) == 0xd0) addr = 0xd0;
++  if (!strcmp (inst, "xch") && haveSrc) {
++    // XCH writes its second operand too. Check that address, not A.
++    strcpy (dst, src);
++    addr = bank_address (dst, v, false);
++  }
+   bool writes = !strcmp (inst, "mov") || !strcmp (inst, "pop") || !strcmp (inst, "inc") || !strcmp (inst, "dec") ||
+     !strcmp (inst, "anl") || !strcmp (inst, "orl") || !strcmp (inst, "xrl") || !strcmp (inst, "xch") || !strcmp (inst, "djnz") || bit;
++  // SP writes can put even the reserved register bank under PUSH or CALL.
++  // Generated code moves SP only within the linker-allocated stack (frames,
++  // pushes). Inline assembler or external rules may set it anywhere.
++  if (writes && !bit && addr == 0x81 && (!bankAsmFree || options.peep_file)) stackMayAlias = true;
+   if (writes && addr < 0 && dst[0] != '@' && !(dst[0] == 'r' && dst[1] >= '0' && dst[1] <= '7' && !dst[2]) &&
+       strcmp (dst, "a") && strcmp (dst, "b") && strcmp (dst, "dptr") && strcmp (dst, "c") && strcmp (dst, "cy") && !bank_other_sfr (dst)) {
+     const symbol *sym = directOperandSymbol (dst);
+@@ -418,7 +446,10 @@
+     if (!bit && bankAsmFree && !strcmp (dst, "bp")) return in;
+     // Without inline assembly every other C name is a relocatable object: direct DATA addresses below 0x80, never PSW.
+     // Do not assume DATA is separate from registers of an unknown or explicitly selected bank.
+-    if (!sym && !(bankAsmFree && dst[0] == '_') && (bit || in == 15 || in != bankEntry || !bank_data_offset (dst, v))) { *barrier = true; return 15; }
++    if (!sym && !(bankAsmFree && dst[0] == '_') && (bit || in == 15 || in != bankEntry || !bank_data_offset (dst, v))) {
++      if (!bit) stackMayAlias = true;
++      *barrier = true; return 15;
++    }
+   }
+   if (!writes || !((!bit && addr == 0xd0) || (bit && (addr == 0xd3 || addr == 0xd4)))) return in;
+   *barrier = true;
+@@ -722,6 +753,17 @@
+     }
+   }
+   return true;
++}
++
++// For ANL and ORL these bits are fixed by the operand alone.
++static unsigned char forced_bits (char op, unsigned char rhs)
++{
++  return op == 'a' ? ~rhs : rhs;
++}
++
++static bool byte_differs (unsigned value, unsigned mask, unsigned expected)
++{
++  return ((value ^ expected) & mask) != 0;
+ }
+ 
+ // A rule touching registers must stay within one known bank whose arN equates name its registers, for the matched and the replacement lines.
+@@ -828,12 +870,22 @@
+   return name ? name : "ram";
+ }
+ 
+-static int indirect_address (const char *op)
++static bool rtrack_exact (unsigned idx)
++{
++  return tracked[idx].knownMask == 0xff;
++}
++
++static int indirect_pointer (const char *op)
+ {
+   if (strcmp (op, "@r0") && strcmp (op, "@r1"))
+     return -1;
+-  int ptr = rx_slot (op[2] - '0');
+-  return ptr >= 0 && tracked[ptr].valueKnown ? tracked[ptr].value : -1;
++  return rx_slot (op[2] - '0');
++}
++
++static int indirect_address (const char *op)
++{
++  int ptr = indirect_pointer (op);
++  return ptr >= 0 && rtrack_exact (ptr) ? tracked[ptr].value : -1;
+ }
+ 
+ /* An address match proves aliasing, not permission to remove a memory
+@@ -865,7 +917,7 @@
+   assert (idx >= 0);
+   assert (idx < TRACK_COUNT);
+ 
+-  if (tracked[idx].symbol || tracked[idx].valueKnown)
++  if (tracked[idx].symbol || tracked[idx].knownMask)
+     {
+       DD(emitcode (";", "\t%s=?", track_debug_name (idx)););
+     }
+@@ -880,13 +932,13 @@
+ }
+ 
+ 
+-static void rtrack_data_set_val (const unsigned int idx, const unsigned char value)
++static void rtrack_data_set_bits (unsigned idx, unsigned char value, unsigned char mask)
+ {
+   assert (idx >= 0);
+   assert (idx < TRACK_COUNT);
+ 
+-  tracked[idx].value = value;
+-  tracked[idx].valueKnown = 1;
++  tracked[idx].value = value & mask;
++  tracked[idx].knownMask = mask;
+   tracked[idx].copyClass = 0;
+ 
+   /* in case it was set by symbol, unset symbol */
+@@ -896,9 +948,12 @@
+       tracked[idx].symbol = NULL;
+     }
+ 
+-  DD(emitcode (";", "\t%s=#0x%02x",
+-                    track_debug_name (idx),
+-                    tracked[idx].value););
++  DD(emitcode (";", "\t%s=#0x%02x/0x%02x", track_debug_name (idx), tracked[idx].value, mask););
++}
++
++static void rtrack_data_set_val (unsigned idx, unsigned char value)
++{
++  rtrack_data_set_bits (idx, value, 0xff);
+ }
+ 
+ 
+@@ -909,7 +964,7 @@
+ 
+   /* in case it was set by value, unset value */
+   tracked[idx].value = 0;
+-  tracked[idx].valueKnown = 0;
++  tracked[idx].knownMask = 0;
+   tracked[idx].copyClass = 0;
+ 
+   /* eventually free a previous symbol */
+@@ -927,7 +982,7 @@
+ 
+ static int rtrack_data_is_same (const unsigned int idxdst, const unsigned int idxsrc)
+ {
+-  return ((tracked[idxdst].valueKnown && tracked[idxsrc].valueKnown) &&
++  return ((rtrack_exact (idxdst) && rtrack_exact (idxsrc)) &&
+           (tracked[idxdst].value      == tracked[idxsrc].value)) ||
+          ((tracked[idxdst].symbol && tracked[idxsrc].symbol) &&
+          !strcmp (tracked[idxdst].symbol, tracked[idxsrc].symbol));
+@@ -997,6 +1052,24 @@
+     }
+ }
+ 
++/* Snapshot the pointer before invalidating any possible alias of itself. */
++static void invalidateIdata (int ptr)
++{
++  if (ptr < 0 || !tracked[ptr].knownMask)
++    {
++      invalidateAllRx ();
++      return;
++    }
++  unsigned mask = tracked[ptr].knownMask, value = tracked[ptr].value;
++  if (value >= 32) return; // A known high bit rules out every bank.
++  for (unsigned addr = 0; addr < 32; addr++)
++    if (!byte_differs (value, mask, addr))
++      {
++        rtrack_data_unset (REG_RAM + addr);
++        if (bankCurrent & (1u << (addr / 8)))
++          rtrack_data_unset (R0_IDX - (addr & 7));
++      }
++}
+ 
+ /* a write to a direct or indirect operand: forget the tracked registers it
+    can reach through an sfr, an sfr bit, an absolute address or @Ri */
+@@ -1005,14 +1078,14 @@
+   char name[SDCC_NAME_MAX + 16], base[SDCC_NAME_MAX + 16];
+   unsigned int addr, size = 1;
+   const symbol *sym;
++  operand += strspn (operand, " \t");
+   const size_t len = argEnd (operand) - operand;
+   int off;
+ 
+   /* idata at 0x00..0x1f is register bank memory */
+   if (*operand == '@')
+     {
+-      if (!bank_operand (operand, name, sizeof (name)) || indirect_address (name) < 0)
+-        invalidateAllRx ();
++      invalidateIdata (bank_operand (operand, name, sizeof (name)) ? indirect_pointer (name) : -1);
+       return;
+     }
+   if (len >= sizeof (name))
+@@ -1086,11 +1159,11 @@
+ 
+   DD
+   (
+-    if ((NULL != tracked[idxsrc].symbol) || tracked[idxsrc].valueKnown)
++    if ((NULL != tracked[idxsrc].symbol) || tracked[idxsrc].knownMask)
+       {
+         D(emitcode (";", "\t%s=%s", track_debug_name (idxdst), track_debug_name (idxsrc)));
+       }
+-    else if (tracked[idxdst].symbol || tracked[idxdst].valueKnown)
++    else if (tracked[idxdst].symbol || tracked[idxdst].knownMask)
+       {
+         D(emitcode (";", "\t%s=*",track_debug_name (idxdst)));
+       }
+@@ -1119,9 +1192,6 @@
+   if (!tracked[idxsrc].copyClass)
+     tracked[idxsrc].copyClass = rtrack_new_class ();
+ 
+-  tracked[idxdst].valueKnown = tracked[idxsrc].valueKnown;
+-  tracked[idxdst].value      = tracked[idxsrc].value;
+-
+   if (tracked[idxdst].symbol)
+     {
+       Safe_free (tracked[idxdst].symbol);
+@@ -1150,10 +1220,10 @@
+     s[0] = 0;
+     for (i = 0; i < TRACK_COUNT; i++)
+       {
+-        if (tracked[i].valueKnown)
++        if (tracked[i].knownMask)
+           {
+-            column += sprintf(s + column, "%s%s:#0x%02x",
+-                              column?" ":"", track_debug_name (i), tracked[i].value);
++            column += sprintf(s + column, "%s%s:#0x%02x/0x%02x",
++                              column?" ":"", track_debug_name (i), tracked[i].value, tracked[i].knownMask);
+           }
+         if (NULL != tracked[i].symbol)
+           {
+@@ -1276,12 +1346,12 @@
+               /* check literal mov to register */
+               if (0 <= value)
+                 {
+-                  if (rewrite && tracked[regIdx].valueKnown && (value == tracked[regIdx].value))
++                  if (rewrite && rtrack_exact (regIdx) && (value == tracked[regIdx].value))
+                     {
+                       D(emitcode (";", "genFromRTrack removed\t%s", line));
+                       return true;
+                     }
+-                  if (rewrite && tracked[A_IDX].valueKnown && (value == tracked[A_IDX].value) &&
++                  if (rewrite && rtrack_exact (A_IDX) && (value == tracked[A_IDX].value) &&
+                       (regIdx != A_IDX) && (regIdx != DPL_IDX) && (regIdx != DPH_IDX))
+                       /* ignore DPL/DPH for now as peephole rule for MOV DPTR is much better */
+                     {
+@@ -1291,7 +1361,7 @@
+                       emitcode ("mov", "%s,a", name);
+                       return true;
+                     }
+-                  else if (rewrite && tracked[regIdx].valueKnown && (value == tracked[regIdx].value + 1) &&
++                  else if (rewrite && rtrack_exact (regIdx) && (value == tracked[regIdx].value + 1) &&
+                            ((regIdx != A_IDX) || (0xff != tracked[regIdx].value)))
+                     {
+                       /* occurs in regression test mcs51-small */
+@@ -1299,7 +1369,7 @@
+                       emitcode ("inc", "%s", name);
+                       modified = true;
+                     }
+-                  else if (rewrite && tracked[regIdx].valueKnown && (value == tracked[regIdx].value - 1) &&
++                  else if (rewrite && rtrack_exact (regIdx) && (value == tracked[regIdx].value - 1) &&
+                            ((regIdx != A_IDX) || (0x01 != tracked[regIdx].value)))
+                     {
+                       /* does not occur in regression test mcs51-small */
+@@ -1357,8 +1427,8 @@
+             {
+               bool foundshortcut = 0;
+ 
+-              if ( tracked[DPH_IDX].valueKnown &&
+-                   tracked[DPL_IDX].valueKnown &&
++              if (rtrack_exact (DPH_IDX) &&
++                   rtrack_exact (DPL_IDX) &&
+                   (tracked[DPH_IDX].value == (value >> 8)) &&
+                   (tracked[DPL_IDX].value == (value & 0xff)))
+                 {
+@@ -1368,8 +1438,8 @@
+                 }
+ 
+               if (!foundshortcut &&
+-                   tracked[DPH_IDX].valueKnown &&
+-                   tracked[DPL_IDX].valueKnown)
++                   rtrack_exact (DPH_IDX) &&
++                   rtrack_exact (DPL_IDX))
+                 {
+                   /* some instructions are shorter than mov dptr,#0xabcd */
+                   const struct
+@@ -1416,7 +1486,7 @@
+                 }
+ 
+               if (!foundshortcut &&
+-                   tracked[DPH_IDX].valueKnown &&
++                   rtrack_exact (DPH_IDX) &&
+                   (tracked[DPH_IDX].value == (value >> 8)))
+                 {
+                   char s[32];
+@@ -1432,7 +1502,7 @@
+                     }
+                 }
+               if (!foundshortcut &&
+-                   tracked[DPL_IDX].valueKnown &&
++                   rtrack_exact (DPL_IDX) &&
+                   (tracked[DPL_IDX].value == (value & 0xff)))
+                 {
+                   char s[32];
+@@ -1496,6 +1566,15 @@
+           return false;
+         }
+ 
++      // A numeric DATA destination above register RAM and below the SFRs
++      // cannot change a tracked byte. Keep the store and its source read.
++      if (!strncmp (line, "mov\t", 4) && isdigit ((unsigned char)line[4]))
++        {
++          char *end;
++          long addr = asmNumber (line + 4, &end);
++          if (*end == ',' && addr >= 0x20 && addr < 0x80) return false;
++        }
++
+       /* move direct to symbol */
+       if (!strncmp (line, "mov\t_", 5) ||
+           !strncmp (line, "mov\t(", 5))
+@@ -1567,8 +1646,8 @@
+     {
+       if (!strcmp (line, "inc\tdptr"))
+         {
+-          if (tracked[DPH_IDX].valueKnown &&
+-              tracked[DPL_IDX].valueKnown)
++          if (rtrack_exact (DPH_IDX) &&
++              rtrack_exact (DPL_IDX))
+             {
+               int val = (tracked[DPH_IDX].value << 8) | tracked[DPL_IDX].value;
+               val += 1;
+@@ -1587,7 +1666,7 @@
+               /* any change of psw can switch the register bank */
+               if (regIdx == PSW_IDX)
+                 invalidateAllRx ();
+-              if (tracked[regIdx].valueKnown)
++              if (rtrack_exact (regIdx))
+                 rtrack_data_set_val (regIdx, (unsigned char) (tracked[regIdx].value + 1));
+               else
+                 /* explicitly unsetting (could be known by symbol).
+@@ -1634,7 +1713,8 @@
+      r2 is known to be 8 */
+   if (!strncmp (line, "cjne\t", 5))
+     {
+-      int regIdx = bank_reg_index (line + 5);
++      // CJNE @Ri compares a memory read, not an immutable register value.
++      int regIdx = register_operand (line + 5) ? bank_reg_index (line + 5) : -1;
+       if (0 <= regIdx)
+         {
+           const char *argument = strstr (line, ",") + 1;
+@@ -1708,93 +1788,30 @@
+       return false;
+     }
+ 
+-  /* other operations on acc that can be tracked */
+-  if (!strncmp (line, "add\ta,", 6) ||
+-      !strncmp (line, "anl\ta,", 6) ||
+-      !strncmp (line, "orl\ta,", 6) ||
+-      !strncmp (line, "xrl\ta,", 6) ||
+-      !strcmp (line, "cpl\ta"))
+-    {
+-      if (tracked[A_IDX].valueKnown)
+-        {
+-          if (!strncmp (line, "add\ta,", 6))
+-            {
+-              int regIdx = bank_reg_index (line + 6);
+-
+-              if (0 <= regIdx && tracked[regIdx].valueKnown)
+-                {
+-                  rtrack_data_set_val (A_IDX, (unsigned char) (tracked[A_IDX].value + tracked[regIdx].value));
+-                  return false;
+-                }
+-              else if (('#' == line[6]) && (0 <= valuefromliteral (line + 7)))
+-                {
+-                  rtrack_data_set_val (A_IDX, (unsigned char) (tracked[A_IDX].value + valuefromliteral (line + 7)));
+-                  return false;
+-                }
+-            }
+-
+-          if (!strncmp (line, "anl\ta,", 6))
+-            {
+-              int regIdx = bank_reg_index (line + 6);
+-
+-              if (0 <= regIdx && tracked[regIdx].valueKnown)
+-                {
+-                  rtrack_data_set_val (A_IDX, (unsigned char) (tracked[A_IDX].value & tracked[regIdx].value));
+-                  return false;
+-                }
+-              else if (('#' == line[6]) && (0 <= valuefromliteral (line + 7)))
+-                {
+-                  rtrack_data_set_val (A_IDX, (unsigned char) (tracked[A_IDX].value & valuefromliteral (line + 7)));
+-                  return false;
+-                }
+-            }
+-
+-          if (!strncmp (line, "orl\ta,", 6))
+-            {
+-              int regIdx = bank_reg_index (line + 6);
+-
+-              if (0 <= regIdx && tracked[regIdx].valueKnown)
+-                {
+-                  rtrack_data_set_val (A_IDX, (unsigned char) (tracked[A_IDX].value | tracked[regIdx].value));
+-                  return false;
+-                }
+-              else if (('#' == line[6]) && (0 <= valuefromliteral (line + 7)))
+-                {
+-                  rtrack_data_set_val (A_IDX, (unsigned char) (tracked[A_IDX].value | valuefromliteral (line + 7)));
+-                  return false;
+-                }
+-            }
+-
+-          if (!strncmp (line, "xrl\ta,", 6))
+-            {
+-              int regIdx = bank_reg_index (line + 6);
+-
+-              if (0 <= regIdx && tracked[regIdx].valueKnown)
+-                {
+-                  rtrack_data_set_val (A_IDX, (unsigned char) (tracked[A_IDX].value ^ tracked[regIdx].value));
+-                  return false;
+-                }
+-              else if (('#' == line[6]) && (0 <= valuefromliteral (line + 7)))
+-                {
+-                  rtrack_data_set_val (A_IDX, (unsigned char) (tracked[A_IDX].value ^ valuefromliteral (line + 7)));
+-                  return false;
+-                }
+-            }
+-
+-          if (!strcmp (line, "cpl\ta"))
+-            {
+-              rtrack_data_set_val (A_IDX, (unsigned char) (tracked[A_IDX].value ^ 0xff));
+-              return false;
+-            }
+-
+-          rtrack_data_unset (A_IDX);
+-          return false;
+-        }
++  /* An exact operand can force bits of A even when A is unknown.
++     Never use a tracked address as the value of a memory read. */
++  if (!strncmp (line, "add\ta,", 6) || !strncmp (line, "anl\ta,", 6) ||
++      !strncmp (line, "orl\ta,", 6) || !strncmp (line, "xrl\ta,", 6))
++    {
++      int rhs = line[6] == '#' ? valuefromliteral (line + 7) : -1;
++      if (line[6] != '#' && register_operand (line + 6) && argEnd (line + 6) == lineCodeEnd (line + 6))
++        {
++          int reg = bank_reg_index (line + 6);
++          if (reg >= 0 && rtrack_exact (reg))
++            rhs = tracked[reg].value;
++        }
++      unsigned char value = tracked[A_IDX].value, mask = tracked[A_IDX].knownMask;
++      if (rhs < 0 || rhs > 0xff)
++        rtrack_data_unset (A_IDX);
++      else if (!strncmp (line, "anl", 3) || !strncmp (line, "orl", 3))
++        rtrack_data_set_bits (A_IDX, *line == 'a' ? value & rhs : value | rhs, mask | forced_bits (*line, rhs));
++      else if (!strncmp (line, "xrl", 3))
++        rtrack_data_set_bits (A_IDX, value ^ rhs, mask);
++      else if (rtrack_exact (A_IDX))
++        rtrack_data_set_val (A_IDX, value + rhs);
+       else
+-        {
+-          rtrack_data_unset (A_IDX);
+-          return false;
+-        }
++        rtrack_data_unset (A_IDX);
++      return false;
+     }
+ 
+   /* logic on a register through its direct address: anl ar7,#0x07 */
+@@ -1820,7 +1837,7 @@
+           /* any change of psw can switch the register bank */
+           if (regIdx == PSW_IDX)
+             invalidateAllRx ();
+-          if (tracked[regIdx].valueKnown)
++          if (rtrack_exact (regIdx))
+             rtrack_data_set_val (regIdx, (unsigned char) (tracked[regIdx].value - 1));
+           else
+             /* not handling offset to a symbol. the register no longer copies another */
+@@ -1834,7 +1851,7 @@
+ 
+   if (!strcmp (line, "clr\ta"))
+     {
+-      if (tracked[A_IDX].valueKnown && (0 == tracked[A_IDX].value))
++      if (rtrack_exact (A_IDX) && (0 == tracked[A_IDX].value))
+         {
+           D(emitcode (";", "genFromRTrack removed\t%s", line));
+           modified = true;
+@@ -1845,16 +1862,12 @@
+ 
+   if (!strcmp (line, "cpl\ta"))
+     {
+-      if (tracked[A_IDX].valueKnown)
+-        rtrack_data_set_val (A_IDX, (unsigned char) (~tracked[A_IDX].value));
+-      else
+-        /* in case a holds a symbol */
+-        rtrack_data_unset (A_IDX);
++      rtrack_data_set_bits (A_IDX, ~tracked[A_IDX].value, tracked[A_IDX].knownMask);
+       return false;
+     }
+   if (!strcmp (line, "rl\ta"))
+     {
+-      if (tracked[A_IDX].valueKnown)
++      if (rtrack_exact (A_IDX))
+         rtrack_data_set_val (A_IDX, (unsigned char) ((tracked[A_IDX].value<<1) |
+                                     (tracked[A_IDX].value>>7)));
+       else
+@@ -1863,7 +1876,7 @@
+     }
+   if (!strcmp (line, "rr\ta"))
+     {
+-      if (tracked[A_IDX].valueKnown)
++      if (rtrack_exact (A_IDX))
+         rtrack_data_set_val (A_IDX, (unsigned char) ((tracked[A_IDX].value>>1) |
+                                     (tracked[A_IDX].value<<7)));
+       else
+@@ -1872,7 +1885,7 @@
+     }
+   if (!strcmp (line, "swap\ta"))
+     {
+-      if (tracked[A_IDX].valueKnown)
++      if (rtrack_exact (A_IDX))
+         rtrack_data_set_val (A_IDX, (unsigned char) ((tracked[A_IDX].value>>4) |
+                                     (tracked[A_IDX].value<<4)));
+       else
+@@ -1882,7 +1895,7 @@
+ 
+   if (!strncmp (line, "mul\t", 4))
+     {
+-      if (tracked[A_IDX].valueKnown && tracked[B_IDX].valueKnown)
++      if (rtrack_exact (A_IDX) && rtrack_exact (B_IDX))
+         {
+            unsigned int value = (unsigned int)tracked[A_IDX].value *
+                                 (unsigned int)tracked[B_IDX].value;
+@@ -1900,7 +1913,7 @@
+ 
+   if (!strncmp (line, "div\t", 4))
+     {
+-      if (tracked[A_IDX].valueKnown && tracked[B_IDX].valueKnown && tracked[B_IDX].value)
++      if (rtrack_exact (A_IDX) && rtrack_exact (B_IDX) && tracked[B_IDX].value)
+         {
+            const unsigned char a = tracked[A_IDX].value, b = tracked[B_IDX].value;
+            rtrack_data_set_val (A_IDX, a / b);
+@@ -1921,37 +1934,26 @@
+         {
+           /* The three-byte generic helper uses @R0 only for near stores.
+              DPL is the entire IDATA address. R0 is restored by the helper. */
+-          int tag = tracked[B_IDX].valueKnown ? tracked[B_IDX].value & 0xe0 : -1;
+-          if (tag < 0 || tag == port->gp_tags.tag_near)
+-            {
+-              if (!tracked[DPL_IDX].valueKnown)
+-                invalidateAllRx ();
+-              else if (tracked[DPL_IDX].value < 32)
+-                {
+-                  unsigned addr = tracked[DPL_IDX].value;
+-                  rtrack_data_unset (REG_RAM + addr);
+-                  if (bankCurrent & (1u << (addr / 8)))
+-                    rtrack_data_unset (R0_IDX - (addr & 7));
+-                }
+-            }
++          if (!byte_differs (tracked[B_IDX].value, tracked[B_IDX].knownMask & 0xe0, port->gp_tags.tag_near))
++            invalidateIdata (DPL_IDX);
+         }
+       if (!strcmp (line, "lcall\t__gptrget") || !strcmp (line, "lcall\t__gptrput"))
+         {
+           /* Near and paged accesses use DPH as scratch and return zero there. */
+-          if (tracked[B_IDX].valueKnown)
++          if (rtrack_exact (B_IDX))
+             {
+               if ((tracked[B_IDX].value & 0xc0) == port->gp_tags.tag_near)
+                 rtrack_data_set_val (DPH_IDX, 0);
+             }
+-          else if (!tracked[DPH_IDX].valueKnown || tracked[DPH_IDX].value)
++          else if (!rtrack_exact (DPH_IDX) || tracked[DPH_IDX].value)
+             rtrack_data_unset (DPH_IDX);
+           if (!strcmp (line, "lcall\t__gptrget")) rtrack_data_unset (A_IDX);
+           return false;
+         }
+       if (!strcmp (line, "lcall\t__decdptr"))
+         {
+-          if (tracked[DPH_IDX].valueKnown &&
+-              tracked[DPL_IDX].valueKnown)
++          if (rtrack_exact (DPH_IDX) &&
++              rtrack_exact (DPL_IDX))
+             {
+               int val = (tracked[DPH_IDX].value << 8) | tracked[DPL_IDX].value;
+               val -= 1;
+@@ -2040,8 +2042,9 @@
+   unsigned unreserved = bank_number (bankEntry) < 0 ? 15 : 15 & ~bankEntry;
+   if (lineIsInst (&node, "push") || lineIsInst (&node, "lcall") || lineIsInst (&node, "acall"))
+     {
+-      invalidateBanks (unreserved);
+-      if (bankCurrent & unreserved) invalidateRelative ();
++      unsigned mask = stackMayAlias ? 15 : unreserved;
++      invalidateBanks (mask);
++      if (bankCurrent & mask) invalidateRelative ();
+     }
+   for (int n = 0; n < 2; n++) {
+     const char *o = op[n];
+@@ -2189,7 +2192,7 @@
+         if (regs[i].symbol)
+           Safe_free (regs[i].symbol);
+         regs[i].symbol = NULL;
+-        regs[i].valueKnown = 1;
++        regs[i].knownMask = 0xff;
+         regs[i].value = 0;
+       }
+ }
+@@ -2221,10 +2224,18 @@
+   return false;
+ }
+ 
+-/* both states hold the same known value or symbol */
+-static bool rtrack_state_same (const struct rtrackState *x, const struct rtrackState *y)
+-{
+-  return x->valueKnown && y->valueKnown && x->value == y->value || x->symbol && y->symbol && !strcmp (x->symbol, y->symbol);
++/* Only bits known and equal on both paths survive. Copy classes join separately. */
++static void rtrack_join (unsigned idx, const struct rtrackState *other)
++{
++  struct rtrackState *reg = &tracked[idx];
++  if (reg->symbol)
++    {
++      if (!other->symbol || strcmp (reg->symbol, other->symbol))
++        rtrack_data_unset (idx);
++      return;
++    }
++  reg->knownMask &= other->knownMask & ~(reg->value ^ other->value);
++  reg->value &= reg->knownMask;
+ }
+ 
+ /* a label line: when every way into it is known, that is the jumps already
+@@ -2296,10 +2307,10 @@
+ 
+       for (i = 0; i < TRACK_COUNT; i++)
+         {
+-          for (js = in; js && rtrack_state_same (&tracked[i], &js->regs[i]); js = js->next)
+-            ;
+-          if (js)
+-            rtrack_data_unset (i);
++          for (js = in; js && (tracked[i].knownMask || tracked[i].symbol); js = js->next)
++            rtrack_join (i, &js->regs[i]);
++          if (in && !rtrack_exact (i) && !tracked[i].symbol)
++            copiedFrom[i] = 0;
+           tracked[i].copyClass = class[i];
+         }
+     }
+@@ -2323,7 +2334,7 @@
+ static unsigned gptr_high_copies (void)
+ {
+   unsigned mask = 0;
+-  if (bankCurrent == bankEntry && bank_number (bankEntry) >= 0 && tracked[DPH_IDX].copyClass)
++  if (!stackMayAlias && bankCurrent == bankEntry && bank_number (bankEntry) >= 0 && tracked[DPH_IDX].copyClass)
+     for (unsigned n = 0; n < 8; n++)
+       if (tracked[rx_slot (n)].copyClass == tracked[DPH_IDX].copyClass)
+         mask |= 1u << n;
+@@ -2434,7 +2445,8 @@
+ 
+       /* a jump carries the state before it to its label; djnz and jbc
+          change a register on the way, jmp @a+dptr names no label */
+-      if (*p == 'j' && strncmp (p, "jbc\t", 4) && strncmp (p, "jmp\t", 4) || !strncmp (p + 1, "jmp\t", 4) || !strncmp (p, "cjne\t", 5))
++      lineNode jump = {0}; jump.line = (char *)p;
++      if ((*p == 'j' && !lineIsInst (&jump, "jbc") && !lineIsInst (&jump, "jmp")) || !strncmp (p + 1, "jmp\t", 4) || !strncmp (p, "cjne\t", 5))
+         {
+           size_t len;
+           const char *label = rtrack_jump_label (p, &len);
+@@ -2570,7 +2582,7 @@
+         {
+           /* try to get from acc */
+           reg_info *r = &regs8051[A_IDX];
+-          if (tracked[A_IDX].valueKnown && tracked[A_IDX].value == val)
++          if (rtrack_exact (A_IDX) && tracked[A_IDX].value == val)
+             {
+               D(emitcode (";", "genFromRTrack 0x%02x==%s", val, r->name));
+               return r->name;
+@@ -2581,7 +2593,7 @@
+               int slot = rx_slot (7 - i);
+               if (slot < 0) break;
+               reg_info *r = &regs8051[rx_num_to_idx(i)];
+-              if (tracked[slot].valueKnown &&
++              if (rtrack_exact (slot) &&
+                   tracked[slot].value == val)
+                 {
+                   D(emitcode (";", "genFromRTrack 0x%02x==%s", val, r->name));
+@@ -2619,9 +2631,7 @@
+       if (val >= 0 && val <= 0xff)
+         {
+           /* prefer mov a,#0x00 */
+-          if (val == 0 &&
+-              ((tracked[A_IDX].valueKnown && tracked[A_IDX].value != 0) ||
+-               !tracked[A_IDX].valueKnown))
++          if (val == 0 && (!rtrack_exact (A_IDX) || tracked[A_IDX].value != 0))
+             {
+               /* peepholes convert to clr a */
+               /* (regression test suite is slightly larger if "clr a" is used here) */
+@@ -2629,7 +2639,7 @@
+               return 1;
+             }
+ 
+-          if (tracked[A_IDX].valueKnown)
++          if (rtrack_exact (A_IDX))
+             {
+               /* already there? */
+               if (val == tracked[A_IDX].value)
+@@ -2701,7 +2711,7 @@
+               if (slot < 0) break;
+               reg_info *r = &regs8051[rx_num_to_idx(i)];
+ 
+-                if (tracked[A_IDX].valueKnown && tracked[slot].valueKnown)
++                if (rtrack_exact (A_IDX) && rtrack_exact (slot))
+                   {
+                     /* calculate with a single byte instruction from R0..R7? */
+                     if (val == (tracked[A_IDX].value | tracked[slot].value))

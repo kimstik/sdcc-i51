@@ -110,7 +110,8 @@ check test_1032_mask            FIRE "1032: OR absorbs cleared bits" '<rule 1032
 check test_1032_incomplete      KEEP "1032: cleared bits not all restored" '<rule 1032 '
 check test_1032_expression_left KEEP "1032: expression in first mask" '<rule 1032 '
 check test_1032_expression_right KEEP "1032: expression in second mask" '<rule 1032 '
-check test_1032_radix           KEEP "1032: numeric parsers disagree" '<rule 1032 '
+check test_1032_radix           FIRE "1032: decimal 037 OR 0xda is 0xff" '<rule 1032 '
+check test_1032_octal           KEEP "1032: octal 0q37 leaves bit 5 clear" '<rule 1032 '
 
 echo ""
 echo "=== Old-value decrement forwarding ==="
@@ -219,7 +220,8 @@ check test_1040_low_mask           KEEP "1040: result written to DPTR"          
 check test_1040_three              KEEP "1040: three doublings outside scope"         '<rule 1040'
 check test_1040_mask_0x80          KEEP "1040: mask reaches bit 7"                    '<rule 1040'
 check test_1040_symbol_mask        KEEP "1040: symbolic mask"                         '<rule 1040'
-check test_1040_radix              KEEP "1040: numeric parsers disagree"              '<rule 1040'
+check test_1040_radix              FIRE "1040b: decimal 077 fits before doubling"     '<rule 1040b '
+check test_1040_octal              KEEP "1040: octal 0q200 reaches bit 7"              '<rule 1040'
 check test_1040_same_register      KEEP "1040: high and low coincide"                 '<rule 1040'
 check test_1040_entry              KEEP "1040: alternate entry into shift"            '<rule 1040'
 

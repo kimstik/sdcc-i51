@@ -1,0 +1,48 @@
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -774,6 +774,8 @@
+    alias is written. Never assume any particular physical bank for them. */
+ enum { REG_RAM = END_IDX, TRACK_COUNT = REG_RAM + 32 };
+ static struct rtrackState tracked[TRACK_COUNT];
++// A hint for choosing a source, never evidence of equality.
++static unsigned char copiedFrom[TRACK_COUNT];
+ 
+ static int rx_slot (unsigned n)
+ {
+@@ -843,6 +845,7 @@
+       Safe_free (tracked[idx].symbol);
+     }
+ 
++  copiedFrom[idx] = 0;
+   memset (&tracked[idx], 0, sizeof tracked[idx]);
+ }
+ 
+@@ -1096,6 +1099,7 @@
+     }
+ 
+   memcpy (&tracked[idxdst], &tracked[idxsrc], sizeof tracked[idxdst]);
++  copiedFrom[idxdst] = idxsrc >= REG_RAM ? idxsrc : 0;
+ 
+   if (tracked[idxsrc].symbol)
+     {
+@@ -1286,7 +1290,19 @@
+               // Resolve @Ri destinations, but give each load a fresh value.
+               else if (*argument != '@' && 0 <= bank_reg_index (argument))
+                 {
+-                  if (rtrack_data_copy_dst_src (regIdx, bank_reg_index (argument)) && rewrite && register_operand (argument))
++                  int src = bank_reg_index (argument);
++                  int orig = copiedFrom[src];
++                  // B and DPTR bytes can take any Rn directly. Prefer the original
++                  // over a temporary only if both still denote the same value.
++                  if (rewrite && (regIdx == B_IDX || regIdx == DPL_IDX || regIdx == DPH_IDX) &&
++                      *argument == 'r' && register_operand (argument) && orig && track_name (orig) &&
++                      tracked[src].copyClass && tracked[src].copyClass == tracked[orig].copyClass &&
++                      tracked[src].copyClass != tracked[regIdx].copyClass && !copiedFrom[orig])
++                    {
++                      emitcode ("mov", "%s,%s", name, track_name (orig));
++                      return true;
++                    }
++                  if (rtrack_data_copy_dst_src (regIdx, src) && rewrite && register_operand (argument))
+                     {
+                       D(emitcode (";", "genFromRTrack removed\t%s", line));
+                       return true;

@@ -1,0 +1,76 @@
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -2718,7 +2718,8 @@
+ /*-----------------------------------------------------------------*/
+ /* parseSymAddr - parse an SDCC symbolic address operand into a    */
+ /* (symbol, byte offset) pair. Accepted forms:                     */
+-/*   "(_sym + 0xNN)", "(_sym - NN)", "_sym", "0xNN", "NN"          */
++/*   "(_sym + 0xNN)", "(_sym - NN)", "_sym", "0xNN", "NN",         */
++/*   "((_sym + 0xNN) + N)"                                         */
+ /* For a purely numeric operand sym is set to the empty string.    */
+ /* Returns true on success, false on parse failure.                */
+ /*-----------------------------------------------------------------*/
+@@ -2741,8 +2742,44 @@
+   while (*p == ' ' || *p == '\t')
+     p++;
+ 
++  /* struct and union members nest offsets: ((_s + 0x0002) + 1) */
++  if (hasParen && *p == '(')
++    {
++      char inner[SDCC_NAME_MAX + 32];
++      const char *q = p;
++      int depth = 0;
++
++      do
++        depth += (*q == '(') - (*q == ')');
++      while (*++q && depth);
++      if (depth || (size_t) (q - p) >= sizeof (inner))
++        return false;
++      memcpy (inner, p, q - p);
++      inner[q - p] = '\0';
++      if (!parseSymAddr (inner, sym, symSz, off) || !*sym)
++        return false;
++      p = q;
++      while (*p == ' ' || *p == '\t')
++        p++;
++      if (*p == '+' || *p == '-')
++        {
++          int sign = (*p == '-') ? -1 : 1;
++          char *end;
++          long v;
++
++          p++;
++          while (*p == ' ' || *p == '\t')
++            p++;
++          errno = 0;
++          v = asmNumber (p, &end);
++          if (end == p || errno == ERANGE || v < 0 || v > 0xffff || *off < -0xffff || *off > 0xffff)
++            return false;
++          *off += sign * (int) v;
++          p = end;
++        }
++    }
+   /* purely numeric operand: 0xNN or decimal */
+-  if ((p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) || ISCHARDIGIT (p[0]))
++  else if ((p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) || ISCHARDIGIT (p[0]))
+     {
+       char *end;
+       errno = 0;
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -2197,11 +2197,12 @@
+     int addr = bank_address (o, bankScope, bit);
+     if (!bit && addr >= 0 && addr < 32 && !register_operand (o))
+       {
+-        // Only numeric addresses denote raw bytes here. An absolute C object
+-        // may be volatile, even when addressed through an offset or an equate.
++        // Only numeric addresses and the register banks themselves denote raw bytes here.
++        // An absolute C object may be volatile, even when addressed through an offset or an equate.
+         char base[SDCC_NAME_MAX + 1];
+         int off;
+-        if (!parseSymAddr (o, base, sizeof (base), &off) || *base)
++        if (!parseSymAddr (o, base, sizeof (base), &off) ||
++            (*base && (strncmp (base, "rbank", 5) || base[5] < '0' || base[5] > '3' || base[6])))
+           {
+             invalidateAll ();
+             bankCurrent = next;

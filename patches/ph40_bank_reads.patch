@@ -1,0 +1,71 @@
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -750,14 +750,44 @@
+ 
+ // scan4op may follow a register through lines that keep one known bank naming it, or through lines that keep an unknown
+ // bank and name registers only as Rn: no arN and no direct address of a register byte of any bank.
+-bool mcs51BankScan (lineNode *head, lineNode *line)
++bool mcs51BankScan (lineNode *head, lineNode *line, bool fromEntryBank, bool findPushPop)
+ {
+   const bankFact *f = bank_fact (head, line);
+   int b = f ? bank_number (f->in) : -1;
+   bool any = false;
+   bankView v = f ? (bankView){bankCache.env.item, f->env} : (bankView){NULL, 0};
++  lineNode t = *line; t.line = (char *)line->line + strspn (line->line, " \t");
++  // scan4op sees the address register, not an IDATA byte read through it.
++  // An unresolved read may observe the value being considered for deletion.
++  if (!line->isLabel && !lineIsInst (&t, "movx") && !lineIsInst (&t, "movc"))
++    for (int n = 0; n < 2; n++) {
++      char op[SDCC_NAME_MAX + 32];
++      const char *arg = lineArg (&t, n);
++      if (!arg) break;
++      if (!bank_operand (arg, op, sizeof (op))) return false;
++      // A write cannot observe a dead move, but POP must undo it.
++      if (*op == '#' || (!n && !findPushPop && lineIsInst (&t, "mov"))) continue;
++      if (*op == '@' || (!n && (!strcmp (op, "__gptrget") || (findPushPop && !strcmp (op, "__gptrput"))))) return false;
++      // A jump destination is not a DATA operand. CJNE has two sources.
++      bool target;
++      if (!lineArg (&t, n + 1) && mcs51ClassifyOpcode (t.line, strcspn (t.line, " \t"), &target) && target) continue;
++      // Explicit Rn/arN accesses are handled by scan4op and bank_regs_match.
++      if (bank_reg_token (op, op) >= 0 && strlen (op) == (*op == 'a' ? 3 : 2)) continue;
++      int addr = bank_address (op, v, false);
++      if (addr >= 0) {
++        if (addr < 32 && (b < 0 || b == addr / 8)) return false;
++        continue;
++      }
++      // An unresolved equate can name a bank byte, even in the entry bank.
++      for (size_t i = v.count; i--; )
++        if (!strcmp (op, v.item[i].name)) return false;
++      if (bank_other_sfr (op) || !strcmp (op, "dptr") || !strcmp (op, "ab") || !strcmp (op, "c")) continue;
++      // Only the entry bank is reserved against linker-allocated DATA.
++      // A scan starting in that bank cannot cross a selector change, even
++      // when another predecessor makes the bank at a label ambiguous.
++      if ((!fromEntryBank && (b < 0 || f->in != bankEntry)) || (!bank_symbol (op, strlen (op)) && !bank_data_offset (op, v))) return false;
++    }
+   if (f && b < 0 && bank_kept (f, f) && !bank_ar_token (line->line)) {
+-    lineNode t = *line; t.line = (char *)line->line + strspn (line->line, " \t");
+     bool low = false;
+     for (int n = 0; n < 3; n++) {
+       int addr = bank_address (lineArg (&t, n), v, false);
+--- mcs51/rtrack.h
++++ mcs51/rtrack.h
+@@ -23,7 +23,7 @@
+ void mcs51RecordTable (lineNode *first, lineNode *dispatch, unsigned count);
+ void mcs51FreeTables (void);
+ bool mcs51BankGuard (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace);
+-bool mcs51BankScan (lineNode *head, lineNode *line);
++bool mcs51BankScan (lineNode *head, lineNode *line, bool fromEntryBank, bool findPushPop);
+ 
+ bool _mcs51_rtrackUpdate (const char *line);
+ bool _mcs51_retrack (lineNode **head);
+--- mcs51/peep.c
++++ mcs51/peep.c
+@@ -461,7 +461,7 @@
+       if (!(*pl)->line || (*pl)->isDebug || (*pl)->isComment)
+         continue;
+ 
+-      if (rIdx >= R7_IDX && rIdx <= R0_IDX && !mcs51BankScan (_G.head, *pl))
++      if (rIdx >= R7_IDX && rIdx <= R0_IDX && !mcs51BankScan (_G.head, *pl, false, findPushPop))
+         return S4O_ABORT;
+ 
+       /* don't optimize across inline assembler,

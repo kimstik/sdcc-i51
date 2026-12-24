@@ -1,0 +1,180 @@
+--- SDCCpeeph.h
++++ SDCCpeeph.h
+@@ -58,6 +58,7 @@
+ extern hTab *labelHash;
+ labelHashEntry *getLabelRef (const char *label, lineNode *head);
+ const symbol *directOperandSymbol (const char *operand);
++long asmNumber (const char *p, char **end);
+ bool parseSymAddr (const char *addr, char *sym, size_t symSz, int *off);
+ // Bumped whenever the peephole line list changes, for analyses cached per list version.
+ extern unsigned long peepLineGeneration;
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -2684,6 +2684,37 @@
+   return (currPl->ic && currPl->ic->op != JUMPTABLE);
+ }
+ 
++// SDAS starts in decimal radix. A leading zero alone is not an octal prefix.
++long
++asmNumber (const char *p, char **end)
++{
++  if (!TARGET_IS_MCS51)
++    return strtol (p, end, 0);
++
++  if (p[0] == '0')
++    {
++      int base;
++      switch (tolower ((unsigned char)p[1]))
++        {
++        case 'b': base = 2; break;
++        case 'q': case 'o': base = 8; break;
++        case 'd': base = 10; break;
++        case 'x': case 'h': base = 16; break;
++        default: return strtol (p, end, 10);
++        }
++      if (!isxdigit ((unsigned char)p[2]))
++        {
++          *end = (char *)p;
++          return 0;
++        }
++      long v = strtol (p + 2, end, base);
++      if (*end == p + 2)
++        *end = (char *)p;
++      return v;
++    }
++  return strtol (p, end, 10);
++}
++
+ /*-----------------------------------------------------------------*/
+ /* parseSymAddr - parse an SDCC symbolic address operand into a    */
+ /* (symbol, byte offset) pair. Accepted forms:                     */
+@@ -2715,7 +2746,7 @@
+     {
+       char *end;
+       errno = 0;
+-      long v = strtol (p, &end, 0);
++      long v = asmNumber (p, &end);
+       if (end == p || errno == ERANGE || v < INT_MIN || v > INT_MAX)
+         return false;
+       *off = (int) v;
+@@ -2746,7 +2777,7 @@
+           while (*p == ' ' || *p == '\t')
+             p++;
+           errno = 0;
+-          v = strtol (p, &end, 0);
++          v = asmNumber (p, &end);
+           if (end == p || errno == ERANGE || v < -INT_MAX || v > INT_MAX)
+             return false;
+           *off = sign * (int) v;
+--- mcs51/main.c
++++ mcs51/main.c
+@@ -771,7 +771,7 @@
+   else if (!opdat && *op && *op != '#' && *op != '@' && *optype)
+     {
+       char *end;
+-      unsigned long addr = strtoul (op, &end, 0);
++      unsigned long addr = asmNumber (op, &end);
+       bool resolved = isdigit ((unsigned char)*op) && !*end;
+       bool bitaddr = bitop && !bit_sep;
+       if (!resolved && *op == '_' && strlen (op_in) < sizeof(op))
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -136,7 +136,7 @@
+   if (!sep) sep = strchr (op, '[');
+   if (sep) {
+     char *end;
+-    long n = strtol (sep + 1, &end, 0);
++    long n = asmNumber (sep + 1, &end);
+     if (n < 0 || n > 7 || (sep[0] == '[' ? strcmp (end, "]") : *end != 0)) return -1;
+     *sep = 0;
+     int byte = bank_address (op, v, false);
+@@ -274,7 +274,7 @@
+       if (bank_equate_parse (p, name, expr))
+         {
+           char *tail;
+-          strtoul (expr, &tail, 0);
++          asmNumber (expr, &tail);
+           if (tail == expr || *tail) return true;
+           continue;
+         }
+@@ -424,7 +424,7 @@
+   *barrier = true;
+   int imm = -1;
+   if (haveSrc && src[0] == '#') {
+-    char *end; long val = strtol (src + 1, &end, 0);
++    char *end; long val = asmNumber (src + 1, &end);
+     if (end != src + 1 && !*end && val >= 0 && val <= 255) imm = val;
+   }
+   if (!bit && !strcmp (inst, "mov")) return imm >= 0 ? 1u << ((imm >> 3) & 3) : 15;
+@@ -1212,7 +1212,8 @@
+     return -1;
+ 
+   value = strtol (s + 2, &tmp, 16);
+-  if (value > 0xffff || (*tmp && *tmp != ',' && !isspace ((unsigned char) *tmp)))
++  while (isspace ((unsigned char)*tmp)) tmp++;
++  if (value > 0xffff || (*tmp && *tmp != ',' && *tmp != ';'))
+     return -1;
+ 
+   return value;
+@@ -1517,23 +1518,13 @@
+ 
+           if (argument && !strncmp (argument, "#0x", 3))
+             {
+-              char s[8] = {0};
+-
+-              strncpy ((void *)&s, argument, strlen ("#0xab"));
+-
+-              /* could we get it from a, r0..r7? */
+-              if (s != rtrackGetLit (s))
++              const char *source = rtrackGetLit (argument);
++              if (source != argument)
+                 {
+-                  int lengthuptoargument = argument - (line + 4);
+-                  /* occurs in regression test mcs51-small */
+-                  D(emitcode (";", "genFromRTrack-7 replaced\t%s", line));
+-                  emitcode ("mov", "%.*s%s",
+-                                  lengthuptoargument,
+-                                  line + 4,
+-                                  rtrackGetLit (s));
+-                  modified = true;
++                  emitcode ("mov", "%.*s%s", (int)(argument - (line + 4)), line + 4, source);
++                  return true;
+                 }
+-          }
++            }
+           return modified;
+         }
+ 
+@@ -2568,16 +2559,14 @@
+ {
+   unsigned int i;
+ 
+-  char *s;
+-
+   if (preserveLayout || enable != 1)
+     return (char *)x;
+ 
+   /* was it a numerical literal? */
+   if (*x == '#')
+     {
+-      int val = strtol (x+1, &s, 16);
+-      if (x+1 != s)
++      int val = valuefromliteral (x + 1);
++      if (val >= 0 && val <= 0xff)
+         {
+           /* try to get from acc */
+           reg_info *r = &regs8051[A_IDX];
+@@ -2624,11 +2613,10 @@
+     {
+ 
+ 
+-      char *s;
+-      int val = strtol (x+1, &s, 16);
++      int val = valuefromliteral (x + 1);
+ 
+       /* was it a numerical literal? */
+-      if (x+1 != s)
++      if (val >= 0 && val <= 0xff)
+         {
+           /* prefer mov a,#0x00 */
+           if (val == 0 &&

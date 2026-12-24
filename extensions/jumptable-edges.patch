@@ -147,12 +147,12 @@ diff --git a/src/mcs51/peep.c b/src/mcs51/peep.c
        if (!(*pl)->line || (*pl)->isDebug || (*pl)->isComment)
          continue;
  
--      if (rIdx >= R7_IDX && rIdx <= R0_IDX && !mcs51BankScan (_G.head, *pl))
+-      if (rIdx >= R7_IDX && rIdx <= R0_IDX && !mcs51BankScan (_G.head, *pl, false, findPushPop, deadMove ? R0_IDX - rIdx : -1))
 +      /* JMP @A+DPTR neither accesses Rn nor changes PSW. Before peepHole,
 +         doTermScan validates its LJMP slots and scans each successor.
 +         Keep the normal bank check on the slots and their destinations. */
 +      bool dispatch = _G.beforePeep && (*pl)->ic && (*pl)->ic->op == JUMPTABLE && !strcmp ((*pl)->line, "jmp\t@a+dptr");
-+      if (rIdx >= R7_IDX && rIdx <= R0_IDX && !dispatch && !mcs51BankScan (_G.head, *pl))
++      if (rIdx >= R7_IDX && rIdx <= R0_IDX && !dispatch && !mcs51BankScan (_G.head, *pl, _G.beforePeep, findPushPop, deadMove ? R0_IDX - rIdx : -1))
          return S4O_ABORT;
  
        /* don't optimize across inline assembler,
@@ -200,7 +200,7 @@ diff --git a/src/mcs51/peep.c b/src/mcs51/peep.c
 +                  if (!slot || slot->ic != ic || !lineIsInst (slot, "ljmp"))
 +                    return false;
 +                  lineNode *branch = slot;
-+                  if (!doTermScan (&branch, pReg))
++                  if (!doTermScan (&branch, pReg, false))
 +                    return false;
 +                }
 +              _G.crossedTable = true;
@@ -304,7 +304,7 @@ diff --git a/src/mcs51/rtrack.h b/src/mcs51/rtrack.h
 @@ -24,6 +24,7 @@
  void mcs51FreeTables (void);
  bool mcs51BankGuard (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace);
- bool mcs51BankScan (lineNode *head, lineNode *line);
+ bool mcs51BankScan (lineNode *head, lineNode *line, bool fromEntryBank, bool findPushPop, int deadReg);
 +bool mcs51InBankZero (lineNode *head, const lineNode *line);
  
  bool _mcs51_rtrackUpdate (const char *line);

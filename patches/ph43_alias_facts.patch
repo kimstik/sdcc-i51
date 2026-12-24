@@ -1,0 +1,343 @@
+--- mcs51/peep.c
++++ mcs51/peep.c
+@@ -253,6 +253,9 @@
+   bool banked_reg = (rIdx == R0_IDX) || (rIdx == R1_IDX) || (rIdx == R2_IDX);
+   const value *args;
+ 
++  // A naked function can read a register byte by its physical address.
++  if (rIdx >= R7_IDX && rIdx <= R0_IDX && FUNC_ISNAKED (ftype))
++    return S4O_ABORT;
+   if (IFFUNC_ISBANKEDCALL(ftype) && banked_reg)
+     return S4O_ABORT;
+   if (mcs51IsParmInCall (ftype, regs8051[rIdx].name))
+@@ -285,6 +288,33 @@
+   if (rIdx == PSW_IDX || rIdx == AC_IDX || rIdx == OV_IDX)
+     return S4O_ABORT;
+ 
++  // A peephole replacement may inherit a different callee's CALL.
++  // Its parameter and clobber information cannot describe the helper.
++  const char *target = lineArg (pl, 0);
++  if (rIdx >= R7_IDX && rIdx <= R0_IDX)
++    {
++      if (!isFunc (pl))
++        {
++          // Only these runtime calls have bank effects checked by mcs51BankScan.
++          if (!target || (strcmp (target, "__gptrget") && strcmp (target, "__gptrput") && strcmp (target, "__decdptr")))
++            return S4O_ABORT;
++        }
++      else if (pl->ic->op == CALL)
++        {
++          operand *fn = IC_LEFT (pl->ic);
++          if (!target || !IS_TRUE_SYMOP (fn) || strcmp (target, OP_SYMBOL (fn)->rname))
++            return S4O_ABORT;
++        }
++      // genPcall calls through these targets or returns into the callee (no operand).
++      else if (target && strcmp (target, "sdcc_call_dptr") && strcmp (target, "sdcc_banked_call") && strcmp (target, "sdcc_banked_jump"))
++        {
++          char *end;
++          if (!IS_VALOP (IC_LEFT (pl->ic)) || strtoul (target, &end, 0) != (ulFromVal (OP_VALUE (IC_LEFT (pl->ic))) & 0xffff) || end == target || *end)
++            return S4O_ABORT;
++        }
++    }
++  if (isFunc (pl) && target && !strncmp (target, "__gptr", 6))
++    return S4O_ABORT;
+   if (!isFunc (pl))
+     {
+       /* Runtime helpers (__gptrget, __gptrput, etc.) have isFunc=FALSE
+@@ -408,6 +438,8 @@
+ /*    lineNode **plCond                                            */
+ /*       If a conditional branch is met plCond points to the       */
+ /*       lineNode of the conditional branch                        */
++/*    bool deadMove                                                */
++/*       false in both areas of a push/pop scan                    */
+ /*                                                                 */
+ /* Returns:                                                        */
+ /*    S4O_ABORT                                                    */
+@@ -430,7 +462,7 @@
+ /*-----------------------------------------------------------------*/
+ static S4O_RET
+ scan4op (lineNode **pl, const char *pReg, const char *untilOp,
+-         lineNode **plCond)
++         lineNode **plCond, bool deadMove)
+ {
+   char *p;
+   int len;
+@@ -461,7 +493,7 @@
+       if (!(*pl)->line || (*pl)->isDebug || (*pl)->isComment)
+         continue;
+ 
+-      if (rIdx >= R7_IDX && rIdx <= R0_IDX && !mcs51BankScan (_G.head, *pl, false, findPushPop))
++      if (rIdx >= R7_IDX && rIdx <= R0_IDX && !mcs51BankScan (_G.head, *pl, false, findPushPop, deadMove ? R0_IDX - rIdx : -1))
+         return S4O_ABORT;
+ 
+       /* don't optimize across inline assembler,
+@@ -731,7 +763,7 @@
+ 
+   for (;; *pl = (*pl)->next)
+     {
+-      switch (scan4op (pl, pReg, instr, &plConditional))
++      switch (scan4op (pl, pReg, instr, &plConditional, false))
+         {
+           case S4O_FOUNDOPCODE:
+             /* this is what we're looking for */
+@@ -776,13 +808,13 @@
+ /* - recursion in case of conditional branches                     */
+ /*-----------------------------------------------------------------*/
+ static bool
+-doTermScan (lineNode **pl, const char *pReg)
++doTermScan (lineNode **pl, const char *pReg, bool deadMove)
+ {
+   lineNode *plConditional;
+ 
+   for (;; *pl = (*pl)->next)
+     {
+-      switch (scan4op (pl, pReg, NULL, &plConditional))
++      switch (scan4op (pl, pReg, NULL, &plConditional, deadMove))
+         {
+           case S4O_TERM:
+           case S4O_VISITED:
+@@ -797,7 +829,7 @@
+               {
+                 lineNode *pl2 = plConditional;
+ 
+-                if (!doTermScan (&pl2, pReg))
++                if (!doTermScan (&pl2, pReg, deadMove))
+                   return FALSE;
+               }
+             continue;
+@@ -857,7 +889,7 @@
+ 
+   /* area 2 */
+   pl = pushPl->next;
+-  if (!doTermScan (&pl, pReg))
++  if (!doTermScan (&pl, pReg, false))
+     return FALSE;
+   if (!checkLabelRef())
+     return FALSE;
+@@ -974,7 +1006,14 @@
+   dbglog_deadmove (printf ("removeDeadMove %s\n", pReg));
+ 
+   pl = currPl->next;
+-  if (!doTermScan (&pl, pReg))
++  // notUsed also accepts a bare digit as an arN shorthand; a numeric
++  // MOV destination need not denote the selected bank.
++  const char *dst = currPl->line && lineIsInst (currPl, "mov") ? lineArg (currPl, 0) : NULL;
++  const char *src = dst ? lineArg (currPl, 1) : NULL;
++  // Do not relax the scan on behalf of a possibly volatile load.
++  bool deadMove = src && !strncmp (dst, pReg, strlen (pReg)) && dst[strlen (pReg)] == ',' &&
++                  (*src == '#' || (!*argEnd (src) && mcs51_regname_to_idx (src) >= 0));
++  if (!doTermScan (&pl, pReg, deadMove))
+     return FALSE;
+ 
+   return TRUE;
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -85,7 +85,7 @@
+   int *targets;
+ } bankTable;
+ static bankTable *tables;
+-typedef struct { lineNode *line; const char *text, *label; int labelLen, target; unsigned in, out; size_t env; bool fall, barrier, plain; bankTable *table; } bankFact;
++typedef struct { lineNode *line; const char *text, *label; int labelLen, target, incoming; unsigned in, out; size_t env; bool fall, barrier, plain; bankTable *table; } bankFact;
+ 
+ static bankEnv bankAliases;                        // equates seen during code generation
+ static size_t bankEntryCount;                      // equates in scope at function entry
+@@ -96,7 +96,7 @@
+ static bankEnv bankAbsolute;                       // absolute objects the function's iCode uses
+ static bankEnv bankData;                           // relocatable direct objects and their sizes
+ static bool bankAsmFree;                           // the function has no inline assembly
+-static struct { lineNode *head; unsigned long epoch, generation; bankFact *fact; size_t count, slots, *lineSlot, *labelSlot; bankEnv env; } bankCache;
++static struct { lineNode *head; unsigned long epoch, generation; bankFact *fact; size_t count, slots, *lineSlot, *labelSlot; bankEnv env; bool localReads; } bankCache;
+ static const char *rtrack_jump_label (const char *line, size_t *len);
+ 
+ static void bank_env_push (bankEnv *env, const char *name, int address)
+@@ -583,6 +583,7 @@
+   bankCache.labelSlot = Safe_alloc (sizeof (size_t) * bankCache.slots);
+   for (size_t k = 0; k < bankEntryCount; k++) bank_env_push (&bankCache.env, bankAliases.item[k].name, bankAliases.item[k].address);
+   bool unknownLabels = false, unknownAll = false;
++  bool localReads = bankAsmFree && !bankPswC && !tables;
+   size_t i = 0, tableEnd = 0;
+   for (lineNode *p = head; p; p = p->next, i++) {
+     bankFact *f = &bankCache.fact[i];
+@@ -590,14 +591,27 @@
+     size_t h = bank_hash (&p, sizeof (p)) & (bankCache.slots - 1);
+     while (bankCache.lineSlot[h]) h = (h + 1) & (bankCache.slots - 1);
+     bankCache.lineSlot[h] = i + 1;
+-    if (!p->line || bank_equate (p->line, &bankCache.env) || p->isComment || p->isDebug) continue;
++    if (!p->line) continue;
++    if (bank_equate (p->line, &bankCache.env)) {
++      if (options.peep_file) {
++        const bankAlias *a = bankCache.env.count > f->env ? &bankCache.env.item[f->env] : NULL;
++        if (!a || strncmp (a->name, "ar", 2) || a->address < 0 || a->address >= 32 ||
++            a->name[2] != '0' + (a->address & 7) || a->name[3]) localReads = false;
++      }
++      continue;
++    }
++    if (p->isComment || p->isDebug) continue;
+     const char *text = p->line;
+     while (isspace ((unsigned char)*text)) text++;
+     if (!*text || *text == ';') continue;
++    // External rules can introduce computed entries or layout-dependent code.
++    // Inspect their actual instructions, including the target expression.
++    if (localReads && (p->isInline || (options.peep_file && layoutSensitive (text, NULL)))) localReads = false;
+     f->plain = false;
+     lineNode t = *p; t.line = (char *)text;
+     const char *label; int len;
+     if (isLabelDefinition (p->line, &label, &len, false)) {
++      if (label[len] != ':' || label[len + 1]) localReads = false;
+       f->label = label; f->labelLen = len;
+       h =bank_hash (f->label, f->labelLen) & (bankCache.slots - 1);
+       while (bankCache.labelSlot[h]) h = (h + 1) & (bankCache.slots - 1);
+@@ -626,7 +640,13 @@
+       for (const char *s = arg + 1; s < end; s++) if (*s == '+' || *s == '-') unknownAll = true;
+     }
+     if (lineIsInst (&t, "jmp")) unknownLabels = true;
+-    if ((lineIsInst (&t, "lcall") || lineIsInst (&t, "acall")) && strchr (text, '$')) { unknownLabels = true; f->target = -2; }
++    if (lineIsInst (&t, "lcall") || lineIsInst (&t, "acall")) {
++      if (strchr (text, '$')) { unknownLabels = true; f->target = -2; }
++      const char *arg = lineArg (&t, 0);
++      // A call can read IDATA even when it has no register arguments.
++      // Only the exact runtime read below has a checked address.
++      if (!arg || strcmp (arg, "__gptrget")) localReads = false;
++    }
+     bool jump = lineIsInst (&t, "sjmp") || lineIsInst (&t, "ajmp") || lineIsInst (&t, "ljmp");
+     bool cond = lineIsInst (&t, "jb") || lineIsInst (&t, "jnb") || lineIsInst (&t, "jbc") || lineIsInst (&t, "jc") || lineIsInst (&t, "jnc") ||
+       lineIsInst (&t, "jz") || lineIsInst (&t, "jnz") || lineIsInst (&t, "cjne") || lineIsInst (&t, "djnz");
+@@ -648,11 +668,15 @@
+     if (f->target != -2) continue;
+     size_t len;
+     const char *s = rtrack_jump_label (f->line->line + strspn (f->line->line, " \t"), &len);
+-    const bankFact *t = bank_label_fact (s, len);
++    bankFact *t = bank_label_fact (s, len);
++    // One explicit predecessor in addition to fall-through; reject more.
++    if (t) t->incoming = t->incoming ? -1 : (int)i + 1;
++    if (!t || (s[len] && s[len] != ';')) localReads = false;
+     f->target = t ? t - bankCache.fact : -1;
+     // Only a jump to another module's symbol leaves the function; anything else unresolved may land on any line.
+     if (!t && (!bank_symbol (s, len) || s[len - 1] == '$')) unknownAll = true;
+   }
++  bankCache.localReads = localReads && !unknownLabels && !unknownAll;
+   for (i = 0; i < count; i++) {
+     bankFact *f = &bankCache.fact[i];
+     if (unknownAll) f->in = 15;
+@@ -790,15 +814,72 @@
+   return true;
+ }
+ 
++static bool register_operand (const char *operand);
++
++// Disprove equality on the requested bits of reg. Walk back through register
++// copies only. Each forced bit either disproves equality or drops out of
++// the query. Never infer the value of an indirect (possibly volatile) read.
++static bool bank_differs (const bankFact *f, int reg, unsigned value, unsigned mask, bool join)
++{
++  bankView v = {bankCache.env.item, f->env};
++  const bankFact *q = f;
++  for (unsigned left = 12; left && q != bankCache.fact; left--) {
++    q--;
++    const lineNode *p = q->line;
++    if (!q->in || q->text != p->line || !p->line || p->isInline || !bank_kept (q, f)) return false;
++    if (p->isComment || p->isDebug) continue;
++    if (q->label) {
++      // Check both predecessors of one local forward join. A back edge,
++      // another join, or a jump with a side effect ends this proof.
++      if (!join || q->incoming <= 0 || !isdigit ((unsigned char)*q->label) || q->label[q->labelLen - 1] != '$') return false;
++      const bankFact *branch = bankCache.fact + q->incoming - 1;
++      const lineNode *j = branch->line;
++      if (branch >= q || !bank_kept (branch, f) || (!lineIsInst (j, "jz") && !lineIsInst (j, "jnz") &&
++          !lineIsInst (j, "jc") && !lineIsInst (j, "jnc"))) return false;
++      return bank_differs (branch, reg, value, mask, false) && bank_differs (q, reg, value, mask, false);
++    }
++    bool mov = lineIsInst (p, "mov"), anl = lineIsInst (p, "anl");
++    if (!mov && !anl && !lineIsInst (p, "orl")) return false;
++    const char *dst = lineArg (p, 0), *src = lineArg (p, 1);
++    if (!dst || !src || *argEnd (dst) != ',') return false;
++    bool dptr = !strncmp (dst, "dptr,", 5);
++    bool any = false;
++    int bank = bank_number (f->in);
++    if (dptr ? !mov : !register_operand (dst)) return false;
++    if (bank < 0 ? bank_ar_token (dst) : !bank_regs_match (dst, bank, v, &any)) return false;
++    if (dptr ? reg != DPL_IDX && reg != DPH_IDX : mcs51_regname_to_idx (dst) != reg) continue;
++    if (*src != '#') {
++      if (!mov || dptr || *argEnd (src) || !register_operand (src)) return false;
++      reg = mcs51_regname_to_idx (src);
++      if (reg < 0) return false;
++      continue;
++    }
++    char *end;
++    long literal = asmNumber (src + 1, &end);
++    if (!isdigit ((unsigned char)src[1]) || end == src + 1 || *end || literal < 0 || literal > (dptr ? 0xffff : 0xff)) return false;
++    unsigned bits = (dptr && reg == DPH_IDX ? literal >> 8 : literal) & 0xff;
++    unsigned forced = mov ? mask : mask & forced_bits (anl ? 'a' : 'o', bits);
++    if (byte_differs (bits, forced, value)) return true;
++    mask &= ~forced;
++    if (!mask) return false;
++  }
++  return false;
++}
++
+ // scan4op may follow a register through lines that keep one known bank naming it, or through lines that keep an unknown
+ // bank and name registers only as Rn: no arN and no direct address of a register byte of any bank.
+-bool mcs51BankScan (lineNode *head, lineNode *line, bool fromEntryBank, bool findPushPop)
++bool mcs51BankScan (lineNode *head, lineNode *line, bool fromEntryBank, bool findPushPop, int deadReg)
+ {
+   const bankFact *f = bank_fact (head, line);
+   int b = f ? bank_number (f->in) : -1;
+   bool any = false;
+   bankView v = f ? (bankView){bankCache.env.item, f->env} : (bankView){NULL, 0};
+   lineNode t = *line; t.line = (char *)line->line + strspn (line->line, " \t");
++  // POP reads RAM[SP]; a return reads both bytes of its destination.
++  // Only the entry bank is reserved against the linker-allocated stack.
++  if (!findPushPop && (stackMayAlias || (!fromEntryBank && (b < 0 || f->in != bankEntry))) &&
++      (lineIsInst (&t, "pop") || lineIsInst (&t, "ret") || lineIsInst (&t, "reti"))) return false;
++  if (stackMayAlias && (lineIsInst (&t, "lcall") || lineIsInst (&t, "acall"))) return false;
+   // scan4op sees the address register, not an IDATA byte read through it.
+   // An unresolved read may observe the value being considered for deletion.
+   if (!line->isLabel && !lineIsInst (&t, "movx") && !lineIsInst (&t, "movc"))
+@@ -809,7 +890,24 @@
+       if (!bank_operand (arg, op, sizeof (op))) return false;
+       // A write cannot observe a dead move, but POP must undo it.
+       if (*op == '#' || (!n && !findPushPop && lineIsInst (&t, "mov"))) continue;
+-      if (*op == '@' || (!n && (!strcmp (op, "__gptrget") || (findPushPop && !strcmp (op, "__gptrput"))))) return false;
++      if (!n && findPushPop && !strcmp (op, "__gptrput")) return false;
++      if (*op == '@' || (!n && !strcmp (op, "__gptrget"))) {
++        if (deadReg < 0 || fromEntryBank || findPushPop || !f || !f->in || !bankCache.localReads) return false;
++        // Unknown selector: ignore RS1:RS0, not the bank-relative register number.
++        unsigned addr = b < 0 ? deadReg : 8 * b + deadReg;
++        unsigned mask = b < 0 ? 0xe7 : 0xff;
++        if (*op == '@') {
++          if (strcmp (op, "@r0") && strcmp (op, "@r1")) return false;
++          int ptr = op[2] - '0';
++          if (ptr == deadReg || !bank_differs (f, R0_IDX - ptr, addr, mask, true)) return false;
++        } else {
++          // Only the near tag reads IDATA, and then DPL is the whole address.
++          // R0 doubles as the helper's indirect register; keep its barrier.
++          if (!deadReg || b < 0 || f->in != bankEntry || strcmp (t.line, "lcall\t__gptrget") || GPTRSIZE != 3) return false;
++          if (!bank_differs (f, B_IDX, port->gp_tags.tag_near, 0xe0, true) && !bank_differs (f, DPL_IDX, addr, mask, true)) return false;
++        }
++        continue;
++      }
+       // A jump destination is not a DATA operand. CJNE has two sources.
+       bool target;
+       if (!lineArg (&t, n + 1) && mcs51ClassifyOpcode (t.line, strcspn (t.line, " \t"), &target) && target) continue;
+@@ -829,7 +927,9 @@
+       // when another predecessor makes the bank at a label ambiguous.
+       if ((!fromEntryBank && (b < 0 || f->in != bankEntry)) || (!bank_symbol (op, strlen (op)) && !bank_data_offset (op, v))) return false;
+     }
+-  if (f && b < 0 && bank_kept (f, f) && !bank_ar_token (line->line)) {
++  // An LJMP slot has no selector input in the prepass. It neither
++  // observes register bytes nor changes PSW; its target is scanned too.
++  if (f && (f->in || (fromEntryBank && lineIsInst (&t, "ljmp"))) && b < 0 && bank_kept (f, f) && !bank_ar_token (line->line)) {
+     bool low = false;
+     for (int n = 0; n < 3; n++) {
+       int addr = bank_address (lineArg (&t, n), v, false);
+--- mcs51/rtrack.h
++++ mcs51/rtrack.h
+@@ -23,7 +23,7 @@
+ void mcs51RecordTable (lineNode *first, lineNode *dispatch, unsigned count);
+ void mcs51FreeTables (void);
+ bool mcs51BankGuard (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace);
+-bool mcs51BankScan (lineNode *head, lineNode *line, bool fromEntryBank, bool findPushPop);
++bool mcs51BankScan (lineNode *head, lineNode *line, bool fromEntryBank, bool findPushPop, int deadReg);
+ 
+ bool _mcs51_rtrackUpdate (const char *line);
+ bool _mcs51_retrack (lineNode **head);

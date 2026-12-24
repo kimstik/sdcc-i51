@@ -599,6 +599,16 @@ void test_1032_radix(void) __naked {
     __endasm;
 }
 
+// SDAS: 0q37 is 31, not 37. Bit 5 would no longer be cleared.
+void test_1032_octal(void) __naked {
+    __asm
+    anl a,#0q37
+    orl a,#0xda
+    mov 0x90,a
+    ret
+    __endasm;
+}
+
 void test_1023_dead(void) __naked {
     __asm
     anl psw,#0xe7
@@ -1667,7 +1677,26 @@ void test_1040_symbol_mask(void) __naked {
     __endasm;
 }
 
-// numeric parsers disagree on the radix
+// 0q200 sets bit 7. Reading the decimal prefix alone would give zero.
+void test_1040_octal(void) __naked {
+    __asm
+    anl psw,#0xe7
+    anl ar6,#0q200
+    clr a
+    mov r7,a
+    mov a,r6
+    add a,r6
+    mov r6,a
+    mov a,r7
+    rlc a
+    mov r7,a
+    mov 0x93,r6
+    mov 0x94,r7
+    ret
+    __endasm;
+}
+
+// A leading zero does not change the SDAS default radix.
 void test_1040_radix(void) __naked {
     __asm
     anl psw,#0xe7
