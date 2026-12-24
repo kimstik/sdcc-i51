@@ -1,0 +1,47 @@
+--- mcs51/ralloc.c
++++ mcs51/ralloc.c
+@@ -2601,6 +2601,34 @@
+ }
+ 
+ 
++// A received generic pointer read once needs no GPRs: consume it in B:DPTR, optionally through a representation-only cast.
++static bool
++singlePointerUse (iCode *def, iCode *use, operand *op)
++{
++  return def && IS_ITEMP (op) && isOperandEqual (IC_RESULT (def), op) &&
++    IS_GENPTR (operandType (op)) && getSize (operandType (op)) == 3 && !IS_FUNC (operandType (op)->next) &&
++    !OP_SYMBOL (op)->remat && !OP_SYMBOL (op)->ruonly && !OP_SYMBOL (op)->accuse && !OP_SYMBOL (op)->addrtaken &&
++    !isOperandVolatile (op, true) && bitVectnBitsOn (OP_DEFS (op)) == 1 && bitVectBitValue (OP_DEFS (op), def->key) &&
++    bitVectnBitsOn (OP_USES (op)) == 1 && bitVectBitValue (OP_USES (op), use->key);
++}
++
++static bool
++packReceivedPointer (iCode *ic, eBBlock *ebp)
++{
++  iCode *def = ic->prev;
++  if (!def || (def->op != RECEIVE && def->op != CAST) || !singlePointerUse (def, ic, IC_LEFT (ic)) ||
++      !IS_ITEMP (IC_RESULT (ic)) || !IS_INTEGRAL (operandType (IC_RESULT (ic))) || IS_BITFIELD (getSpec (operandType (IC_RESULT (ic)))) ||
++      !isOperandLiteral (IC_RIGHT (ic)) || operandLitValue (IC_RIGHT (ic)) != 0)
++    return false;
++  iCode *recv = def->op == CAST ? def->prev : def;
++  if (!recv || recv->op != RECEIVE || recv->argreg != 1 || recv->seq < ebp->fSeq || recv->seq > ebp->lSeq ||
++      !recv->prev || recv->prev->op != FUNCTION || (recv != def && !singlePointerUse (recv, def, IC_RIGHT (def))))
++    return false;
++  OP_SYMBOL (IC_RESULT (recv))->ruonly = 1;
++  OP_SYMBOL (IC_RESULT (def))->ruonly = 1;
++  return true;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* packRegsForOneuse : - will reduce some registers for single Use */
+ /*-----------------------------------------------------------------*/
+@@ -3329,7 +3357,8 @@
+           !IS_OP_RUONLY (IC_RESULT (ic)) &&
+           getSize (aggrToPtr (operandType (IC_LEFT (ic)), FALSE)) > 1)
+         {
+-          packRegsForOneuse (ic, IC_LEFT (ic), ebp);
++          if (!packReceivedPointer (ic, ebp))
++            packRegsForOneuse (ic, IC_LEFT (ic), ebp);
+         }
+ 
+       /* if this is a cast for integral promotion then

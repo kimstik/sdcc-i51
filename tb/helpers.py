@@ -8,6 +8,7 @@
 # Usage: helpers.py <sdcc> <library source tree> <include dir> [out]
 
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -169,6 +170,36 @@ def call_aliases(compiler, out, objects):
     yield check('stack_call', main, trigger, body, 'lcall\t__gptrget', [0x35, 0x35])
 
 
+def received_pointer(compiler, out, flags):
+    # A generic pointer parameter read once at offset 0, directly or through a
+    # cast, stays in B:DPTR for __gptrget. The read at offset 1 is a control.
+    source = '''typedef struct pair { unsigned char lo, hi; } Pair;
+__data Pair d; __idata Pair i; __xdata Pair x; __code const Pair c = {0xe1, 0x12};
+__data __at (0x30) unsigned char result[8];
+void init_xstack(void) __naked { __asm__ ("__sdcc_init_xstack::"); }
+unsigned char lo(const Pair *p) { return p->lo; }
+unsigned char hi(const Pair *p) { return p->hi; }
+unsigned char byte(const Pair *p) { return *(const unsigned char *)p; }
+unsigned int word(const unsigned int *p) { return *p; }
+void main(void) {
+  unsigned int w;
+  d.lo = 0x85; d.hi = 0x30; i.lo = 0xf8; i.hi = 0x5b; x.lo = 0xff; x.hi = 0x5c;
+  result[0] = lo(&d); result[1] = lo(&i); result[2] = lo(&x); result[3] = lo(&c);
+  result[4] = byte(&x); result[5] = hi(&x); w = word((const unsigned int *)&i); result[6] = w; result[7] = w >> 8;
+}
+'''
+    ram = sim.run(compiler, out, 'received', source, flags)
+    asm = (out / 'received.asm').read_text(encoding='utf-8')
+    copies = []
+    for name in ('lo', 'byte', 'word'):
+        body = asm.split(f'\n_{name}:', 1)[1].split('lcall\t__gptrget', 1)[0]
+        copies += [l for l in body.splitlines() if re.search(r'\b(dpl|dph|b)\b', l.split(';')[0])]
+    result = [ram[0x30 + n] for n in range(8)]
+    ok = result == [0x85, 0xf8, 0xff, 0xe1, 0xff, 0x5c, 0xf8, 0x5b] and not copies
+    print('PASS' if ok else 'FAIL', 'received pointer:', ' '.join(f'{b:02x}' for b in result), copies)
+    return ok
+
+
 def main():
     compiler = str(pathlib.Path(sys.argv[1]).resolve())
     root, include = pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
@@ -187,12 +218,13 @@ def main():
             ok = result == expected
             failed += not ok
             print(f'{"PASS" if ok else "FAIL"} {mode} 0x{base:02x}: {" ".join(f"{b:02x}" for b in result)} expected {" ".join(f"{b:02x}" for b in expected)}')
+        failed += not received_pointer(compiler, out / mode, options + objects)
         if mode == 'pa':
             failed += not check_reload(compiler, out / mode, objects)
             failed += not check_bank_read(compiler, out / mode, objects)
             calls = list(call_aliases(compiler, out / mode, objects))
             failed += calls.count(False)
-    total = len(MODES) * len(EXPECTED) + 2 + len(calls)
+    total = len(MODES) * (len(EXPECTED) + 1) + 2 + len(calls)
     print(f'{total - failed}/{total} helper checks passed')
     return bool(failed)
 
