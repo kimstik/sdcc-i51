@@ -21,6 +21,12 @@ structure Operand where
   bytes : Array Nat
   deriving FromJson
 
+structure CallInfo where
+  target : String
+  argSize : Nat
+  abi : Array String
+  deriving FromJson
+
 structure ICode where
   op : String
   skip : Nat
@@ -30,6 +36,7 @@ structure ICode where
   left : Option Operand
   right : Option Operand
   result : Option Operand
+  call : Option CallInfo
   deriving FromJson
 
 structure Snapshot where
@@ -59,7 +66,7 @@ abbrev Gen := StateT GenState (Except String)
 
 private def rn := #["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"]
 private def regNames := rn ++ #["dpl", "dph", "b", "a"]
-private def returnRegs := #["dpl", "dph", "b", "a", "r4", "r5", "r6", "r7"]
+private def abiRegs := #["dpl", "dph", "b", "a", "r4", "r5", "r6", "r7"]
 private def regIdx (s : String) : Option Nat :=
   regNames.toList.idxOf? (if s == "acc" then "a" else if s.startsWith "ar" then s.drop 1 |>.toString else s)
 private def dname (s : String) : String :=
@@ -153,6 +160,11 @@ private partial def emit (inst args : String) : Gen Unit := do
     setFact 11 (← readFact s)
     setFact s a
     line
+  | "lcall" =>
+    -- These runtime helpers preserve some tracked values in rtrack_update.
+    if #["__gptrput", "__gptrget", "__decdptr"].contains args then throw "rtrack: runtime helper"
+    invalidate
+    line
   | "ret" | "ljmp" => invalidate; line
   | _ => throw s!"rtrack: {inst}"
 
@@ -164,6 +176,9 @@ structure AsmOp where
   bytes : Array Nat := #[]
   volatileStorage : Bool := false
   deriving Inhabited
+
+private def abiRegOp (size : Nat) : AsmOp :=
+  { kind := "register", size := size, regs := abiRegs.extract 0 size }
 
 private def aopOp (op : Operand) : Gen AsmOp := do
   if op.genericPointer != 0 then throw "operand: generic pointer"
@@ -177,7 +192,9 @@ private def aopOp (op : Operand) : Gen AsmOp := do
     -- Only ordinary compiler symbols, not SFR/address aliases.
     unless op.storage.startsWith "_" do throw "operand: direct alias"
     return { kind := "direct", size := op.size, name := op.storage, volatileStorage := op.volatileStorage != 0 }
-  | "literal" => return { kind := "literal", size := op.size, bytes := op.bytes }
+  | "literal" =>
+    if op.bytes.size < op.size || op.bytes.any (· > 255) then throw "operand: literal bytes"
+    return { kind := "literal", size := op.size, bytes := op.bytes }
   | _ => throw s!"operand: {op.kind}"
 
 private def aopGet (a : AsmOp) (i : Nat) (direct : Bool := false) : String :=
@@ -303,17 +320,31 @@ private def genRet (f : Snapshot) (ic : ICode) (next : Option ICode) : Gen Unit 
   if let some op := ic.left then
     let src ← aopOp op
     unless f.returnSize > 0 && f.returnSize <= 8 && src.size > 0 do throw "RETURN: ABI size"
-    genMove { kind := "register", size := f.returnSize, regs := returnRegs.extract 0 f.returnSize } src
+    genMove (abiRegOp f.returnSize) src
   unless next.any (fun n => n.op == "LABEL" && n.label == f.exitLabel) do
     emit "ljmp" (tlabel f.exitLabel)
+
+private def genCall (ic : ICode) (send : Option Operand) : Gen Unit := do
+  let some info := ic.call | throw "CALL: not a named function"
+  if let some abi := info.abi[0]? then throw s!"CALL: {abi}"
+  if !info.target.startsWith "_" || info.target.toList.contains '$' then throw "CALL: target"
+  if let some op := send then
+    -- aopArg uses the formal type. A fourth byte can depend on valinfo in cheapMove.
+    unless info.argSize > 0 && info.argSize < 4 && op.size == info.argSize do throw "SEND: ABI size"
+    let src ← aopOp op
+    unless src.size == info.argSize do throw "SEND: allocation size"
+    genMove (abiRegOp info.argSize) src
+  else if info.argSize != 0 then throw "CALL: missing SEND"
+  emit "lcall" info.target
 
 private def generate (f : Snapshot) : Except String String := do
   let action : Gen Unit := do
     if let some abi := f.abi[0]? then throw s!"ABI: {abi}"
     -- Preflight instruction classes before generating any bytes.
     for ic in f.code do
-      unless ic.skip != 0 || #["FUNCTION", "ENDFUNCTION", "RETURN", "LABEL", "GOTO", "ASSIGN", "RECEIVE"].contains ic.op do
+      unless ic.skip != 0 || #["FUNCTION", "ENDFUNCTION", "RETURN", "LABEL", "GOTO", "ASSIGN", "RECEIVE", "SEND", "CALL"].contains ic.op do
         throw s!"iCode: {ic.op}"
+    let mut pending : Option Operand := none
     for i in [:f.code.size] do
       let some ic := f.code[i]? | throw "iCode: missing instruction"
       if ic.skip != 0 then continue
@@ -332,7 +363,15 @@ private def generate (f : Snapshot) : Except String String := do
         let some result := ic.result | throw "RECEIVE: missing result"
         unless ic.arg == 1 && result.size > 0 && result.size < 4 do throw "RECEIVE: ABI or early receive"
         let dst ← aopOp result
-        genMove dst { kind := "register", size := result.size, regs := returnRegs.extract 0 result.size }
+        genMove dst (abiRegOp result.size)
+      | "SEND" =>
+        unless f.code[i + 1]?.any (fun n => n.op == "CALL" && n.skip == 0) do throw "SEND: expected adjacent CALL"
+        unless ic.arg == 1 do throw "SEND: argument register"
+        let some op := ic.left | throw "SEND: missing argument"
+        pending := some op
+      | "CALL" =>
+        genCall ic pending
+        pending := none
       | _ => throw s!"iCode: {ic.op}"
   let (_, st) ← action.run {}
   return st.text
@@ -340,7 +379,7 @@ private def generate (f : Snapshot) : Except String String := do
 private def check (line : String) : Except String (String × String × String) := do
   let json ← Json.parse line
   let f : Snapshot ← fromJson? json
-  unless f.version == 1 do throw s!"unexpected snapshot version {f.version}"
+  unless f.version == 2 do throw s!"unexpected snapshot version {f.version}"
   let expected : String ← json.getObjValAs? String "expect"
   match generate f with
   | .error reason => return ("UNSUPPORTED", f.name, reason)

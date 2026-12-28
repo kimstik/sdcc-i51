@@ -82,6 +82,26 @@ jobs:
           done
           test -s "$SDCC_GEN51_SNAPSHOT"
 
+      - name: Check direct calls and refusal boundaries
+        run: |
+          mkdir snapshots/controls
+          export SDCC_GEN51_SNAPSHOT="$PWD/snapshots/controls/calls.jsonl"
+          work/bin/sdcc -mmcs51 -S -o work/calls.asm lean/calls.c
+          gen=lean/.lake/build/bin/gen51
+          results=snapshots/controls/calls.tsv
+          "$gen" "$SDCC_GEN51_SNAPSHOT" > "$results"
+          grep -Fx $'MATCH\tcall_chain\t' "$results"
+          grep -Fx $'MATCH\tforward_arg\t' "$results"
+          grep -Fx $'UNSUPPORTED\tlive_across_call\tCALL: register saves' "$results"
+          grep -Fx $'UNSUPPORTED\tswitch_bank\tCALL: register bank' "$results"
+          grep -Fx $'UNSUPPORTED\twide_arg\tSEND: ABI size' "$results"
+          grep -Fx $'UNSUPPORTED\tunused_result\tCALL: non-void' "$results"
+          grep -Fx $'UNSUPPORTED\taddress_call\tCALL: not a named function' "$results"
+          # Alter only a generator input. The unchanged oracle must fail comparison.
+          sed 's/"target":"_pulse"/"target":"_changed"/g' "$SDCC_GEN51_SNAPSHOT" > work/changed.jsonl
+          if "$gen" work/changed.jsonl > work/changed.tsv; then exit 1; else test "$?" -eq 1; fi
+          grep -q $'^MISMATCH\tcall_chain\t' work/changed.tsv
+
       - name: Capture public corpus
         run: |
           export PATH="$PWD/work/bin:$PATH"

@@ -26,6 +26,10 @@ CI uses `--no-peep --no-c-code-in-asm` and suppresses debug/verbose output. At t
 
 ## First slice and later work
 
-Start with ordinary bank-0 functions with no stack frame, the FUNCTION/ENDFUNCTION pair, RETURN, LABEL/GOTO, simple ASSIGN forms and selected parameter receives. Mirror the C branch order in `genFunction`, `genRet`, `genAssign` and their helpers; unsupported operand classes and ABI variants stay explicit. Use the histogram, not the assumed frequency of source constructs, to choose what to add next.
+The first slice covers ordinary bank-0 functions without a stack frame, the FUNCTION/ENDFUNCTION pair, RETURN, LABEL/GOTO, simple ASSIGN forms and selected parameter receives. It follows the branch order of `genFunction`, `genRet`, `genAssign` and their helpers. Use the unsupported histogram to choose what to add next.
+
+Snapshot v2 adds the `SEND` source and `CALL` facts: named target, first formal size and ABI exclusions. A direct `void` call can consume no argument or one adjacent `SEND` for argument 1, with matching formal, source and allocation sizes of 1–3 bytes. `SEND`, `RECEIVE` and `RETURN` share the ABI register order and `genMove`. A fourth argument byte goes through `A`, where `cheapMove` can use `valinfo` not present in the snapshot. Calls requiring register saves, a bank switch, stack cleanup or a result move are outside this slice. Ordinary `lcall` invalidates tracked values; the three helpers with special tracker effects are rejected.
+
+`lean/calls.c` is compared separately from the coverage corpus. CI checks both matching functions and specific refusals, then changes a callee name only in the input and requires a mismatch against the original C output.
 
 Online rtrack handling is part of this slice; general rtrack (aliases, DPTR, arithmetic, inline barriers) and peephole retracking are later work. Peephole rules and proofs require modeling line flags, protected inline assembly, and rule predicates. Moving the boundary earlier to include `ralloc.c` requires modeling live ranges, spill allocation and writes back to shared SDCC frontend state, not just register numbers.

@@ -19,7 +19,7 @@
    printLine (genLine.lineHead, codeOutBuf);
 --- /dev/null
 +++ mcs51/l4snapshot.h
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,235 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +// Included by gen.c for the post-allocation code generation snapshot.
 +
@@ -98,6 +98,7 @@
 +      else if (storage->iaccess) kind = "indirect";
 +      else if (IN_BITSPACE (space)) kind = "bit";
 +      else if (SPEC_ABSA (storage->etype)) kind = "absolute";
++      else if (SPEC_SCLS (storage->etype) == S_SFR) kind = "sfr";
 +      else if (IN_DIRSPACE (space)) kind = "direct";
 +      else if (IS_FUNC (storage->type)) kind = "function";
 +      else if (IN_CODESPACE (space)) kind = "code";
@@ -124,6 +125,49 @@
 +  fputs ("]}", f);
 +}
 +
++#define FLAG(cond, name) if (cond) { if (flag++) fputc (',', f); l4String (f, name); }
++
++static int
++l4FunctionFlags (FILE *f, sym_link *type)
++{
++  int flag = 0;
++  FLAG (FUNC_REGBANK (type), "register bank");
++  FLAG (IFFUNC_ISNAKED (type), "naked");
++  FLAG (IFFUNC_ISNORETURN (type) || SPEC_NORETURN (getSpec (type)), "noreturn");
++  FLAG (IFFUNC_ISISR (type), "interrupt");
++  FLAG (IFFUNC_ISCRITICAL (type), "critical");
++  FLAG (IFFUNC_ISBANKEDCALL (type), "banked");
++  FLAG (IFFUNC_CALLEESAVES (type), "callee-saves");
++  FLAG (FUNC_HASVARARGS (type), "variadic");
++  return flag;
++}
++
++static void
++l4Call (FILE *f, const iCode *ic)
++{
++  const operand *target = IC_LEFT (ic);
++  sym_link *type = IS_TRUE_SYMOP (target) ? operandType (target) : NULL;
++  if (!IS_FUNC (type) || IS_LITERAL (getSpec (type)))
++    {
++      fputs ("null", f);
++      return;
++    }
++
++  const symbol *callee = OP_SYMBOL_CONST (target);
++  const symbol *result = IS_ITEMP (IC_RESULT (ic)) ? OP_SYMBOL_CONST (IC_RESULT (ic)) : NULL;
++  const value *arg = FUNC_ARGS (type);
++  fputs ("{\"target\":", f);
++  l4String (f, callee->rname[0] ? callee->rname : callee->name);
++  fprintf (f, ",\"argSize\":%u,\"abi\":[", arg ? getSize (arg->type) : 0);
++  int flag = l4FunctionFlags (f, type);
++  FLAG (!IS_VOID (type->next), "non-void");
++  FLAG (!result || IS_BIT (result->etype) || result->nRegs || result->accuse || result->spildir, "result storage");
++  FLAG (ic->regsSaved || !bitVectIsZero (ic->rMask), "register saves");
++  FLAG (ic->parmBytes, "stack arguments");
++  FLAG (arg && (arg->next || IS_BIT (arg->type) || IS_AGGREGATE (arg->type)), "parameter list");
++  fputs ("]}", f);
++}
++
 +static FILE *
 +l4SnapshotBegin (iCode *lic)
 +{
@@ -138,26 +182,18 @@
 +      exit (EXIT_FAILURE);
 +    }
 +  sym_link *type = currFunc->type;
-+  fputs ("{\"version\":1,\"name\":", f);
++  fputs ("{\"version\":2,\"name\":", f);
 +  l4String (f, currFunc->name);
 +  fputs (",\"rname\":", f);
 +  l4String (f, currFunc->rname);
 +  fprintf (f, ",\"previousBank\":%d,\"bank\":%d,\"entry\":%d,\"exitLabel\":%d,\"returnSize\":%u,\"abi\":[",
 +           rbank, FUNC_REGBANK (type), entryLabel->key, returnLabel->key, getSize (type->next));
-+#define FLAG(cond, name) if (cond) { if (flag++) fputc (',', f); l4String (f, name); }
-+  int flag = 0;
++  int flag = l4FunctionFlags (f, type);
++  FLAG (_G.sendSet, "pending SEND");
 +  FLAG (!options.nopeep || !options.noCcodeInAsm || options.iCodeInAsm || options.verboseAsm || options.debug || getenv ("DEBUG_ICODE_TRACKING"), "output options");
-+  FLAG (FUNC_REGBANK (type), "register bank");
-+  FLAG (IFFUNC_ISNAKED (type), "naked");
-+  FLAG (IFFUNC_ISNORETURN (type), "noreturn");
-+  FLAG (IFFUNC_ISISR (type), "interrupt");
-+  FLAG (IFFUNC_ISCRITICAL (type), "critical");
-+  FLAG (IFFUNC_ISBANKEDCALL (type), "banked");
-+  FLAG (IFFUNC_CALLEESAVES (type), "callee-saves");
 +  FLAG (currFunc->stack || currFunc->xstack || FUNC_HASSTACKPARM (type), "stack frame or arguments");
 +  FLAG (options.useXstack, "xstack");
 +  FLAG (IS_STRUCT (type->next) || IS_BIT (currFunc->etype), "aggregate or bit return");
-+  FLAG (FUNC_HASVARARGS (type), "variadic");
 +#undef FLAG
 +  fputs ("],\"rtrack\":[", f);
 +  for (int i = 0; i < END_IDX; i++)
@@ -187,11 +223,14 @@
 +      fprintf (f, ",\"skip\":%d,\"pointerSet\":%d,\"arg\":%d,\"label\":%d,\"left\":",
 +               ic->generated || resultRemat ((iCode *) ic), POINTER_SET (ic), ic->argreg,
 +               (ic->op == LABEL || ic->op == GOTO) && IC_LABEL (ic) ? IC_LABEL (ic)->key : -1);
-+      l4Operand (f, ic->op == RETURN ? IC_LEFT (ic) : NULL);
++      l4Operand (f, ic->op == RETURN || ic->op == SEND ? IC_LEFT (ic) : NULL);
 +      fputs (",\"right\":", f);
 +      l4Operand (f, ic->op == '=' ? IC_RIGHT (ic) : NULL);
 +      fputs (",\"result\":", f);
 +      l4Operand (f, ic->op == '=' || ic->op == RECEIVE ? IC_RESULT (ic) : NULL);
++      fputs (",\"call\":", f);
++      if (ic->op == CALL) l4Call (f, ic);
++      else fputs ("null", f);
 +      fputc ('}', f);
 +    }
 +  fputs ("],\"expect\":", f);
