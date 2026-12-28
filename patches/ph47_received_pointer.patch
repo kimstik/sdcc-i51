@@ -40,7 +40,7 @@
            getSize (aggrToPtr (operandType (IC_LEFT (ic)), FALSE)) > 1)
          {
 -          packRegsForOneuse (ic, IC_LEFT (ic), ebp);
-+          if (!packReceivedPointer (ic, ebp))
++          if (options.debug || !packReceivedPointer (ic, ebp)) // sdcdb needs the parameter in general-purpose registers.
 +            packRegsForOneuse (ic, IC_LEFT (ic), ebp);
          }
  

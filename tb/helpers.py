@@ -172,7 +172,8 @@ def call_aliases(compiler, out, objects):
 
 def received_pointer(compiler, out, flags):
     # A generic pointer parameter read once at offset 0, directly or through a
-    # cast, stays in B:DPTR for __gptrget. The read at offset 1 is a control.
+    # cast, stays in B:DPTR for __gptrget unless CDB needs a register location.
+    # The read at offset 1 is a control.
     source = '''typedef struct pair { unsigned char lo, hi; } Pair;
 __data Pair d; __idata Pair i; __xdata Pair x; __code const Pair c = {0xe1, 0x12};
 __data __at (0x30) unsigned char result[8];
@@ -190,13 +191,21 @@ void main(void) {
 '''
     ram = sim.run(compiler, out, 'received', source, flags)
     asm = (out / 'received.asm').read_text(encoding='utf-8')
-    copies = []
-    for name in ('lo', 'byte', 'word'):
-        body = asm.split(f'\n_{name}:', 1)[1].split('lcall\t__gptrget', 1)[0]
-        copies += [l for l in body.splitlines() if re.search(r'\b(dpl|dph|b)\b', l.split(';')[0])]
+    debug = '--debug' in flags
+    cdb = (out / 'received.cdb').read_text(encoding='utf-8').splitlines() if debug else []
+    expected = [['mov', 'r5', 'dpl'], ['mov', 'r6', 'dph'], ['mov', 'r7', 'b']] if debug else []
     result = [ram[0x30 + n] for n in range(8)]
-    ok = result == [0x85, 0xf8, 0xff, 0xe1, 0xff, 0x5c, 0xf8, 0x5b] and not copies
-    print('PASS' if ok else 'FAIL', 'received pointer:', ' '.join(f'{b:02x}' for b in result), copies)
+    ok = result == [0x85, 0xf8, 0xff, 0xe1, 0xff, 0x5c, 0xf8, 0x5b]
+    for name in ('lo', 'byte', 'word'):
+        body = asm.split(f'\n_{name}:', 1)[1].split('\n_', 1)[0]
+        before, call, _ = body.partition('lcall\t__gptrget')
+        lines = (line.split(';')[0] for line in before.splitlines())
+        copies = [line.replace(',', ' ').split() for line in lines if re.search(r'\b(dpl|dph|b)\b', line)]
+        record = next((line for line in cdb if line.startswith('S:L') and f'.{name}$p$' in line), '')
+        if not call or copies != expected or (debug and not record.endswith(',R,0,0,[r5,r6,r7]')):
+            print(name, copies, record)
+            ok = False
+    print('PASS' if ok else 'FAIL', 'received pointer:', out.name, ' '.join(f'{b:02x}' for b in result))
     return ok
 
 
@@ -219,12 +228,14 @@ def main():
             failed += not ok
             print(f'{"PASS" if ok else "FAIL"} {mode} 0x{base:02x}: {" ".join(f"{b:02x}" for b in result)} expected {" ".join(f"{b:02x}" for b in expected)}')
         failed += not received_pointer(compiler, out / mode, options + objects)
+        if mode == 'pax':  # --stack-auto emits parameter records for these leaf functions.
+            failed += not received_pointer(compiler, out / 'debug', ['--debug', *options, *objects])
         if mode == 'pa':
             failed += not check_reload(compiler, out / mode, objects)
             failed += not check_bank_read(compiler, out / mode, objects)
             calls = list(call_aliases(compiler, out / mode, objects))
             failed += calls.count(False)
-    total = len(MODES) * (len(EXPECTED) + 1) + 2 + len(calls)
+    total = len(MODES) * (len(EXPECTED) + 1) + 3 + len(calls)
     print(f'{total - failed}/{total} helper checks passed')
     return bool(failed)
 
