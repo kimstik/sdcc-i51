@@ -157,6 +157,7 @@ jobs:
           s51=sdcc-test/sim/ucsim/src/sims/s51.src/ucsim_51; "$s51" -v
           python3 tb/bank.py sdcc-test/src/sdcc "$(command -v sdas8051)" "$(command -v sdld)" "$s51" tb/tmp/flags/bank
           python3 tb/inline.py sdcc-test/src/sdcc tb/tmp/flags/inline
+          python3 tb/keil.py sdcc-test/src/sdcc tb/tmp/flags/keil
           python3 tb/bit_effects.py sdcc-test/src/sdcc tb/tmp/flags/bit_effects
           python3 tb/extensions.py sdcc-test/src/sdcc sdcc-test tb/tmp/flags/extensions
           python3 tb/jumptable.py sdcc-test/src/sdcc tb/tmp/flags/jumptable
