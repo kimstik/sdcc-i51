@@ -76,6 +76,75 @@ jobs:
           [ -f Makefile ] || ./configure --disable-pic14-port --disable-pic16-port --disable-doc
           make -j$(nproc)
 
+  corpus:
+    if: ${{ github.ref == 'refs/heads/corpus-next' && !inputs.flags_only && !inputs.snapshot_only }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex libboost-graph-dev python3 m4 autoconf automake subversion texinfo
+
+      - uses: actions/cache/restore@v5
+        with:
+          path: sdcc
+          key: sdcc-configure-v2-${{ needs.build.outputs.svn-rev }}
+          fail-on-cache-miss: true
+
+      - name: Check out the pre-tracker patch series
+        uses: actions/checkout@v6
+        with:
+          ref: 8f1862e53f6302bbd0e53bb3dd1de4ba9b3d0d0b
+          path: reference
+          persist-credentials: false
+          sparse-checkout: |
+            patches
+            extensions
+
+      - name: Apply each patch series to its own copy of stock SDCC
+        id: compilers
+        run: |
+          echo "$PWD/sdcc/bin" >> "$GITHUB_PATH"
+          for series in reference .; do
+            cp -a sdcc "$series/compiler"
+            (cd "$series" && bash extensions/apply.sh compiler)
+            make -C "$series/compiler/src" -j2
+          done
+
+      - name: Check ten kernels against the pre-tracker series
+        run: |
+          python3 -I -B tb/corpus/run.py reference/compiler/src/sdcc compiler/src/sdcc \
+            sdcc/device/include sdcc/device/lib/build sdcc/sim/ucsim/src/sims/s51.src/ucsim_51 corpus
+
+      - name: Time stock and fully patched SDCC with the same stock runtime
+        if: ${{ !cancelled() && steps.compilers.outcome == 'success' }}
+        run: |
+          CORPUS_REFERENCE='Stock r17514' python3 -I -B tb/corpus/speed.py sdcc/src/sdcc compiler/src/sdcc \
+            sdcc/device/include sdcc/device/lib/build sdcc/sim/ucsim/src/sims/s51.src/ucsim_51 speed
+
+      - name: Time the pre-tracker series on the same inputs and verify the shared images
+        if: ${{ !cancelled() && steps.compilers.outcome == 'success' }}
+        run: |
+          CORPUS_REFERENCE='Cumulative 8f1862e' python3 -I -B tb/corpus/speed.py reference/compiler/src/sdcc compiler/src/sdcc \
+            sdcc/device/include sdcc/device/lib/build sdcc/sim/ucsim/src/sims/s51.src/ucsim_51 tracker speed/inputs
+          for image in speed/after/*/check.ihx; do
+            cmp "$image" "tracker/${image#speed/}"
+          done
+
+      - name: Preserve measurements, not benchmark sources
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: corpus-r${{ needs.build.outputs.svn-rev }}-${{ needs.build.outputs.sha-short }}
+          path: |
+            corpus/sizes.csv
+            speed/speed.csv
+            tracker/speed.csv
+          if-no-files-found: error
+
   test:
     if: ${{ !inputs.snapshot_only }}
     needs: build
