@@ -82,6 +82,12 @@ def main():
                        bool(re.search(rf"^\s*{instruction}", body, re.M)) and loads == expected))
     iram = sim.run(compiler, out, "bit_effects_no_peep", SOURCE, ["--no-peep"])
     checks.append(("uCsim result (--no-peep)", iram.get(0x30) == 0x5a))
+    # A label embedded in the bit name must not hide the branch target on the same line.
+    raw = (out / "bit_effects_no_peep.asm").read_text(encoding="utf-8")
+    label = re.search(r"^\s*jn?b\s+_selected,\s*(\d+\$)", raw, re.M)[1]
+    source = SOURCE.replace("selected", "selected" + label)
+    iram = sim.run(compiler, out, "bit_label", source, ["--fdollars-in-identifiers"])
+    checks.append((f"branch target in _selected{label}", iram.get(0x30) == 0x5a))
     for name, passed in checks:
         print(f'{"PASS" if passed else "FAIL"} {name}')
     return not all(passed for _, passed in checks)
