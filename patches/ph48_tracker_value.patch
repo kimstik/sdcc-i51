@@ -1,0 +1,287 @@
+--- mcs51/ralloc.h
++++ mcs51/ralloc.h
+@@ -57,15 +57,6 @@
+   char *base;                   /* base address */
+   short offset;                 /* offset from the base */
+   unsigned isFree:1;            /* is currently unassigned  */
+-
+-  struct rtrackState
+-  {
+-    unsigned knownMask:8;       /* 0 for unknown, 0xff for an exact byte */
+-    unsigned char value;        /* zero outside knownMask */
+-    char *symbol;               /* holds symbol if value is known by symbol */
+-    unsigned char copyClass;    /* registers sharing a nonzero class hold the same value */
+-  }
+-  rtrack;
+ }
+ reg_info;
+ 
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -941,12 +941,52 @@
+   return b >= 0 && (f->plain || (f->out == f->in && !f->barrier)) && bank_regs_match (line->line, b, v, &any);
+ }
+ 
++// Each value owns its symbol. Copy classes are local to one tracker snapshot.
++typedef struct
++{
++  unsigned knownMask:8;       // 0 for unknown, 0xff for an exact byte
++  unsigned char value;        // zero outside knownMask
++  char *symbol;
++  unsigned char copyClass;    // equal nonzero classes denote copies
++}
++rtrackValue;
++
++static void value_drop_symbol (rtrackValue *v)
++{
++  if (v->symbol)
++    {
++      Safe_free (v->symbol);
++      v->symbol = NULL;
++    }
++}
++
++static rtrackValue value_clone (const rtrackValue *v)
++{
++  rtrackValue copy = *v;
++  if (v->symbol)
++    copy.symbol = Safe_strdup (v->symbol);
++  return copy;
++}
++
++// Keep copyClass for JZ refinement; rtrack_data_set_bits clears it on writes.
++static void value_set_bits (rtrackValue *v, unsigned char value, unsigned char mask)
++{
++  value_drop_symbol (v);
++  v->knownMask = mask;
++  v->value = value & mask;
++}
++
++static bool value_same_class (const rtrackValue *x, const rtrackValue *y)
++{
++  return x->copyClass && x->copyClass == y->copyClass;
++}
++
+ /* Values are keyed by physical byte, not by the spelling of the operand.
+    With an unknown but unchanged selector, Rn denotes RAM[8 * RS + n].
+    Such relative facts are valid only until the selector or a possible
+    alias is written. Never assume any particular physical bank for them. */
+ enum { REG_RAM = END_IDX, TRACK_COUNT = REG_RAM + 32 };
+-static struct rtrackState tracked[TRACK_COUNT];
++static rtrackValue tracked[TRACK_COUNT];
+ // A hint for choosing a source, never evidence of equality.
+ static unsigned char copiedFrom[TRACK_COUNT];
+ 
+@@ -1023,13 +1063,9 @@
+       DD(emitcode (";", "\t%s=?", track_debug_name (idx)););
+     }
+ 
+-  if (tracked[idx].symbol)
+-    {
+-      Safe_free (tracked[idx].symbol);
+-    }
+-
++  value_drop_symbol (&tracked[idx]);
++  tracked[idx] = (rtrackValue){0};
+   copiedFrom[idx] = 0;
+-  memset (&tracked[idx], 0, sizeof tracked[idx]);
+ }
+ 
+ 
+@@ -1038,16 +1074,8 @@
+   assert (idx >= 0);
+   assert (idx < TRACK_COUNT);
+ 
+-  tracked[idx].value = value & mask;
+-  tracked[idx].knownMask = mask;
++  value_set_bits (&tracked[idx], value, mask);
+   tracked[idx].copyClass = 0;
+-
+-  /* in case it was set by symbol, unset symbol */
+-  if (tracked[idx].symbol)
+-    {
+-      Safe_free (tracked[idx].symbol);
+-      tracked[idx].symbol = NULL;
+-    }
+ 
+   DD(emitcode (";", "\t%s=#0x%02x/0x%02x", track_debug_name (idx), tracked[idx].value, mask););
+ }
+@@ -1063,17 +1091,8 @@
+   assert (idx >= 0);
+   assert (idx < TRACK_COUNT);
+ 
+-  /* in case it was set by value, unset value */
+-  tracked[idx].value = 0;
+-  tracked[idx].knownMask = 0;
+-  tracked[idx].copyClass = 0;
+-
+-  /* eventually free a previous symbol */
+-  if (tracked[idx].symbol)
+-    {
+-      Safe_free (tracked[idx].symbol);
+-    }
+-  tracked[idx].symbol = Safe_strdup(symbol);
++  value_drop_symbol (&tracked[idx]);
++  tracked[idx] = (rtrackValue){.symbol = Safe_strdup (symbol)};
+ 
+   DD(emitcode (";", "\t%s=#%s",
+                     track_debug_name (idx),
+@@ -1286,26 +1305,15 @@
+       return false;
+     }
+ 
+-  if (tracked[idxsrc].copyClass &&
+-      tracked[idxsrc].copyClass == tracked[idxdst].copyClass)
++  if (value_same_class (&tracked[idxsrc], &tracked[idxdst]))
+     return true;
+ 
+   if (!tracked[idxsrc].copyClass)
+     tracked[idxsrc].copyClass = rtrack_new_class ();
+ 
+-  if (tracked[idxdst].symbol)
+-    {
+-      Safe_free (tracked[idxdst].symbol);
+-      tracked[idxdst].symbol = NULL;
+-    }
+-
+-  memcpy (&tracked[idxdst], &tracked[idxsrc], sizeof tracked[idxdst]);
++  value_drop_symbol (&tracked[idxdst]);
++  tracked[idxdst] = value_clone (&tracked[idxsrc]);
+   copiedFrom[idxdst] = idxsrc >= REG_RAM ? idxsrc : 0;
+-
+-  if (tracked[idxsrc].symbol)
+-    {
+-      tracked[idxdst].symbol = Safe_strdup(tracked[idxsrc].symbol);
+-    }
+   return false;
+ }
+ 
+@@ -1391,9 +1399,7 @@
+ }
+ 
+ 
+-/* tracking values within registers by looking
+-   at the line passed to the assembler.
+-   Tries to keep regs8051[] up to date */
++/* Update the tracked values for one assembler line. */
+ static bool rtrack_update (const char *line)
+ {
+   bool modified = false;
+@@ -2087,13 +2093,9 @@
+       int regIdx = bank_reg_index (line + 6);
+       if (0 <= regIdx)
+         {
+-          void* swap = Safe_malloc (sizeof tracked[A_IDX]);
+-
+-          memcpy (swap,                     &tracked[A_IDX],  sizeof tracked[A_IDX]);
+-          memcpy (&tracked[A_IDX], &tracked[regIdx], sizeof tracked[A_IDX]);
+-          memcpy (&tracked[regIdx], swap,                     sizeof tracked[A_IDX]);
+-
+-          Safe_free (swap);
++          rtrackValue swap = tracked[A_IDX];
++          tracked[A_IDX] = tracked[regIdx];
++          tracked[regIdx] = swap;
+           if (regIdx == PSW_IDX)
+             invalidateAllRx ();
+           return false;
+@@ -2252,7 +2254,7 @@
+ {
+   struct jumpState *next;
+   char *label;
+-  struct rtrackState regs[TRACK_COUNT];
++  rtrackValue regs[TRACK_COUNT];
+ }
+ jumpState;
+ 
+@@ -2283,30 +2285,20 @@
+ 
+   js->label = Safe_strndup (label, len);
+   for (i = 0; i < TRACK_COUNT; i++)
+-    {
+-      js->regs[i] = tracked[i];
+-      if (js->regs[i].symbol)
+-        js->regs[i].symbol = Safe_strdup (js->regs[i].symbol);
+-    }
++    js->regs[i] = value_clone (&tracked[i]);
+   js->next = jumpStates;
+   jumpStates = js;
+ }
+ 
+ /* a taken jz: a and its copies are zero */
+-static void rtrack_zero_a (struct rtrackState *regs)
++static void rtrack_zero_a (rtrackValue *regs)
+ {
+   unsigned char class = regs[A_IDX].copyClass;
+   unsigned int i;
+ 
+   for (i = 0; i < TRACK_COUNT; i++)
+     if (i == A_IDX || class && regs[i].copyClass == class)
+-      {
+-        if (regs[i].symbol)
+-          Safe_free (regs[i].symbol);
+-        regs[i].symbol = NULL;
+-        regs[i].knownMask = 0xff;
+-        regs[i].value = 0;
+-      }
++      value_set_bits (&regs[i], 0, 0xff);
+ }
+ 
+ static void rtrack_free_jump (jumpState *js)
+@@ -2314,8 +2306,7 @@
+   unsigned int i;
+ 
+   for (i = 0; i < TRACK_COUNT; i++)
+-    if (js->regs[i].symbol)
+-      Safe_free (js->regs[i].symbol);
++    value_drop_symbol (&js->regs[i]);
+   Safe_free (js->label);
+   Safe_free (js);
+ }
+@@ -2337,17 +2328,14 @@
+ }
+ 
+ /* Only bits known and equal on both paths survive. Copy classes join separately. */
+-static void rtrack_join (unsigned idx, const struct rtrackState *other)
+-{
+-  struct rtrackState *reg = &tracked[idx];
+-  if (reg->symbol)
+-    {
+-      if (!other->symbol || strcmp (reg->symbol, other->symbol))
+-        rtrack_data_unset (idx);
+-      return;
+-    }
+-  reg->knownMask &= other->knownMask & ~(reg->value ^ other->value);
+-  reg->value &= reg->knownMask;
++static bool value_join (rtrackValue *v, const rtrackValue *other)
++{
++  // Let the caller invalidate the slot (including its source hint) on symbol loss.
++  if (v->symbol)
++    return other->symbol && !strcmp (v->symbol, other->symbol);
++  v->knownMask &= other->knownMask & ~(v->value ^ other->value);
++  v->value &= v->knownMask;
++  return true;
+ }
+ 
+ /* a label line: when every way into it is known, that is the jumps already
+@@ -2404,9 +2392,9 @@
+         {
+           class[i] = 0;
+           for (j = 0; j < i && tracked[i].copyClass; j++)
+-            if (tracked[j].copyClass == tracked[i].copyClass)
++            if (value_same_class (&tracked[i], &tracked[j]))
+               {
+-                for (js = in; js && js->regs[i].copyClass && js->regs[j].copyClass == js->regs[i].copyClass; js = js->next)
++                for (js = in; js && value_same_class (&js->regs[i], &js->regs[j]); js = js->next)
+                   ;
+                 if (!js)
+                   {
+@@ -2420,7 +2408,8 @@
+       for (i = 0; i < TRACK_COUNT; i++)
+         {
+           for (js = in; js && (tracked[i].knownMask || tracked[i].symbol); js = js->next)
+-            rtrack_join (i, &js->regs[i]);
++            if (!value_join (&tracked[i], &js->regs[i]))
++              rtrack_data_unset (i);
+           if (in && !rtrack_exact (i) && !tracked[i].symbol)
+             copiedFrom[i] = 0;
+           tracked[i].copyClass = class[i];
