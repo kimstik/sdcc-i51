@@ -126,7 +126,8 @@ jobs:
             sdcc/device/include sdcc/device/lib/build sdcc/sim/ucsim/src/sims/s51.src/ucsim_51 speed
 
       - name: Time the pre-tracker series on the same inputs and verify the shared images
-        if: ${{ !cancelled() && steps.compilers.outcome == 'success' }}
+        # speed.csv is created only after the full input set has passed SHA-256 verification.
+        if: ${{ !cancelled() && hashFiles('speed/speed.csv') != '' }}
         run: |
           CORPUS_REFERENCE='Cumulative 8f1862e' python3 -I -B tb/corpus/speed.py reference/compiler/src/sdcc compiler/src/sdcc \
             sdcc/device/include sdcc/device/lib/build sdcc/sim/ucsim/src/sims/s51.src/ucsim_51 tracker speed/inputs

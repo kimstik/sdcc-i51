@@ -49,8 +49,9 @@ def fetch(cache, download, manifest):
     for name, (url, digest) in manifest.items():
         path = cache / name
         if download:
-            subprocess.run(['curl', '-fsSL', '--max-time', '45', '--retry', '2', '--max-filesize', '6000000',
-                            '--proto', '=https', '--proto-redir', '=https', '-o', path, url], check=True, creationflags=FLAGS)
+            subprocess.run(['curl', '-fsSL', '--max-time', '45', '--retry', '6', '--retry-max-time', '120',
+                            '--max-filesize', '6000000', '--proto', '=https', '--proto-redir', '=https',
+                            '-o', path, url], check=True, creationflags=FLAGS)
         if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             raise SystemExit(f'{name}: SHA-256 mismatch')
         print(digest, name, url, flush=True)
