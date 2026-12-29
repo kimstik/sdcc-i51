@@ -1,0 +1,16 @@
+mcs51: avoid wrapping the byte offset of a large AJMP table
+
+JMP @A+DPTR uses an eight-bit offset. With two bytes per slot,
+index 128 would enter slot zero. Use the existing paired address
+vectors above 128 entries, including with --acall-ajmp.
+
+--- mcs51/gen.c
++++ mcs51/gen.c
+@@ -12909,6 +12909,6 @@
+   if ((count <= 7) ||
+       (count <= 16 && optimize.codeSpeed) ||
+-      options.acall_ajmp)
++      (options.acall_ajmp && count <= 128)) // The byte offset 2 * (count - 1) must fit in A.
+     {
+       /* This algorithm needs 9 cycles and 7 + 3*n bytes
+          if the switch argument is in a register.

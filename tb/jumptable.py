@@ -75,6 +75,24 @@ void main(void) {
               and all(ram[0x30+i] == ((17*i + 13) % 251 if i < count else 251) for i in range(127)))
         print(f'{"PASS" if ok else "FAIL"} {name}: {len(pairs)} vector bytes')
         passed &= ok
+    # AJMP uses a two-byte stride. Slot 128 cannot be reached by doubling an eight-bit index.
+    source = """
+__idata __at (0x30) unsigned char result[130];
+unsigned char foo(unsigned char x) { %s }
+void main(void) {
+    unsigned char i;
+    for (i = 0; i < 130; i++) result[i] = foo(i);
+}
+"""
+    for count, flags in [(128, []), (129, []), (129, ['--no-peep'])]:
+        name = f'ajmp{count}' + ('_no_peep' if flags else '')
+        ram = sim.run(compiler, out, name, source % switch(count), ['--acall-ajmp', *flags])
+        asm = (out / f'{name}.asm').read_text(encoding='utf-8')
+        table = asm.partition('jmp\t@a+dptr')[2]
+        ok = (table.count('.db') == 258 if count == 129 else table.count('ajmp\t') >= 128)
+        ok &= all(ram[0x30+i] == ((17*i + 13) % 251 if i < count else 251) for i in range(130))
+        print(f'{"PASS" if ok else "FAIL"} {name}: slot 128 = {ram[0xb0]}')
+        passed &= ok
     return passed
 
 
