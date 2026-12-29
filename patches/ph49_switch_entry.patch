@@ -1,0 +1,287 @@
+mcs51: keep the computed entry when dropping a jump to the next label
+
+An indexed jump can enter the last slot even after its instruction
+has been removed. Keep that reference so that a direct jump cannot
+impose its register state on the computed path. Check the slot number
+against the current table before shortening it: two adjacent cases
+can share a target, but only the last slot may disappear.
+
+Rewriting a slot can introduce unnamed entries or lose the original
+iCode. Preserve the layout of such replacements. Before narrowing the
+whole table, check that the ADD being removed is the third copy of
+the index, not an unrelated instruction at the same position. Measure
+each displacement from the end of the proposed SJMP in its direction.
+
+--- mcs51/peeph.def
++++ mcs51/peeph.def
+@@ -404,7 +404,7 @@
+ } by {
+ 	;	Peephole 107	removed redundant ljmp
+ %1:
+-} if labelRefCountChange(%1 -1)
++} if removeJumpToNext(%1)
+ 
+ replace restart {
+ 	ljmp	%5
+@@ -2214,7 +2214,7 @@
+ } by {
+ 	;	Peephole 200.a	removed redundant sjmp
+ %1:
+-} if labelRefCountChange(%1 -1)
++} if removeJumpToNext(%1)
+ 
+ replace {
+ 	sjmp	%1
+@@ -2224,7 +2224,7 @@
+ 	;	Peephole 200.b	removed redundant sjmp
+ %2:
+ %1:
+-} if labelRefCountChange(%1 -1)
++} if removeJumpToNext(%1)
+ 
+ replace {
+ 	push	acc
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -469,10 +469,32 @@
+   int dist, count, i;
+ 
+   /* Only optimize within a jump table */
+-  if (currPl->ic && currPl->ic->op != JUMPTABLE)
++  if (!currPl->ic || currPl->ic->op != JUMPTABLE)
+     return false;
+ 
+-  count = elementsInSet( IC_JTLABELS (currPl->ic) );
++  // Rule 260 removes the last ADD. Require A and its stable addend to
++  // agree before the first of the two ADDs, not just a JUMPTABLE iCode.
++  if (TARGET_IS_MCS51)
++    {
++      const char *idx = hTabItemWithKey (vars, 1);
++      lineNode *add = currPl->prev;
++      while (add && (add->isComment || add->isDebug))
++        add = add->prev;
++      if (!idx || !((idx[0] == 'r' && idx[1] >= '0' && idx[1] <= '7' && !idx[2]) || !strcmp (idx, "b")) ||
++          !add || add->isInline || !matchLine (add->line, "add a,%1", &vars))
++        return false;
++      lineNode *mov = add->prev;
++      while (mov && (mov->isComment || mov->isDebug))
++        mov = mov->prev;
++      if (!mov || mov->isInline || !(matchLine (mov->line, "mov a,%1", &vars) || matchLine (mov->line, "mov %1,a", &vars)))
++        return false;
++    }
++
++  count = elementsInSet (IC_JTLABELS (currPl->ic));
++  // Rule 260 binds consecutive targets from %5. A longer match would
++  // shorten jumps beyond the slots whose displacements we check.
++  if (hTabItemWithKey (vars, 5 + count))
++    return false;
+ 
+   /* check all labels (this is needed if the case statements are unsorted) */
+   for (i=0; i<count; i++)
+@@ -482,18 +504,21 @@
+       if (!lbl)
+         return false;
+ 
+-      dist = (pcDistance (currPl, lbl, true) +
+-              pcDistance (currPl, lbl, false));
+-
+-      /* three terms used to calculate allowable distance */
+-      /* Could be made more exact and port-specific. */
+-      if (!dist ||
+-          dist > 127+           /* range of sjmp */
+-                 (3+3*i)+       /* offset between this jump and currPl,
+-                                   should use pcDistance instead? */
+-                 (count-i-1)    /* if peephole applies distance is shortened */
+-         )
+-        return false;
++      // Measure from the PC after the proposed SJMP, not the removed ADD.
++      // The new dispatch is MOV DPTR,#base (3), JMP @A+DPTR (1), then
++      // count two-byte slots. The old table has three bytes per slot.
++      dist = pcDistance (currPl->prev, lbl, true);
++      if (dist)
++        {
++          if (dist > 128 - 4 - 2 * (i + 1))
++            return false;
++        }
++      else
++        {
++          dist = pcDistance (currPl->next, lbl, false);
++          if (dist < 4 + 3 * count || dist - (4 + 3 * count) > 127 - 2 * (count - i - 1))
++            return false;
++        }
+     }
+   return true;
+ }
+@@ -851,6 +876,21 @@
+   return rc;
+ }
+ 
++static bool
++changeLabelRef (const char *label, lineNode *head, int delta)
++{
++  labelHashEntry *entry = getLabelRef (label, head);
++  if (!entry) // Not a local label.
++    return true;
++  if (entry->refCount + delta < 0)
++    {
++      fprintf (stderr, "*** internal error: label %s may not get negative refCount in %s peephole.\n", label, __func__);
++      return false;
++    }
++  entry->refCount += delta;
++  return true;
++}
++
+ /* labelRefCountChange:
+  * takes two parameters: a variable (bound to a label name)
+  * and a signed int for changing the reference count.
+@@ -864,66 +904,43 @@
+ FBYNAME (labelRefCountChange)
+ {
+   int varNumber, RefCountDelta;
+-  bool rc = false;
+-
+-  /* If we don't have the label hash table yet, build it. */
+-  if (!labelHash)
+-    {
+-      buildLabelRefCountHash (head);
+-    }
+ 
+   if (sscanf (cmdLine, "%*[ \t%]%d %i", &varNumber, &RefCountDelta) == 2)
+     {
+       char *label = hTabItemWithKey (vars, varNumber);
+-
+       if (label)
+-        {
+-          labelHashEntry *entry;
+-
+-          entry = hTabFirstItemWK (labelHash, hashSymbolName (label));
+-
+-          while (entry)
+-            {
+-              if (!strcmp (label, entry->name))
+-                {
+-                  break;
+-                }
+-              entry = hTabNextItemWK (labelHash);
+-            }
+-          if (entry)
+-            {
+-              if (0 <= entry->refCount + RefCountDelta)
+-                {
+-                  entry->refCount += RefCountDelta;
+-                  rc = true;
+-                }
+-              else
+-                {
+-                  fprintf (stderr, "*** internal error: label %s may not get"
+-                          " negative refCount in %s peephole.\n",
+-                           label, __func__);
+-                }
+-            }
+-            else
+-            {
+-              // Not a local label. We do not know how often it might be referenced.
+-              return true;
+-            }
+-        }
+-      else
+-        {
+-          fprintf (stderr, "*** internal error: var %d not bound"
+-                   " in peephole %s rule.\n",
+-                   varNumber, __func__);
+-        }
++        return changeLabelRef (label, head, RefCountDelta);
++      fprintf (stderr, "*** internal error: var %d not bound in peephole %s rule.\n", varNumber, __func__);
+     }
+   else
+-    {
+-      fprintf (stderr,
+-               "*** internal error: labelRefCountChange peephole restriction"
+-               " malformed: %s\n", cmdLine);
+-    }
+-  return rc;
++    fprintf (stderr, "*** internal error: labelRefCountChange peephole restriction malformed: %s\n", cmdLine);
++  return false;
++}
++
++// The last jump can fall straight into its target, but the computed
++// entry still exists. Never shorten the newly exposed penultimate slot.
++FBYNAME (removeJumpToNext)
++{
++  const char *label = getPatternVar (vars, &cmdLine);
++  if (!label)
++    return false;
++  if (!currPl->ic || currPl->ic->op != JUMPTABLE)
++    return changeLabelRef (label, head, -1);
++
++  // A second label (200.b) could gain an uncounted computed entry.
++  for (const lineNode *p = currPl->next; p != endPl; p = p->next)
++    if (!p || !(p->isComment || p->isDebug))
++      return false;
++
++  const char *jump = lineIsInst (currPl, "ljmp") ? "ljmp" : "sjmp";
++  int slots = elementsInSet (IC_JTLABELS (currPl->ic));
++  const lineNode *p = currPl;
++  for (; p && !p->isLabel; p = p->prev)
++    if (!p->isComment && !p->isDebug && (p->ic != currPl->ic || !lineIsInst (p, jump) || --slots < 0))
++      return false;
++
++  // Build the count while the explicit reference is still visible.
++  return !slots && p && p->ic == currPl->ic && getLabelRef (label, head);
+ }
+ 
+ /* newLabel creates new dollar-label and returns it in the specified container.
+@@ -2930,6 +2947,9 @@
+   },
+   {
+     "labelRefCountChange", labelRefCountChange      // 86
++  },
++  {
++    "removeJumpToNext", removeJumpToNext
+   },
+   {
+     "labelInRange", labelInRange                    // 51
+@@ -3795,6 +3815,13 @@
+ }
+ 
+ 
++static bool
++isTableJump (const lineNode *line)
++{
++  return line->ic && line->ic->op == JUMPTABLE &&
++    (lineIsInst (line, "ljmp") || lineIsInst (line, "sjmp") || lineIsInst (line, "ajmp"));
++}
++
+ /*-----------------------------------------------------------------*/
+ /* replaceRule - does replacement of a matching pattern            */
+ /*-----------------------------------------------------------------*/
+@@ -3811,8 +3838,13 @@
+   lineNode *ohead = *shead;
+ 
+   bool mightBeVolatileAccess = false;
++  bool tableSlot = false;
+   for (const lineNode *line = *shead; line != stail->next; line = line->next)
+-    mightBeVolatileAccess |= line->mightBeVolatileAccess;
++    {
++      mightBeVolatileAccess |= line->mightBeVolatileAccess;
++      if (TARGET_IS_MCS51 && isTableJump (line))
++        tableSlot = true;
++    }
+ 
+   /* collect all the comment lines in the source */
+   for (cl = *shead; cl != stail; cl = cl->next)
+@@ -3892,6 +3924,14 @@
+       /* determine which iCodes the replacement lines relate to */
+       reassociate_ic(*shead,stail,lhead,cl);
+ 
++      // Only jumps still known to be slots have their own width guards.
++      // Protect new labels, sequences substituted for slots and lines
++      // whose association was lost. A computed entry need not be named.
++      if (tableSlot)
++        for (lineNode *p = lhead; p; p = p->next)
++          if (!p->isComment && !p->isDebug && (!p->ic || (p->ic->op == JUMPTABLE && !isTableJump (p))))
++            p->isInline = true;
++
+       /* now we need to connect / replace the original chain */
+       /* if there is a prev then change it */
+       if ((*shead)->prev)

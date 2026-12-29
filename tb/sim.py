@@ -37,8 +37,9 @@ def run(compiler, out, name, source, flags=()):
     ihx.unlink(missing_ok=True)
     subprocess.run([compiler, '-mmcs51', '--nostdlib', *flags, str(cfile), '-o', str(ihx)], check=True)
     start = re.search(r'^C:\s+([0-9A-F]+)\s+__sdcc_program_startup\b', (out / f'{name}.map').read_text(encoding='utf-8'), re.M)
-    # __sdcc_program_startup is "lcall _main" followed by "sjmp ."
-    commands = f'break 0x{int(start[1], 16) + 3:x}\nrun\ndump iram 0 0xff 16\nquit\n'
+    # Break on the SJMP after the startup call to main.
+    call_size = 2 if '--acall-ajmp' in flags else 3
+    commands = f'break 0x{int(start[1], 16) + call_size:x}\nrun\ndump iram 0 0xff 16\nquit\n'
     # uCsim does not take a path with a drive letter
     sim = subprocess.run([simulator(compiler), '-t', '8052', ihx.name], cwd=out, input=commands, capture_output=True, text=True, timeout=60)
     (out / f'{name}.sim').write_text(sim.stdout, encoding='utf-8')
