@@ -174,6 +174,43 @@ void main(void)
 }
 """, checks=[('dead_copy', 'mov\tr7,a', 0), ('live_copy', 'mov\tr7,a', 1)], expected=[1, 6, 2, 4, 0, 4, 1, 4]))
 
+# Use generated MOVC for rule 1036. Inline MOVC may read the instructions
+# themselves. The continue gives the join a second incoming edge.
+GROUPS.append(dict(name='conditional shift', extra=True, source="""
+const __code unsigned char table[128] = {0xff, 0x80};
+__data __at (0x30) unsigned char result[6];
+unsigned char step(unsigned char x) {
+    unsigned char n = 8;
+    do {
+        if (x == 0xff) continue;
+        if (x & 1) x = table[x >> 1];
+        else x >>= 1;
+    } while (--n);
+    return x;
+}
+void main(void) {
+    for (unsigned char i = 0; i < 6; i++) result[i] = step(i);
+}
+""", checks=[('step', '; <rule 1036 ', 1)], expected=[0, 0xff, 0xff, 1, 0xff, 0]))
+
+
+# Both MOVC and #. protect an entire inline function from the peephole pass.
+# Expand MOVX placeholders after that check and restart at the built-in rules.
+def shift_case(name, *prefix, carry='clr', marker='r0'):
+    body = asm(*prefix, 'mov\ta,r4', 'jnb\tacc.0,00010$', carry + '\tc', 'rrc\ta', f'movx\ta,@{marker}', 'mov\tr4,a', 'sjmp\t00011$',
+               '00010$:', 'mov\ta,r4', 'clr\tc', 'rrc\ta', 'mov\tr4,a', '00011$:', 'mov\t0x90,a', 'mov\t0x91,r4', 'ret')
+    return f'void {name}(void) __naked {{ {body} }}\n'
+
+
+GROUPS.append(dict(name='conditional shift guards', extra=True, options=['--peep-asm'],
+    source=shift_case('shared') + shift_case('entry', 'jb\t0x90,00010$') + shift_case('carry', carry='setb') + shift_case('location', marker='r1'),
+    rules=''.join(f'replace restart {{\n\tmovx\ta,@{reg}\n}} by {{\n\tmov\tdptr,#{addr}\n\tmovc\ta,@a+dptr\n}}\n'
+                  for reg, addr in [('r0', '0x1234'), ('r1', '.')]),
+    checks=[('shared', '; <rule 1036 ', 1),
+            ('entry', '; <rule 1036 ', 0), ('entry', 'movc\ta,@a+dptr', 1),
+            ('carry', '; <rule 1036 ', 0), ('carry', 'movc\ta,@a+dptr', 1),
+            ('location', '; <rule 1036 ', 0), ('location', 'movc\ta,@a+dptr', 1), ('location', 'mov\tdptr,#.', 1)]))
+
 # A bit test after a one-bit rotation of a dead A tests the neighbour bit
 # before the rotation (rules 1039a-d). The rotation must stay when A is read
 # on an edge. Every byte is tested; the results are summed, keyed by the byte.
@@ -385,8 +422,10 @@ def main():
             continue
         name, options, gout = group['name'], list(group.get('options', [])), out / f'g{g}'
         gout.mkdir(parents=True, exist_ok=True)
-        if group.get('probes'):
-            rules = ''.join(f"replace {{\n\tmov\t_P1,#0x{n:02x}\n}} by {{\n\t; <unused {r}>\n\tmov\t_P1,#0xff\n}} if notUsed('{r}')\n" for n, r in group['probes'])
+        rules = group.get('rules', '')
+        for n, r in group.get('probes', []):
+            rules += f"replace {{\n\tmov\t_P1,#0x{n:02x}\n}} by {{\n\t; <unused {r}>\n\tmov\t_P1,#0xff\n}} if notUsed('{r}')\n"
+        if rules:
             (gout / 'probe.def').write_text(rules, encoding='utf-8')
             options += ['--peep-file', str(gout / 'probe.def')]
         results = []

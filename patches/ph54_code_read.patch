@@ -1,0 +1,50 @@
+mcs51: preserve function layout for inline MOVC
+
+A literal DPTR may point into the function itself. At CSEG = 0,
+removing two CPL C instructions changes what MOVC reads at zero
+from B3 to E4. Neither a preceding load nor a name alone proves
+which linked code byte an inline read observes.
+
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -252,5 +252,4 @@
+ static bool layoutSensitive (const char *text, bool *stack)
+ {
+-  bool literalDptr = false;
+   while (*text)
+     {
+@@ -270,10 +269,7 @@
+       if (!len) continue;
+       const char *p = line, *label;
+-      bool previousLiteral = literalDptr;
+-      literalDptr = false;
+       int n;
+       if (isLabelDefinition (p, &label, &n, false))
+         {
+-          previousLiteral = false;
+           p = label + n + 1;
+           if (*p == ':') p++;
+@@ -293,5 +289,6 @@
+       bool transfer;
+       if (!mcs51ClassifyOpcode (p, opLen, &transfer)) return true;
+-      bool movc = opLen == 4 && !STRNCASECMP (p, "movc", 4);
++      // Even an immediate DPTR can address an instruction of this function.
++      if (opLen == 4 && !STRNCASECMP (p, "movc", 4)) return true;
+       bool mov = opLen == 3 && !STRNCASECMP (p, "mov", 3);
+       p += opLen;
+@@ -300,9 +297,4 @@
+       // may alter the stack even without naming SP (e.g. POP).
+       if (stack && !(mov && p[0] == 'r' && p[1] >= '0' && p[1] <= '7' && p[2] == ',')) *stack = true;
+-      // A symbolic or inherited DPTR may point at this function's code.
+-      if (movc) {
+-        if (!previousLiteral || STRCASECMP (p, "a,@a+dptr")) return true;
+-        continue;
+-      }
+       const char *last = strrchr (p, ',');
+       const char *arg = transfer ? (last ? last + 1 : p) : p + strlen (p);
+@@ -311,5 +303,4 @@
+         int off;
+         if (parseSymAddr (last + 2, name, sizeof name, &off)) {
+-          literalDptr = mov && !*name && last - p == 4 && !STRNCASECMP (p, "dptr", 4);
+           const symbol *sym = *name ? directOperandSymbol (name) : NULL;
+           if (!*name || (sym && sym->etype && IS_SPEC (sym->etype) && SPEC_OCLS (sym->etype) == xdata &&

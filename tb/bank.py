@@ -24,6 +24,8 @@ CASES = [
     ('different-bank-direct', 'ar7 = 7\nmov\tpsw,#8\nmov\tr7,#5\nmov\tar7,#3\nmov\tr7,#3\nmov\t0x30,0x07\nmov\t0x31,0x0f', [3, 3]),
     ('same-bank-nonzero', 'ar7 = 15\nmov\tpsw,#8\nmov\tr7,#5\nmov\tar7,#3\nmov\tr7,#3\nmov\t0x30,0x0f', [3]),
     ('absolute-data-read', 'mov\tpsw,#0\nmov\tr7,#5\nmov\ta,_abs7\nmov\tr7,#7\nmov\t0x30,a\nmov\t0x31,0x07', [5, 7]),
+    # The linker places this naked function at 0. CPL C encodes as B3.
+    ('numeric-code-read', 'cpl\tc\ncpl\tc\nclr\ta\nmov\tdptr,#0\nmovc\ta,@a+dptr\nmov\t0x30,a', [0xb3]),
     ('numeric-data-read', 'mov\tpsw,#0\nmov\tr7,#5\nmov\ta,0x07\nmov\tr7,#7\nmov\t0x30,a\nmov\t0x31,0x07', [5, 7]),
     ('rs-alias', 'ar7 = 7\nmov\tpsw,#0\nmov\tr7,#5\nsetb\t_rs_alias\nmov\tr7,#3\nclr\t_rs_alias\nmov\t0x30,r7', [5]),
     ('psw-alias', 'ar7 = 7\nmov\tpsw,#0\nmov\tr7,#5\nmov\t_psw_alias,#8\nmov\tr7,#3\nmov\t_psw_alias,#0\nmov\t0x30,r7', [5]),
