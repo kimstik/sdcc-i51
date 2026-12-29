@@ -20,6 +20,7 @@ RAW = 'https://raw.githubusercontent.com/'
 JAY = RAW + 'jaydcarlson/microcontroller-test-code/43ec3a900dcdf5d9a487fa897a7daf4dfbd72fe7/N76E003/projects/'
 CORE = RAW + 'eembc/coremark/96a71e474305e2ba177bcc5427a46f5429582bc8/'
 STDC = '91d8ca0d73d8e44b1565ff32785f136e41fde5b8'
+SDCC = RAW + 'svn2github/sdcc/3e5ca2cb95256d7f5475d840ca5d458d17b13abd/sdcc/device/lib/'
 SOURCES = {
     # Jay Carlson, MIT. Only the application kernels, not vendor BSPs.
     'biquad.c': (JAY + 'biquad/biquad.c', '16a7847d9465b91fbf95486c86e948848badb668b3b0d5e2ecd5b81bfe8062ce'),
@@ -34,13 +35,18 @@ SOURCES = {
     'coremark.h': (CORE + 'coremark.h', '47c007642880608648eb69ff37b74c232440af1aae3e0e26deebb5db0a715497'),
     # stdcbench 0.8, GPL-2.0-or-later. Upstream provenance in the mirror's PROVENANCE file.
     'stdcbench.tar.gz': ('https://codeload.github.com/llvm-z80/stdcbench/tar.gz/' + STDC, '93ce4f371876864291f7bd7b550c5de1a12b243b103a6b425612934bef395c4f'),
-    # Only the two explicitly LGPL-2.0-or-later SDCC routines from the STM8 wiki archive.
-    'testbench.tar.gz': ('https://web.archive.org/web/20141205094440id_/http://colecovision.eu/stuff/testbench.tar.gz',
-                         '08650d39f7a35b257cbc2b05d1c14fc9312887ca62a67027131dd1c90306ef85'),
+    # SDCC r4735, LGPL-2.0-or-later.
+    '_divulong.c': (SDCC + '_divulong.c', '8e7acf59a00a24cab96fb3b00e2e4175ca5c2cde1727a75323ad9b64d9bd814b'),
+    '_mullong.c': (SDCC + '_mullong.c', 'baed3b8cfe11e3d79574310983aef426e6b070fafe6a321bbee01dbd6ab34c6c'),
 }
 
 
 FLAGS = subprocess.CREATE_NO_WINDOW | subprocess.IDLE_PRIORITY_CLASS if os.name == 'nt' else 0
+
+
+def verify(name, data, digest):
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise SystemExit(f'{name}: SHA-256 mismatch')
 
 
 def fetch(cache, download, manifest):
@@ -52,13 +58,25 @@ def fetch(cache, download, manifest):
             subprocess.run(['curl', '-fsSL', '--max-time', '45', '--retry', '6', '--retry-max-time', '120',
                             '--max-filesize', '6000000', '--proto', '=https', '--proto-redir', '=https',
                             '-o', path, url], check=True, creationflags=FLAGS)
-        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            raise SystemExit(f'{name}: SHA-256 mismatch')
+        verify(name, path.read_bytes(), digest)
         print(digest, name, url, flush=True)
+
+
+def legacy(cache):
+    # Keep the license headers and reproduce the two testbench.tar.gz members byte for byte.
+    div = (cache / '_divulong.c').read_bytes().splitlines(keepends=True)
+    mul = (cache / '_mullong.c').read_bytes().splitlines(keepends=True)
+    divulong = b''.join(div[:24] + div[323:352]).replace(b'BOOL c;', b'unsigned char c;')
+    mullong = b''.join(mul[:25] + mul[623:627] + [b'\n'] + mul[637:643] + [b'\n', mul[650].replace(b'#  define', b'#define')]
+                       + mul[654:673] + [b'\n'] + mul[701:726] + [b'\n'])
+    verify('sdcc-divulong.c', divulong, 'c00c522c432fac576e53c31216da8c939013b37d2c41cf941e2c3a3eff1727c0')
+    verify('sdcc-mullong.c', mullong, 'b29dee5fae6fd780d91fce4a29b9261ae5ce0458c0f47654f066b046e73ef20e')
+    return {'sdcc-divulong.c': divulong, 'sdcc-mullong.c': mullong}
 
 
 def sources(cache, download):
     fetch(cache, download, SOURCES)
+    routines = legacy(cache)
 
     def read(name):
         return (cache / name).read_text(encoding='utf-8')
@@ -111,9 +129,7 @@ def sources(cache, download):
         'hour.c': 'extern volatile unsigned long out;\nvoid bar(const int *x) { out = *x * 3600UL; }\n',
     }
 
-    with tarfile.open(cache / 'testbench.tar.gz') as archive:
-        yield 'legacy', 'small', {name: archive.extractfile('testbench/' + name).read().decode()
-                                  for name in ('sdcc-divulong.c', 'sdcc-mullong.c')}
+    yield 'legacy', 'small', routines
 
 
 # The harness is a separate object, never part of the kernel's CSEG count.
@@ -143,7 +159,10 @@ def build(compiler, include, lib, out, model, files, harness, flags=()):
     for filename, code in files.items():
         if Path(filename).name != filename or filename == 'check.c':
             raise ValueError(filename)
-        (out / filename).write_text(code, encoding='utf-8')
+        if isinstance(code, bytes):
+            (out / filename).write_bytes(code)  # Preserve verified line endings on Windows.
+        else:
+            (out / filename).write_text(code, encoding='utf-8')
     (out / 'check.c').write_text(harness, encoding='utf-8')
     options = [] if '--opt-code-speed' in flags else ['--std-c11', '--opt-code-size']
     sdcc = [compiler, '-mmcs51', '--model-' + model, *options, *flags]

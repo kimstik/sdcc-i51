@@ -14,4 +14,6 @@ The `corpus` job on `corpus-next` downloads pinned sources into the build direct
 
 The adapters in `bench/` handle 16-bit `int`, address spaces and the 256-byte IRAM limit. In particular, `nsichneu` groups its 126 transitions into nine functions; WikiSort uses the cached path for all nine 400-item arrays, checked for stable order in a separate run. The simulator does not model a specific board.
 
+For `legacy`, `run.py` takes `_divulong.c` and `_mullong.c` from SDCC r4735 and checks the adapted files against the SHA-256 hashes of `testbench/sdcc-divulong.c` and `testbench/sdcc-mullong.c` from the STM8 wiki's `testbench.tar.gz` (SHA-256 `08650d39f7a35b257cbc2b05d1c14fc9312887ca62a67027131dd1c90306ef85`). Both files retain their LGPL-2.0-or-later notices. To refresh an old input cache, run `run.py` once without `INPUTS`; the archive is no longer needed.
+
 For local runs see the command lines in `run.py` and `speed.py`. Put the stock assembler, linker and preprocessor on `PATH`; use a fresh output directory. The library root must contain `mcs51-small`, `mcs51-large` and `mcs51-large-stack-auto` (use `device/lib/build`, not the installed subset). To repeat a subset offline, pass the previous `speed/inputs` directory followed by case names to `speed.py`.
