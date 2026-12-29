@@ -28,7 +28,7 @@ unsigned char bench(void)
 '''
 
 
-def check_sorts(sim, out, run):
+def check_sorts(command, out, run):
     # Upstream compares only the final array. Observe every input and output on
     # a separate run of the timed binary, including the original indices of ties.
     listing = (out / 'libwikisort.rst').read_text()
@@ -36,7 +36,7 @@ def check_sorts(sim, out, run):
     call, = re.findall(r'^ +([0-9A-F]+) 12 [^\n]+lcall\s+_WikiSort\b', listing, re.M)
     addr, pc = int(array, 16), int(call, 16)
     commands = f'break 0x{pc:x}\nbreak 0x{pc+3:x}\n' + f'run\ndump xram 0x{addr:x} 0x{addr+2399:x} 12\n' * 18 + 'quit\n'
-    trace = run([sim, '-t', '8052', '-X', '12M', 'check.ihx'], out, commands)
+    trace = run(command, out, commands)
     stops = re.findall(r'^Stop at 0x([0-9a-fA-F]+): .*Breakpoint', trace, re.M)
     rows = re.findall(r'^0x[0-9a-f]+ +((?:[0-9a-f]{2} ){12})', trace, re.M)
     if [int(x, 16) for x in stops] != [pc, pc + 3] * 9 or len(rows) != 3600:

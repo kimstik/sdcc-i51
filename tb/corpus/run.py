@@ -133,6 +133,11 @@ def run(command, directory, commands=None, timeout=120):
                           stdout=subprocess.PIPE, creationflags=FLAGS).stdout
 
 
+def ucsim_command(simulator, *options):
+    # Echoed input chunks can prefix a dump row or a breakpoint in piped output.
+    return [simulator, '-D', 'hideecho', '-t', '8052', *options, 'check.ihx']
+
+
 def build(compiler, include, lib, out, model, files, harness, flags=()):
     out.mkdir(parents=True)
     for filename, code in files.items():
@@ -169,7 +174,7 @@ def measure(compiler, include, lib, simulator, out, name, model, files):
     start, = re.findall(r'^C:\s+([0-9A-Fa-f]+)\s+__sdcc_program_startup\b', (out / 'check.map').read_text(), re.M)
     stop = int(start, 16) + 3
     commands = f'break 0x{stop:x}\nrun\ndump xram 0xfff0 0xffff 16\nquit\n'
-    output = run([simulator, '-t', '8052', 'check.ihx'], out, commands)
+    output = run(ucsim_command(simulator), out, commands)
     (out / 'check.sim').write_text(output, encoding='utf-8')
     if not (re.search(r'^[1-9]\d* words read', output, re.M) and
             re.search(rf'^Stop at 0x0*{stop:x}: .*Breakpoint', output, re.M) and

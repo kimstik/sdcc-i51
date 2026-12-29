@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run import MAIN, SOURCES, STDC, build, fetch, run
+from run import MAIN, SOURCES, STDC, build, fetch, run, ucsim_command
 from bench import coremark, dhrystone, embench, stdcbench
 
 
@@ -39,7 +39,8 @@ def simulate(sim, out, name, iterations):
     if len(set(stops)) != 3:
         raise ValueError('timing markers merged')
     commands = ''.join(f'break 0x{pc:x}\n' for pc in stops) + 'run\nrun\nrun\nstate\ndump xram 0xfff0 0xffff 16\nquit\n'
-    output = run([sim, '-t', '8052', '-X', '12M', 'check.ihx'], out, commands)
+    command = ucsim_command(sim, '-X', '12M')
+    output = run(command, out, commands)
     (out / 'check.sim').write_text(output, encoding='utf-8')
     pcs = re.findall(r'^Stop at 0x([0-9a-fA-F]+): .*Breakpoint', output, re.M)
     periods = re.findall(r'^Simulated (\d+) ticks', output, re.M)
@@ -55,7 +56,7 @@ def simulate(sim, out, name, iterations):
     if peak > 255 or 'Stack overflow' in output:
         raise ValueError('8052 stack overflow')
     if name == 'wikisort':
-        embench.check_sorts(sim, out, run)
+        embench.check_sorts(command, out, run)
     if name == 'stdcbench':
         score = int.from_bytes(data[1:], 'little')
         if ticks < 8 * 12000000 or score == 0:
