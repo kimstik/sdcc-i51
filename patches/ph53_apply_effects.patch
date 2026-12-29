@@ -1,0 +1,322 @@
+peephole: defer effects until a rule passes its restrictions
+
+A failed match must not consume a reference, reserve a label number
+or delete one instruction of a PUSH/POP pair. Let later predicates
+see the proposed counts without changing the label hash. Run the
+port's paired move check only after the last restriction, then apply
+the label edits if the pair was accepted.
+
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -50,8 +50,25 @@
+ 
+ static bool matchLine (char *, const char *, hTab **);
+ 
++// Conditions can bind operands, edit labels and request a paired move
++// deletion. Nothing outside the match may change until all guards pass.
++typedef struct labelEdit
++  {
++    labelHashEntry *entry;
++    int count;
++    bool created;
++    struct labelEdit *next;
++  } labelEdit;
++
++typedef struct
++  {
++    const peepRule *rule;
++    labelEdit *labels;
++    const char *deadReg;
++  } peepMatch;
++
+ #define FBYNAME(x) static bool x (hTab *vars, lineNode *currPl, lineNode *endPl, \
+-        lineNode *head, char *cmdLine)
++        lineNode *head, char *cmdLine, peepMatch *trial)
+ 
+ #if !OPT_DISABLE_PIC14
+ void peepRules2pCode(peepRule *);
+@@ -763,7 +780,13 @@
+   const char *reg = hTabItemWithKey (vars, 1);
+ 
+   if (port->peep.deadMove)
+-    return port->peep.deadMove (reg, currPl, head);
++    {
++      // The port may unlink the other half of a PUSH/POP pair.
++      if (!reg || trial->deadReg)
++        return false;
++      trial->deadReg = reg;
++      return true;
++    }
+ 
+   fprintf (stderr, "Function deadMove not initialized in port structure\n");
+   return false;
+@@ -796,6 +819,28 @@
+       entry = hTabNextItemWK (labelHash);
+     }
+   return entry;
++}
++
++// A later predicate sees the proposed count, including for a new label.
++static labelEdit *
++editLabel (peepMatch *trial, labelHashEntry *entry, bool created)
++{
++  labelEdit *edit = traceAlloc (&_G.values, Safe_alloc (sizeof (*edit)));
++  *edit = (labelEdit){entry, entry->refCount, created, trial->labels};
++  trial->labels = edit;
++  return edit;
++}
++
++static int *
++matchRefCount (peepMatch *trial, const char *name, lineNode *head, bool write)
++{
++  for (labelEdit *edit = trial->labels; edit; edit = edit->next)
++    if (!strcmp (name, edit->entry->name))
++      return &edit->count;
++  labelHashEntry *entry = getLabelRef (name, head);
++  if (!entry)
++    return NULL;
++  return write ? &editLabel (trial, entry, false)->count : &entry->refCount;
+ }
+ 
+ /* labelRefCount:
+@@ -817,17 +862,17 @@
+ 
+       if (label)
+         {
+-          labelHashEntry *entry = getLabelRef (label, head);
+-
+-          if (entry)
++          const int *count = matchRefCount (trial, label, head, false);
++
++          if (count)
+             {
+ #if 0
+               /* debug spew. */
+               fprintf (stderr, "labelRefCount: %s has refCount %d, want %d\n",
+-                       label, entry->refCount, expectedRefCount);
++                       label, *count, expectedRefCount);
+ #endif
+ 
+-              rc = (expectedRefCount == entry->refCount);
++              rc = (expectedRefCount == *count);
+             }
+           else
+             {
+@@ -851,79 +896,43 @@
+   return rc;
+ }
+ 
++static bool
++changeLabelRef (peepMatch *trial, const char *label, lineNode *head, int delta)
++{
++  int *count = matchRefCount (trial, label, head, true);
++  if (!count) // Not a local label.
++    return true;
++  long long next = (long long)*count + delta;
++  if (next < 0 || next > INT_MAX)
++    {
++      fprintf (stderr, "*** internal error: label %s has invalid refCount change in %s peephole.\n", label, __func__);
++      return false;
++    }
++  *count = (int)next;
++  return true;
++}
++
+ /* labelRefCountChange:
+  * takes two parameters: a variable (bound to a label name)
+  * and a signed int for changing the reference count.
+  *
+- * Please note, this function is not a conditional. It unconditionally
+- * changes the label. It should be passed as the 'last' function
+- * so it only is applied if all other conditions have been met.
+- *
+- * should always return true
++ * The count is visible to later predicates in this match only. Publish
++ * it after all restrictions and the target guard have succeeded.
+  */
+ FBYNAME (labelRefCountChange)
+ {
+   int varNumber, RefCountDelta;
+-  bool rc = false;
+-
+-  /* If we don't have the label hash table yet, build it. */
+-  if (!labelHash)
+-    {
+-      buildLabelRefCountHash (head);
+-    }
+ 
+   if (sscanf (cmdLine, "%*[ \t%]%d %i", &varNumber, &RefCountDelta) == 2)
+     {
+       char *label = hTabItemWithKey (vars, varNumber);
+-
+       if (label)
+-        {
+-          labelHashEntry *entry;
+-
+-          entry = hTabFirstItemWK (labelHash, hashSymbolName (label));
+-
+-          while (entry)
+-            {
+-              if (!strcmp (label, entry->name))
+-                {
+-                  break;
+-                }
+-              entry = hTabNextItemWK (labelHash);
+-            }
+-          if (entry)
+-            {
+-              if (0 <= entry->refCount + RefCountDelta)
+-                {
+-                  entry->refCount += RefCountDelta;
+-                  rc = true;
+-                }
+-              else
+-                {
+-                  fprintf (stderr, "*** internal error: label %s may not get"
+-                          " negative refCount in %s peephole.\n",
+-                           label, __func__);
+-                }
+-            }
+-            else
+-            {
+-              // Not a local label. We do not know how often it might be referenced.
+-              return true;
+-            }
+-        }
+-      else
+-        {
+-          fprintf (stderr, "*** internal error: var %d not bound"
+-                   " in peephole %s rule.\n",
+-                   varNumber, __func__);
+-        }
++        return changeLabelRef (trial, label, head, RefCountDelta);
++      fprintf (stderr, "*** internal error: var %d not bound in peephole %s rule.\n", varNumber, __func__);
+     }
+   else
+-    {
+-      fprintf (stderr,
+-               "*** internal error: labelRefCountChange peephole restriction"
+-               " malformed: %s\n", cmdLine);
+-    }
+-  return rc;
++    fprintf (stderr, "*** internal error: labelRefCountChange peephole restriction malformed: %s\n", cmdLine);
++  return false;
+ }
+ 
+ /* newLabel creates new dollar-label and returns it in the specified container.
+@@ -977,12 +986,17 @@
+       if (maxLabel < n)
+         maxLabel = n;
+     }
++  for (labelEdit *edit = trial->labels; edit; edit = edit->next)
++    if (edit->created && ++maxLabel == 0)
++      return false;
++  if (maxLabel == UINT_MAX || refCount > INT_MAX)
++    return false;
+   ++maxLabel;
+   entry = traceAlloc (&_G.labels, Safe_alloc (sizeof (*entry)));
+   int len = snprintf (entry->name, SDCC_NAME_MAX, "%05u$", maxLabel);
+   entry->name[len] = 0;
+   entry->refCount = refCount;
+-  hTabAddItem (&labelHash, hashSymbolName (entry->name), entry);
++  editLabel (trial, entry, true);
+ 
+   char *value = traceAlloc (&_G.values, Safe_strdup(entry->name));
+   hTabAddItem (&vars, varNumber, value);
+@@ -2915,7 +2929,7 @@
+ static const struct ftab
+ {
+   const char *fname;
+-  bool (*func) (hTab *, lineNode *, lineNode *, lineNode *, char *);
++  bool (*func) (hTab *, lineNode *, lineNode *, lineNode *, char *, peepMatch *);
+ }
+ ftab[] =                                            // sorted on the number of times used
+ {                                                   // in the peephole rules on 2010-06-12
+@@ -3027,8 +3041,7 @@
+ /* callFuncByName - calls a function as defined in the table       */
+ /*-----------------------------------------------------------------*/
+ static int
+-callFuncByName (char *fname,
+-                hTab *vars,
++callFuncByName (peepMatch *trial,
+                 lineNode *currPl, /* first source line matched */
+                 lineNode *endPl,  /* last source line matched */
+                 lineNode *head)
+@@ -3041,7 +3054,7 @@
+   /* Isolate the function name part (we are passed the full condition
+    * string including arguments)
+    */
+-  cmdTerm = cmdCopy = Safe_strdup(fname);
++  cmdTerm = cmdCopy = Safe_strdup (trial->rule->cond);
+ 
+   do
+     {
+@@ -3100,7 +3113,7 @@
+         {
+           if (strcmp (ftab[i].fname, funcName) == 0)
+             {
+-              rc = (*ftab[i].func) (vars, currPl, endPl, head, funcArgs);
++              rc = (*ftab[i].func) (trial->rule->vars, currPl, endPl, head, funcArgs, trial);
+               break;
+             }
+         }
+@@ -3578,37 +3591,30 @@
+         spl = spl->next;
+     }
+ 
+-  /* Bank-dependent direct/logical aliases must hold for the whole match. */
+-  if (!rpl && port->peep.bankGuard && !port->peep.bankGuard (pl, spl, head, pr->replace))
++  if (rpl)
+     return false;
+-
+-  /* if rules ended */
+-  if (!rpl)
+-    {
+-      /* if this rule has additional conditions */
+-      if (pr->cond)
+-        {
+-          /* constraints which uses variables as destination container
+-             requires to vars table to be defined */
+-          if (!pr->vars)
+-            pr->vars = newHashTable (128);
+-
+-          if (callFuncByName (pr->cond, pr->vars, pl, spl, head))
+-            {
+-              *mtail = spl;
+-              return true;
+-            }
+-          else
+-            return false;
+-        }
+-      else
+-        {
+-          *mtail = spl;
+-          return true;
+-        }
+-    }
+-  else
++  if (port->peep.bankGuard && !port->peep.bankGuard (pl, spl, head, pr->replace))
+     return false;
++
++  peepMatch trial = {pr, NULL, NULL};
++  if (pr->cond)
++    {
++      if (!pr->vars)
++        pr->vars = newHashTable (128);
++      if (!callFuncByName (&trial, pl, spl, head))
++        return false;
++    }
++
++  if (trial.deadReg && !port->peep.deadMove (trial.deadReg, pl, head))
++    return false;
++  for (labelEdit *edit = trial.labels; edit; edit = edit->next)
++    {
++      edit->entry->refCount = edit->count;
++      if (edit->created)
++        hTabAddItem (&labelHash, hashSymbolName (edit->entry->name), edit->entry);
++    }
++  *mtail = spl;
++  return true;
+ }
+ 
+ static void

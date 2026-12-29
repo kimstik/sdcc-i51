@@ -21,6 +21,27 @@ __endasm; }
 
 # Every case stores its observations in fixed physical DATA addresses.
 CASES = [
+    # A failed condition after deadMove must not leave an unmatched PUSH.
+    ('rule-pair-reject', 'ar6 = 6\nmov\tpsw,#0\nmov\tsp,#0x40\nnop\nmov\t0x30,sp', [0x40], {},
+     "replace {\n\tnop\n} by {\n\tpush\tar6\n\tpop\tar6\n}\nreplace {\n\tpush\tar%1\n} by {\n} if deadMove(%1), same(%1 '7')\n", r'push\s+ar6\s+pop\s+ar6'),
+    # A fresh label is visible to the next restriction. Only a counted jump may be folded here.
+    ('rule-label', 'ar7 = 7\nmov\tpsw,#0\ninc\t0x07\nmov\t0x30,0x07\nmov\t0x31,0x0f', [0x56, 0x66], {},
+     'replace {\n\tinc\t0x0%10\n} by {\n\tinc\tr%10\n\tsjmp\t%2\n%2:\n} if newLabel(%2 0), labelRefCountChange(%2 +1)\n'
+     'replace {\n\tsjmp\t%1\n%1:\n} by {\n\tnop\n} if labelRefCount(%1 1), labelRefCountChange(%1 -1)\n', r'inc\s+r7\s+nop\b'),
+    # A later restriction may still reject a match. Both the original
+    # reference and the next free label number must survive the refusal.
+    ('rule-ref-reject', 'sjmp\t00950$\n00950$:\nmov\t0x30,#1', [1], {},
+     'replace {\n\tsjmp\t%1\n%1:\n} by {\n%1:\n} if newLabel(%2), labelRefCountChange(%1 -1), labelRefCount(%1 3)\n'
+     'replace {\n\tsjmp\t%1\n%1:\n} by {\n\tnop\n%2:\n%1:\n} if labelRefCount(%1 1), newLabel(%2 0), labelRefCountChange(%1 -1)\n', r'nop\s+01000\$:\s+00950\$:'),
+    # Both fresh labels must be distinct, and each count must be visible to
+    # following conditions and to a later rule after the match commits.
+    ('rule-two-labels', 'inc\t0x30', [1], {0x30: 0},
+     'replace {\n\tinc\t0x30\n} by {\n\tsjmp\t%1\n%1:\n\tsjmp\t%2\n%2:\n\tmov\t0x30,#1\n} if newLabel(%1 0), newLabel(%2), notSame(%1 %2), labelRefCountChange(%1 1), labelRefCount(%1 1), labelRefCount(%2 1)\n'
+     'replace {\n\tsjmp\t%1\n%1:\n} by {\n\tnop\n} if labelRefCount(%1 1), labelRefCountChange(%1 -1)\n', r'nop\s+nop\s+mov\s+0x30,#1'),
+    # No matching POP. The failed pairing must not consume the jump reference.
+    ('rule-pair-missing', 'ar6 = 6\nmov\tpsw,#0\nmov\tsp,#0x40\ninc\tsp\nsjmp\t00950$\n00950$:\nmov\t0x30,sp', [0x41], {},
+     'replace {\n\tinc\tsp\n} by {\n\tpush\tar6\n}\nreplace {\n\tpush\tar%1\n\tsjmp\t%2\n%2:\n} by {\n%2:\n} if labelRefCountChange(%2 -1), deadMove(%1)\n'
+     'replace {\n\tsjmp\t%1\n%1:\n} by {\n\tnop\n%1:\n} if labelRefCount(%1 1), labelRefCountChange(%1 -1)\n', r'push\s+ar6\s+nop\s+00950\$:'),
     ('different-bank-direct', 'ar7 = 7\nmov\tpsw,#8\nmov\tr7,#5\nmov\tar7,#3\nmov\tr7,#3\nmov\t0x30,0x07\nmov\t0x31,0x0f', [3, 3]),
     ('same-bank-nonzero', 'ar7 = 15\nmov\tpsw,#8\nmov\tr7,#5\nmov\tar7,#3\nmov\tr7,#3\nmov\t0x30,0x0f', [3]),
     ('absolute-data-read', 'mov\tpsw,#0\nmov\tr7,#5\nmov\ta,_abs7\nmov\tr7,#7\nmov\t0x30,a\nmov\t0x31,0x07', [5, 7]),
@@ -207,12 +228,16 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     passed = 0
     total = 0
-    for name, asm, expected, *init in CASES:
-        init = {0x20: 0, 7: 0x55, 15: 0x66, **(init[0] if init else {})}
+    for name, asm, expected, *options in CASES:
+        init = {0x20: 0, 7: 0x55, 15: 0x66, **(options[0] if options else {})}
         if isinstance(expected, list):
             expected = {0x30 + i: v for i, v in enumerate(expected)}
         for mode, flags in [('nopeep', ['--no-peep']), ('peep', ['--peep-asm'])]:
             stem = output / f'{name}-{mode}'
+            if mode == 'peep' and len(options) > 1 and options[1]:
+                rule = stem.with_suffix('.def')
+                rule.write_text(options[1], encoding='ascii')
+                flags += ['--no-peep', '--peep-file', str(rule)]
             source = SOURCE % asm
             stem.with_suffix('.c').write_text(source)
             run([compiler, '-mmcs51', '--c1mode', *flags, '-o', str(stem.with_suffix('.asm'))], input=source)
@@ -220,6 +245,8 @@ def main():
             stem.with_suffix('.lk').write_text('\n'.join(['-i', '-m', '-a CSEG=0', '-a REG_BANK_0=0', stem.with_suffix('.rel').as_posix(), '-e', '']))
             run([linker, '-nf', str(stem.with_suffix('.lk'))])
             ok, observed = simulate(simulator, os.path.relpath(stem.with_suffix('.ihx')).replace('\\', '/'), init, 120, expected, stem)
+            if mode == 'peep' and len(options) > 2:
+                ok &= bool(re.search(options[2], stem.with_suffix('.asm').read_text()))
             total += 1
             passed += ok
             print(f'{"PASS" if ok else "FAIL"} {name}/{mode}: {observed} expected {fmt(expected)}')
