@@ -33,17 +33,13 @@ void main(void) {
 }
 '''
 
-# The NOP changes the emitted sequence without changing its semantics.
-# Neither the JUMPTABLE iCode nor the number of cases changes.
-RULE = '''replace {
-    movc a,@a+pc
-    mov dpl,a
-} by {
-    movc a,@a+pc
-    nop
-    mov dpl,a
-}
-'''
+# Each NOP preserves the live index. Only the last one changes the paired
+# dispatch itself, so only that rewrite needs the conservative fallback.
+INSERT = [
+    ('guard', 'add\ta,#0xff - 0x0b', 'jc\t%1', r'add\s+a,#0xff - 0x0b\s+nop\s+jc\b'),
+    ('load', 'jc\t%1', 'mov\ta,r%2', r'jc\s+\d+\$\s+nop\s+mov\s+a,r[0-7]'),
+    ('rewritten', 'movc\ta,@a+pc', 'mov\tdpl,a', r'movc\s+a,@a\+pc\s+nop\s+mov\s+dpl,a'),
+]
 
 
 def check_boundary(compiler, out):
@@ -82,22 +78,25 @@ def main():
     compiler = str(Path(sys.argv[1]).resolve())
     out = Path(sys.argv[2]).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    rule = out / 'insert.def'
-    rule.write_text(RULE, encoding='ascii')
     expected = [0, 0x81, 1, *range(3, 34, 3), 42, 0x85]
     failed = False
-    for name, flags in [('paired', []), ('rewritten', ['--peep-file', str(rule)])]:
+    for name, first, second, pattern in [('paired', '', '', r'^nop$'), *INSERT]:
+        flags = []
+        if first:
+            rule = out / f'{name}.def'
+            rule.write_text(f'replace {{\n    {first}\n    {second}\n}} by {{\n    {first}\n    nop\n    {second}\n}}\n', encoding='ascii')
+            flags = ['--peep-file', str(rule)]
         ram = sim.run(compiler, out, name, SOURCE, ['--opt-code-size', *flags])
         got = [ram[0x30 + i] for i in range(16)]
         asm = (out / f'{name}.asm').read_text(encoding='utf-8')
         body = asm.split('_foo:', 1)[1].split('_main:', 1)[0]
         code = '\n'.join(line.split(';')[0].strip() for line in body.splitlines())
-        changed = bool(re.search(r'movc\s+a,@a\+pc\s+nop\s+mov\s+dpl,a', code))
+        changed = bool(re.search(pattern, code, re.M))
         path = code.split('lcall\t_get', 1)[-1].split('movx\ta,@dptr', 1)
         reloads = re.findall(r'^mov\s+dp[lh],\s*r[0-7]$', path[0], re.M)
         ok = (got == expected and code.count('-3-.') == 2 and code.count('.db') == 24
               and 'lcall\t_get' in code and len(path) == 2 and changed == bool(flags)
-              and len(reloads) == (2 if flags else 0))
+              and len(reloads) == (2 if name == 'rewritten' else 0))
         print(f'{"PASS" if ok else "FAIL"} {name}: changed={changed}, reloads={reloads}, RAM={got}')
         failed |= not ok
     return not check_boundary(compiler, out) or failed
