@@ -59,14 +59,14 @@ def main():
     compiler = str(Path(sys.argv[1]).resolve())
     out = Path(sys.argv[2] if len(sys.argv) > 2 else "tb/tmp/keil")
     caller = (FIXTURES / "caller.c").read_text(encoding="ascii")
-    inc = bridge("inc16", 1)
-    # Reverse only argument two. The borrow case has identical bytes (0x0101).
-    swapped = (C51_ARGS[0], C51_ARGS[1][::-1])
+    leaves = (("inc16", 1), ("sub16", 2), ("subxor16", 3))
+    # Reverse one argument pair at a time. Only 0x0101 and 0x5a5a survive a byte swap.
     ok = True
-    for suffix, layout, expected in (("", C51_ARGS, [1] * 6), ("-swapped", swapped, [1, 1, 1, 0, 1, 0])):
-        source = inc + bridge("sub16", 2, layout) + caller
+    for swap, expected in ((0, [1] * 9), (2, [1] * 3 + [0, 1, 0] * 2), (3, [1] * 6 + [0, 0, 1])):
+        layout = [pair[::-1] if i == swap else pair for i, pair in enumerate(C51_ARGS, 1)]
+        source = "".join(bridge(leaf, count, layout) for leaf, count in leaves) + caller
         for mode, flags in (("default", ()), ("no-peep", ("--no-peep",))):
-            name = mode + suffix
+            name = f"{mode}-swapped{swap}" if swap else mode
             iram = run(compiler, out, name, source, flags)
             actual = [iram.get(0x30 + i) for i in range(len(expected))]
             print(f"{name}: {actual} (expected {expected})")
