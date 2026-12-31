@@ -1,0 +1,4695 @@
+mcs51: check the operands a peephole rule really uses
+
+A rule names registers by text, but the text can stand for another
+byte: arN and numeric addresses select a bank, a symbol can be an
+equate, and an SFR name can be redefined. Resolve the substituted
+operands of the match and of the replacement before accepting it.
+Take the role of each operand from the opcode table. Distinguish
+bytes known to be equal, bytes that may overlap and separate bytes,
+and keep volatile and SFR accesses as they are. Let the register
+tracker use the same description of the operands.
+
+--- SDCCgen.c
++++ SDCCgen.c
+@@ -285,9 +285,7 @@
+   int len;
+   if (!TARGET_IS_MCS51 || !isLabelDefinition (line, &name, &len, isPeepRule))
+     return NULL;
+-  char *code = (char *)name + len + 1;
+-  if (*code == ':')
+-    code++;
++  char *code = (char *)sdasAfterLabel (name, len);
+   const char *op = code + strspn (code, " \t");
+   return *op && *op != ';' ? code : NULL;
+ }
+@@ -314,6 +312,11 @@
+       attached = true;
+     }
+   emitcode (line, NULL);
++  // A comment can immediately follow the colon, with no separating blank.
++  const char *name;
++  int len;
++  if (TARGET_IS_MCS51 && isLabelDefinition (line, &name, &len, false))
++    genLine.lineCurr->isLabel = true;
+   if (attached)
+     genLine.lineCurr->isAttached = true;
+ }
+@@ -435,7 +438,7 @@
+           lineNode *first = head;
+           while (head->next && head->next->isAttached)
+             head = head->next;
+-          if (!head->isLabel && first->ic && first->ic->op == INLINEASM)
++          if (!head->isLabel && (first->ic ? first->ic->op == INLINEASM : first->isInline))
+             dbuf_append_char (oBuf, '\t');
+           for (; first != head; first = first->next)
+             dbuf_append_str (oBuf, first->line);
+--- SDCCgen.h
++++ SDCCgen.h
+@@ -48,6 +48,9 @@
+   unsigned int visited:1;
+   unsigned int mightBeVolatileAccess:1;
+   unsigned int isAttached:1;  // Same assembler line as the preceding label.
++  unsigned int directCallTarget:1; // C target preserved, not a recovered iCode.
++  unsigned int externalRule:1; // Derived from a user rule, even after reassociation.
++  unsigned labelScope;        // SDAS temporary symbols belong to the preceding ordinary label.
+   asmLineNodeBase *aln;
+ }
+ lineElem_t;
+@@ -67,6 +70,9 @@
+   unsigned int visited:1;
+   unsigned int mightBeVolatileAccess:1;
+   unsigned int isAttached:1;  // Same assembler line as the preceding label.
++  unsigned int directCallTarget:1; // C target preserved, not a recovered iCode.
++  unsigned int externalRule:1; // Derived from a user rule, even after reassociation.
++  unsigned labelScope;        // SDAS temporary symbols belong to the preceding ordinary label.
+   asmLineNodeBase *aln;
+ #endif
+   struct lineNode_s *prev;
+--- SDCCglobl.h
++++ SDCCglobl.h
+@@ -378,6 +378,7 @@
+ 
+ /* Visible from SDCCmain.c */
+ extern set *preArgvSet;
++extern set *asmOptionsSet;
+ extern set *relFilesSet;
+ extern set *libFilesSet;
+ extern set *libPathsSet;
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -37,6 +37,7 @@
+ 
+ hTab *labelHash = NULL;
+ unsigned long peepLineGeneration;
++bool peepStackChanged;
+ 
+ static struct
+ {
+@@ -65,6 +66,8 @@
+     const peepRule *rule;
+     labelEdit *labels;
+     const char *deadReg;
++    const lineNode *from;
++    bool unusedLocal, stackChanged;
+   } peepMatch;
+ 
+ #define FBYNAME(x) static bool x (hTab *vars, lineNode *currPl, lineNode *endPl, \
+@@ -346,8 +349,10 @@
+           for (; *op1start && isspace (*op1start); ++op1start);
+           // catch "sym1 .equ expr" "sym1 = expr" "sym1 =: expr" etc
+           // ".equ sym1 expr" got already handled
+-          if (ISINST(op1start, ".equ") || ISINST(op1start, ".gblequ") || ISINST(op1start, ".lclequ")
+-            || *op1start == '=')
++          // MCS51 distinguishes complete bindings from opcodes taking
++          // a symbol named .equ and assignments with a trailing instruction.
++          if (!TARGET_IS_MCS51 && (ISINST(op1start, ".equ") || ISINST(op1start, ".gblequ") || ISINST(op1start, ".lclequ")
++            || *op1start == '='))
+             {
+               // ignored
+               dist += 0;
+@@ -369,6 +374,55 @@
+   return dist;
+ }
+ 
++// SDAS resolves n$ in the symbol table of the last named label. Equates
++// do not open a scope. Use ordinals, not pointers to replaceable nodes.
++void
++sdasLabelScopes (lineNode *head)
++{
++  unsigned scope = 0;
++  for (lineNode *p = head; p; p = p->next)
++    {
++      const char *label;
++      int len;
++      if (!p->isDebug && !p->isComment && isLabelDefinition (p->line, &label, &len, false) && !sdasLocal (label, len))
++        scope++;
++      p->labelScope = scope;
++    }
++}
++
++bool
++sdasLabelMatches (const lineNode *p, const lineNode *from, const char *name, size_t n)
++{
++  const char *label;
++  int len;
++  if (!p->isLabel || !isLabelDefinition (p->line, &label, &len, false))
++    return false;
++  size_t m = len;
++  if (sdasLocal (name, n))
++    {
++      if (p->labelScope != from->labelScope)
++        return false;
++      name = sdasLabelKey (name, &n);
++      label = sdasLabelKey (label, &m);
++    }
++  return n == m && !memcmp (name, label, n);
++}
++
++lineNode *
++sdasFindLabel (lineNode *head, const lineNode *from, const char *name)
++{
++  lineNode *found = NULL;
++  size_t n = strlen (name);
++  for (lineNode *p = head; p; p = p->next)
++    if (sdasLabelMatches (p, from, name, n))
++      {
++        if (found)
++          return NULL;
++        found = p;
++      }
++  return found;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* pcDistance - finds a label backward or forward                  */
+ /*-----------------------------------------------------------------*/
+@@ -388,7 +442,7 @@
+       if (!pl)
+         break;
+ 
+-      if (strncmp (pl->line, buff, strlen (buff)) == 0)
++      if (TARGET_IS_MCS51 ? sdasLabelMatches (pl, cpos, lbl, strlen (lbl)) : !strncmp (pl->line, buff, strlen (buff)))
+         return dist;
+       if (back)
+         pl = pl->prev;
+@@ -581,7 +635,7 @@
+     {
+       if (pl->line && !pl->isDebug && !pl->isComment && pl->isLabel)
+         {
+-          if (strncmp(pl->line, label, len) == 0 && (!TARGET_IS_MCS51 || pl->line[len] == ':'))
++          if (TARGET_IS_MCS51 ? sdasLabelMatches (pl, currPl, label, len) : !strncmp (pl->line, label, len))
+             break; /* Found Label */
+           if (strlen(pl->line) != 7       || !ISCHARDIGIT(*(pl->line))   ||
+               !ISCHARDIGIT(*(pl->line+1)) || !ISCHARDIGIT(*(pl->line+2)) ||
+@@ -638,6 +692,13 @@
+   label = hTabItemWithKey (vars, 5);
+   if (!label)
+     return false;
++  if (port->peep.forwardJump)
++    {
++      p = (char *)port->peep.forwardJump (head, currPl, label);
++      if (!p) return false;
++      bindVar (6, &p, &vars);
++      return true;
++    }
+   len = strlen(label);
+ 
+   for (pl = currPl; pl; pl = pl->prev)
+@@ -683,6 +744,10 @@
+ 
+   if (!pl || !found)
+     return false; /* did not find the label */
++  // A compound assembler line is one match unit. Its jump counts for
++  // reachability and size but cannot be copied out of its label scope.
++  if (pl->isAttached || (pl->next && pl->next->isAttached))
++    return false;
+   pl = pl->next;
+   while (pl && (pl->isDebug || pl->isComment))
+     pl = pl->next;
+@@ -806,7 +871,7 @@
+ 
+   if (port->peep.deadMove)
+     {
+-      // The port may unlink the other half of a PUSH/POP pair.
++      // Pairing is checked only after all other restrictions succeed.
+       if (!reg || trial->deadReg)
+         return false;
+       trial->deadReg = reg;
+@@ -825,6 +890,21 @@
+ labelHashEntry *
+ getLabelRef (const char *label, lineNode *head)
+ {
++  return getLabelRefAt (label, head, NULL);
++}
++
++labelHashEntry *
++getLabelRefAt (const char *label, lineNode *head, const lineNode *from)
++{
++  size_t n = strlen (label);
++  unsigned scope = 0;
++  if (TARGET_IS_MCS51 && sdasLocal (label, n))
++    {
++      if (!from)
++        return NULL;
++      scope = from->labelScope;
++      label = sdasLabelKey (label, &n);
++    }
+   labelHashEntry *entry;
+ 
+   /* If we don't have the label hash table yet, build it. */
+@@ -837,7 +917,7 @@
+ 
+   while (entry)
+     {
+-      if (!strcmp (label, entry->name))
++      if (entry->scope == scope && !strcmp (label, entry->name))
+         {
+           break;
+         }
+@@ -859,10 +939,17 @@
+ static int *
+ matchRefCount (peepMatch *trial, const char *name, lineNode *head, bool write)
+ {
++  size_t len = strlen (name);
++  unsigned scope = 0;
++  if (TARGET_IS_MCS51 && sdasLocal (name, len))
++    {
++      scope = trial->from->labelScope;
++      name = sdasLabelKey (name, &len);
++    }
+   for (labelEdit *edit = trial->labels; edit; edit = edit->next)
+-    if (!strcmp (name, edit->entry->name))
++    if (scope == edit->entry->scope && !strcmp (name, edit->entry->name))
+       return &edit->count;
+-  labelHashEntry *entry = getLabelRef (name, head);
++  labelHashEntry *entry = getLabelRefAt (name, head, trial->from);
+   if (!entry)
+     return NULL;
+   return write ? &editLabel (trial, entry, false)->count : &entry->refCount;
+@@ -898,6 +985,12 @@
+ #endif
+ 
+               rc = (expectedRefCount == *count);
++              if (rc && !*count && TARGET_IS_MCS51 && trial->rule->builtin && currPl == endPl && currPl->isLabel &&
++                  !currPl->isAttached && currPl->ic && currPl->ic->op != INLINEASM)
++                {
++                  size_t n = strlen (label);
++                  trial->unusedLocal = sdasLocal (label, n) && !strncmp (currPl->line, label, n) && !strcmp (currPl->line + n, ":");
++                }
+             }
+           else
+             {
+@@ -983,7 +1076,7 @@
+       return false;
+ 
+   // Build the count while the explicit reference is still visible.
+-  return !slots && p && p->ic == currPl->ic && getLabelRef (label, head);
++  return !slots && p && p->ic == currPl->ic && getLabelRefAt (label, head, currPl);
+ }
+ 
+ /* newLabel creates new dollar-label and returns it in the specified container.
+@@ -1047,9 +1140,16 @@
+   int len = snprintf (entry->name, SDCC_NAME_MAX, "%05u$", maxLabel);
+   entry->name[len] = 0;
+   entry->refCount = refCount;
++  entry->scope = TARGET_IS_MCS51 ? currPl->labelScope : 0;
++  char *value = traceAlloc (&_G.values, Safe_strdup (entry->name));
++  if (TARGET_IS_MCS51)
++    {
++      size_t n = len;
++      const char *key = sdasLabelKey (value, &n);
++      memcpy (entry->name, key, n + 1);
++    }
+   editLabel (trial, entry, true);
+ 
+-  char *value = traceAlloc (&_G.values, Safe_strdup(entry->name));
+   hTabAddItem (&vars, varNumber, value);
+ 
+   return true;
+@@ -1148,7 +1248,7 @@
+ ** not found, or var was a indirect/pointer addressing mode.
+ */
+ static bool
+-notVolatileVariable(const char *var, lineNode *currPl, lineNode *endPl)
++notVolatileVariable (const char *var, lineNode *currPl, lineNode *endPl, lineNode *head)
+ {
+   char symname[SDCC_NAME_MAX + 1];
+   char *p = symname;
+@@ -1157,6 +1257,8 @@
+   operand *op;
+   iCode *last_ic;
+ 
++  if (port->peep.observable && port->peep.observable (head, currPl, endPl, var))
++    return false;
+   const bool rangeNotVolatile = notVolatileRange (currPl, endPl);
+   const symbol *direct_sym = directOperandSymbol (var);
+ 
+@@ -1355,7 +1457,7 @@
+ 
+       if (var)
+         {
+-          if (!notVolatileVariable (var, currPl, endPl))
++          if (!notVolatileVariable (var, currPl, endPl, head))
+             return false;
+         }
+       else
+@@ -1600,7 +1702,7 @@
+   const char *what, *label;
+   bool ret;
+ 
+-  if (!port->peep.notUsedFrom)
++  if (TARGET_IS_MCS51 ? !port->peep.notUsed : !port->peep.notUsedFrom)
+     {
+       fprintf (stderr, "Function notUsedFrom not initialized in port structure\n");
+       return false;
+@@ -1629,8 +1731,9 @@
+   label = setFirstItem (operands);
+   what = setNextItem (operands);
+ 
++  lineNode *target = TARGET_IS_MCS51 ? sdasFindLabel (head, currPl, label) : NULL;
+   for (ret = true; ret && what; what = setNextItem (operands))
+-      ret = port->peep.notUsedFrom (what, label, head);
++    ret = TARGET_IS_MCS51 ? target && port->peep.notUsed (what, target, head) : port->peep.notUsedFrom (what, label, head);
+ 
+   deleteSet(&operands);
+ 
+@@ -1927,6 +2030,32 @@
+   return ret;
+ }
+ 
++static peepOverlap
++operandOverlap (lineNode *head, lineNode *first, const char *op1, const char *op2, unsigned width1, unsigned width2)
++{
++  if (port->peep.overlap)
++    {
++      peepOverlap relation = port->peep.overlap (head, first, op1, op2, width1, width2);
++      if (relation == PEEP_DISTINCT)
++        return PEEP_SEPARATE;
++      if (relation != PEEP_SEPARATE)
++        return relation;
++    }
++  op1 = operandBaseName (op1);
++  if ((strchr (op1, '(') || strchr (op1, '[')) && (strchr (op2, '(') || strchr (op2, '[')))
++    return PEEP_RELATED;
++  op2 = operandBaseName (op2);
++  if (!strcmp (op1, op2))
++    return PEEP_RELATED;
++  if (TARGET_IS_MCS51 || TARGET_IS_DS390 || TARGET_IS_DS400)
++    if ((!strcmp (op1, "dptr") && (!strcmp (op2, "dpl") || !strcmp (op2, "dph"))) ||
++        (!strcmp (op2, "dptr") && (!strcmp (op1, "dpl") || !strcmp (op1, "dph"))) ||
++        (!strcmp (op1, "ab") && (!strcmp (op2, "a") || !strcmp (op2, "b"))) ||
++        (!strcmp (op2, "ab") && (!strcmp (op1, "a") || !strcmp (op1, "b"))))
++      return PEEP_RELATED;
++  return PEEP_SEPARATE;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* operandsNotRelated - returns true if the condition's operands   */
+ /* are not related (taking into account register name aliases).    */
+@@ -1947,45 +2076,103 @@
+       return false;
+     }
+ 
+-  bool ret = true;
+   while ((op1 = setFirstItem (operands)))
+     {
+       deleteSetItem (&operands, (void*)op1);
+-      op1 = operandBaseName (op1);
+-
+       for (op2 = setFirstItem (operands); op2; op2 = setNextItem (operands))
+-        {
+-          if ((strchr(op1, '(') || strchr(op1, '[')) && (strchr(op2, '(') || strchr(op2, '['))) // Might be the same or overlapping memory locations; err on the safe side.
+-            {
+-              ret = false;
+-              goto done;
+-            }
+-
+-          op2 = operandBaseName (op2);
+-          if (strcmp (op1, op2) == 0)
+-            {
+-              ret = false;
+-              goto done;
+-            }
+-
+-          if (TARGET_IS_MCS51 || TARGET_IS_DS390 || TARGET_IS_DS400)
+-            {
+-              /* handle overlapping 'dptr' vs. { 'dpl', 'dph' }  */
+-              if (!strcmp (op1, "dptr") && (!strcmp (op2, "dpl") || !strcmp (op2, "dph")) ||
+-                !strcmp (op2, "dptr") && (!strcmp (op1, "dpl") || !strcmp (op1, "dph")) || 
+-                !strcmp (op1, "ab") && (!strcmp (op2, "a") || !strcmp (op2, "b")) ||
+-                !strcmp (op2, "ab") && (!strcmp (op1, "a") || !strcmp (op1, "b")))
+-                  {
+-                    ret = false;
+-                    goto done;
+-                  }
+-            }
+-        }
+-    }
+-
+-done:
+-  deleteSet (&operands);
+-  return ret;
++        if (operandOverlap (head, currPl, op1, op2, 8, 8) != PEEP_SEPARATE)
++          {
++            deleteSet (&operands);
++            return false;
++          }
++    }
++  return true;
++}
++
++static lineNode *
++nextCopyLine (lineNode *line)
++{
++  do
++    line = line->next;
++  while (line && (line->isComment || line->isDebug));
++  return line;
++}
++
++// The pattern overwrites the first destination, optionally forwarding
++// its value through a middle copy. The reload must not see a different
++// byte after the first store is removed. BankGuard checks Rn/arN pairs.
++FBYNAME (overwrittenCopy)
++{
++  peepCopy first, last, middle;
++  if (cmdLine || currPl == endPl || !port->peep.getCopy || !port->peep.getCopy (head, currPl, &first) ||
++      !port->peep.getCopy (head, endPl, &last) || first.width != 8 || last.width != 8 || !first.dstStable)
++    return false;
++  lineNode *p = nextCopyLine (currPl);
++  if (p != endPl && (!p || nextCopyLine (p) != endPl || !port->peep.getCopy (head, p, &middle) ||
++                     middle.width != 8 || strcmp (middle.src, first.dst)))
++    return false;
++  return operandOverlap (head, currPl, first.dst, last.src, 8, 8) == PEEP_SEPARATE ||
++         operandOverlap (head, currPl, first.dst, first.src, 8, 8) == PEEP_SAME_REG ||
++         (p != endPl && operandOverlap (head, currPl, first.dst, middle.dst, 8, 8) == PEEP_SAME_REG);
++}
++
++// The next copy reuses one operand of the first. Only its address
++// needs to survive the store, not the address of the other operand.
++FBYNAME (stableCopy)
++{
++  const char *reuse = getPatternVar (vars, &cmdLine);
++  peepCopy first, second;
++  if (!reuse || !port->peep.getCopy || !port->peep.getCopy (head, currPl, &first) || !port->peep.getCopy (head, endPl, &second) ||
++      first.width != 8 || second.width != 8)
++    return false;
++  return (!strcmp (reuse, first.dst) && first.dstStable) || (!strcmp (reuse, first.src) && first.srcStable);
++}
++
++// A rule keeping a prefix of copies may drop trailing restores if each
++// one is already a no-op at the end of that prefix. No restore is needed
++// to prove another, even when multiple saves share the same source.
++FBYNAME (redundantCopies)
++{
++  if (!port->peep.getCopy || cmdLine)
++    return false;
++  lineNode *suffix = currPl;
++  const lineNode *match = trial->rule->match;
++  for (const lineNode *p = trial->rule->replace; p; p = p->next)
++    if (!p->isComment)
++      {
++        if (!match || strcmp (match->line, p->line))
++          return false;
++        match = match->next;
++        suffix = nextCopyLine (suffix);
++      }
++  if (!match || suffix == currPl)
++    return false;
++  for (lineNode *p = suffix; p != endPl->next; p = p->next)
++    if (!p->isComment && !p->isDebug)
++      {
++        peepCopy restore;
++        if (!port->peep.getCopy (head, p, &restore) ||
++            !notVolatileVariable (restore.dst, currPl, endPl, head) || !notVolatileVariable (restore.src, currPl, endPl, head))
++          return false;
++        for (lineNode *q = suffix->prev; ; q = q->prev)
++          {
++            if (q->isComment || q->isDebug)
++              continue;
++            peepCopy save;
++            if (!port->peep.getCopy (head, q, &save))
++              return false;
++            if (save.width == restore.width && !strcmp (save.dst, restore.src) && !strcmp (save.src, restore.dst))
++              {
++                if (!save.srcStable || !save.dstStable)
++                  return false;
++                break;
++              }
++            if (q == currPl || operandOverlap (head, q, save.dst, restore.dst, save.width, restore.width) != PEEP_SEPARATE ||
++                operandOverlap (head, q, save.dst, restore.src, save.width, restore.width) != PEEP_SEPARATE)
++              return false;
++          }
++      }
++  return true;
+ }
+ 
+ /*-----------------------------------------------------------------*/
+@@ -2749,6 +2936,16 @@
+   return (currPl->ic && currPl->ic->op != JUMPTABLE);
+ }
+ 
++// Account for other branches before growing one instruction in place.
++FBYNAME (canGrow)
++{
++  char *end;
++  if (currPl != endPl || !port->peep.canGrow || !cmdLine)
++    return false;
++  long bytes = strtol (cmdLine, &end, 10);
++  return bytes > 0 && bytes <= INT_MAX && !*end && port->peep.canGrow (head, currPl, (unsigned)bytes);
++}
++
+ // SDAS starts in decimal radix. A leading zero alone is not an octal prefix.
+ long
+ asmNumber (const char *p, char **end)
+@@ -3004,6 +3201,15 @@
+   },
+   {
+     "notSame", notSame                              // 28
++  },
++  {
++    "overwrittenCopy", overwrittenCopy
++  },
++  {
++    "stableCopy", stableCopy
++  },
++  {
++    "redundantCopies", redundantCopies
+   },
+   {
+     "operandsNotRelated", operandsNotRelated        // 28
+@@ -3087,6 +3293,9 @@
+     "notInJumpTable", notInJumpTable
+   },
+   {
++    "canGrow", canGrow
++  },
++  {
+     "operandOffset", operandOffset
+   },
+ };
+@@ -3315,7 +3524,7 @@
+ /* readRules - reads the rules from a string buffer                */
+ /*-----------------------------------------------------------------*/
+ static void
+-readRules (const char *bp)
++readRules (const char *bp, bool builtin)
+ {
+   char restart = 0, barrier = 0, tail = 0, retrack = 0;
+   char lines[MAX_PATTERN_LEN];
+@@ -3443,7 +3652,7 @@
+         }
+       *lp = '\0';
+ 
+-      newPeepRule (match, replace, lines, restart, barrier, tail, retrack);
++      newPeepRule (match, replace, lines, restart, barrier, tail, retrack)->builtin = builtin;
+     }
+   else
+     {
+@@ -3471,7 +3680,7 @@
+           fprintf (stderr, "%s\nexpected '} if ...'\n", strbuff);
+           return;
+         }
+-      newPeepRule (match, replace, NULL, restart, barrier, tail, retrack);
++      newPeepRule (match, replace, NULL, restart, barrier, tail, retrack)->builtin = builtin;
+     }
+   goto top;
+ 
+@@ -3492,6 +3701,92 @@
+     }
+ 
+   return i;
++}
++
++static bool
++expandLine (struct dbuf_s *lb, const char *line, hTab *vars)
++{
++  bool bound = true;
++  dbuf_set_length (lb, 0);
++  while (*line)
++    if (*line == '%' && ISCHARDIGIT (line[1]))
++      {
++        line++;
++        const char *value = hTabItemWithKey (vars, keyForVar (line));
++        if (!value)
++          {
++            fprintf (stderr, "used unbound variable in replacement\n");
++            bound = false;
++            continue;
++          }
++        dbuf_append_str (lb, value);
++        while (ISCHARDIGIT (*line))
++          line++;
++      }
++    else
++      dbuf_append_char (lb, *line++);
++  return bound;
++}
++
++// A named definition owns the following temporary labels. Neither
++// inserting an anchor nor dropping one is a local reference-count edit.
++static bool
++sdasAnchor (const char *text)
++{
++  const char *name;
++  int len;
++  return isLabelDefinition (text, &name, &len, false) && !sdasLocal (name, len);
++}
++
++// Build the list once. The guard sees exactly the text and scopes that
++// will be spliced in, including forward definitions in this replacement.
++static bool
++prepareReplacement (peepMatch *trial, lineNode *first, lineNode *last, lineNode *head, lineNode **output)
++{
++  const peepRule *pr = trial->rule;
++  bool leading = TARGET_IS_MCS51 && sdasAnchor (first->line);
++  bool trailing = TARGET_IS_MCS51 && last != first && sdasAnchor (last->line);
++  bool atStart = true, atEnd = false, ok = true;
++  lineNode *tail = NULL;
++  struct dbuf_s lb;
++  dbuf_init (&lb, MAX_PATTERN_LEN);
++  *output = NULL;
++  for (const lineNode *p = pr->replace; p && ok; p = p->next)
++    {
++      bool bound = expandLine (&lb, p->line, pr->vars);
++      lineNode *line = newLineNode (dbuf_c_str (&lb));
++      if (tail)
++        connectLine (tail, line);
++      else
++        *output = line;
++      tail = line;
++      line->isComment = p->isComment;
++      line->isLabel = p->isLabel;
++      line->isAttached = p->isAttached;
++      line->labelScope = first->labelScope;
++      if (p->isComment || !port->peep.bankGuard)
++        continue;
++      if (!bound || atEnd || attachedCode (line->line, false))
++        ok = false;
++      else if (TARGET_IS_MCS51 && sdasAnchor (line->line))
++        {
++          if (atStart && leading && !strcmp (first->line, line->line))
++            leading = false;
++          else if (trailing && !strcmp (last->line, line->line))
++            {
++              line->labelScope = last->labelScope;
++              trailing = false;
++              atEnd = true;
++            }
++          else
++            ok = false;
++        }
++      atStart = false;
++    }
++  dbuf_destroy (&lb);
++  bool eraseLocal = trial->unusedLocal && atStart && !trial->labels && !trial->deadReg;
++  return !port->peep.bankGuard || (ok && !leading && !trailing &&
++    port->peep.bankGuard (first, last, head, *output, eraseLocal, pr->builtin, &trial->stackChanged));
+ }
+ 
+ /*-----------------------------------------------------------------*/
+@@ -3548,6 +3843,7 @@
+     s++;
+   while (ISCHARSPACE (*d))
+     d++;
++  const char *line = s;
+ 
+   while (*s && *d)
+     {
+@@ -3562,6 +3858,7 @@
+       /* if the destination is a var */
+       if (*d == '%' && ISCHARDIGIT (*(d + 1)) && vars)
+         {
++          const char *start = s;
+           const char *v = hTabItemWithKey (*vars, keyForVar (d + 1));
+           /* if the variable is already bound
+              then it MUST match with dest */
+@@ -3575,6 +3872,9 @@
+             /* variable not bound we need to bind it */
+             bindVar (keyForVar (d + 1), &s, vars);
+ 
++          if (port->peep.matchVar && !port->peep.matchVar (line, start, s))
++            return false;
++
+           /* in either case go past the variable */
+           d++;
+           while (ISCHARDIGIT (*d))
+@@ -3613,6 +3913,39 @@
+   return true;
+ }
+ 
++// A mate inside the matched span belongs to replaceRule. In particular,
++// never detach the saved tail while the match still refers to it.
++static bool
++applyDeadMove (const char *reg, lineNode *first, lineNode *last, lineNode *head)
++{
++  lineNode *mate = port->peep.deadMove (reg, first, head);
++  if (!mate)
++    return false;
++  for (lineNode *p = first; p != last->next; p = p->next)
++    if (p == mate)
++      return true;
++  if (!mate->prev)
++    return false;
++  peepLineGeneration++;
++  if (options.noPeepComments)
++    {
++      mate->prev->next = mate->next;
++      if (mate->next)
++        mate->next->prev = mate->prev;
++      if (genLine.lineCurr == mate)
++        genLine.lineCurr = mate->prev;
++    }
++  else
++    {
++      struct dbuf_s text;
++      dbuf_init (&text, 64);
++      dbuf_printf (&text, ";\tPeephole\t%.*s %s removed", (int)strcspn (mate->line, " \t"), mate->line, lineArg (mate, 0));
++      mate->line = dbuf_detach_c_str (&text);
++      mate->isComment = true;
++    }
++  return true;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* matchRule - matches a all the rule lines                        */
+ /*-----------------------------------------------------------------*/
+@@ -3620,7 +3953,7 @@
+ matchRule (lineNode * pl,
+            lineNode ** mtail,
+            peepRule * pr,
+-           lineNode * head)
++           lineNode * head, lineNode **output)
+ {
+   lineNode *spl;                /* source pl */
+   lineNode *rpl;                /* rule peep line */
+@@ -3646,6 +3979,11 @@
+           continue;
+         }
+ 
++      // All restrictions use the first line's scope. The only other
++      // scope allowed in a match is an unchanged trailing anchor.
++      if (TARGET_IS_MCS51 && spl->labelScope != pl->labelScope && rpl->next)
++        return false;
++
+       // Match entire assembler lines, never just a label or just its code.
+       if (spl->isAttached != rpl->isAttached || (!rpl->next && spl->next && spl->next->isAttached) ||
+           !matchLine (spl->line, rpl->line, &pr->vars))
+@@ -3658,10 +3996,8 @@
+ 
+   if (rpl)
+     return false;
+-  if (port->peep.bankGuard && !port->peep.bankGuard (pl, spl, head, pr->replace))
+-    return false;
+-
+-  peepMatch trial = {pr, NULL, NULL};
++
++  peepMatch trial = {pr, NULL, NULL, pl, false, false};
+   if (pr->cond)
+     {
+       if (!pr->vars)
+@@ -3670,8 +4006,18 @@
+         return false;
+     }
+ 
+-  if (trial.deadReg && !port->peep.deadMove (trial.deadReg, pl, head))
+-    return false;
++  if (!prepareReplacement (&trial, pl, spl, head, output) ||
++      (trial.deadReg && !applyDeadMove (trial.deadReg, pl, spl, head)))
++    {
++      while (*output)
++        {
++          lineNode *line = *output;
++          *output = line->next;
++          freeLineNode (line);
++        }
++      return false;
++    }
++  peepStackChanged |= trial.stackChanged;
+   for (labelEdit *edit = trial.labels; edit; edit = edit->next)
+     {
+       edit->entry->refCount = edit->count;
+@@ -3877,22 +4223,21 @@
+ /* replaceRule - does replacement of a matching pattern            */
+ /*-----------------------------------------------------------------*/
+ static void
+-replaceRule (lineNode **shead, lineNode *stail, const peepRule *pr)
++replaceRule (lineNode **shead, lineNode *stail, const peepRule *pr, lineNode *lhead)
+ {
+   peepLineGeneration++;
+   lineNode *cl = NULL;
+-  lineNode *pl = NULL, *lhead = NULL;
+-  /* a long function name and long variable name make long lines
+-     e.g. "mov dptr,((fie_var>>8)<<8)+fie_var" */
+-  struct dbuf_s lb;
++  lineNode *pl = NULL;
+   lineNode *comment = NULL;
+   lineNode *ohead = *shead;
+ 
+   bool mightBeVolatileAccess = false;
+   bool tableSlot = false;
++  bool externalRule = !pr->builtin;
+   for (const lineNode *line = *shead; line != stail->next; line = line->next)
+     {
+       mightBeVolatileAccess |= line->mightBeVolatileAccess;
++      externalRule |= line->externalRule;
+       if (TARGET_IS_MCS51 && isTableJump (line))
+         tableSlot = true;
+     }
+@@ -3910,50 +4255,12 @@
+     }
+   cl = NULL;
+ 
+-  /* for all the lines in the replacement pattern do */
+-  dbuf_init (&lb, MAX_PATTERN_LEN);
+-  for (pl = pr->replace; pl; pl = pl->next)
+-    {
+-      char *v;
+-      char *l;
+-      dbuf_set_length (&lb, 0);
+-
+-      l = pl->line;
+-
+-      while (*l)
+-        {
+-          /* if the line contains a variable */
+-          if (*l == '%' && ISCHARDIGIT (*(l + 1)))
+-            {
+-              v = hTabItemWithKey (pr->vars, keyForVar (l + 1));
+-              if (!v)
+-                {
+-                  fprintf (stderr, "used unbound variable in replacement\n");
+-                  l++;
+-                  continue;
+-                }
+-              dbuf_append_str (&lb, v);
+-              l++;
+-              while (ISCHARDIGIT (*l))
+-                {
+-                  l++;
+-                }
+-              continue;
+-            }
+-          dbuf_append_char (&lb, *l++);
+-        }
+-
+-      if (cl)
+-        cl = connectLine (cl, newLineNode (dbuf_c_str (&lb)));
+-      else
+-        lhead = cl = newLineNode (dbuf_c_str (&lb));
+-      cl->isComment = pl->isComment;
+-      cl->isLabel   = pl->isLabel;
+-      cl->isAttached = pl->isAttached;
+-      cl->mightBeVolatileAccess = mightBeVolatileAccess && !cl->isComment;
+-    }
+-
+-  dbuf_destroy (&lb);
++  for (pl = lhead; pl; pl = pl->next)
++    {
++      pl->mightBeVolatileAccess = mightBeVolatileAccess && !pl->isComment;
++      pl->externalRule = externalRule && !pl->isComment;
++      cl = pl;
++    }
+ 
+   /* add the comments if any to the head of list */
+   if (comment)
+@@ -3975,6 +4282,18 @@
+     {
+       /* determine which iCodes the replacement lines relate to */
+       reassociate_ic(*shead,stail,lhead,cl);
++
++      // A tail jump can keep the direct callee even when CALL and RET
++      // have different iCodes. Never give it CALL's liveness facts.
++      if (TARGET_IS_MCS51 && pr->builtin && ohead->directCallTarget && lineIsInst (ohead, "lcall") &&
++          stail->ic && stail->ic->op == ENDFUNCTION && !strcmp (stail->line, "ret"))
++        {
++          lineNode *jump = lhead;
++          while (jump && (jump->isComment || jump->isDebug)) jump = jump->next;
++          const char *target = lineArg (ohead, 0);
++          if (target && jump && lineIsInst (jump, "ljmp") && lineArg (jump, 0) && !strcmp (lineArg (jump, 0), target))
++            jump->directCallTarget = true;
++        }
+ 
+       // Only jumps still known to be slots have their own width guards.
+       // Protect new labels, sequences substituted for slots and lines
+@@ -4037,7 +4356,8 @@
+ 
+   /* This line is a label if it consists of:
+    * [optional whitespace] followed by identifier chars
+-   * (alnum | $ | _ ) followed by a colon.
++   * (alnum | $ | _ ) followed by a colon. For MCS51 also accept
++   * SDAS letters and spaces before the colon of a named label.
+    */
+ 
+   while (*cp && ISCHARSPACE (*cp))
+@@ -4053,12 +4373,16 @@
+   *start = cp;
+ 
+   while (ISCHARALNUM (*cp) || (*cp == '$') || (*cp == '_') ||
++         (TARGET_IS_MCS51 && (*cp == '.' || (unsigned char)*cp >= 128)) ||
+          (isPeepRule && (*cp == '%')))
+     {
+       cp++;
+     }
+ 
+-  if ((cp == *start) || (*cp != ':'))
++  const char *colon = cp;
++  if (TARGET_IS_MCS51 && !ISCHARDIGIT (**start))
++    colon += strspn (colon, " \t");
++  if ((cp == *start) || (*colon != ':'))
+     {
+       return false;
+     }
+@@ -4151,12 +4475,19 @@
+ 
+           entry = traceAlloc (&_G.labels, Safe_alloc(sizeof (labelHashEntry)));
+ 
++          if (TARGET_IS_MCS51 && sdasLocal (label, labelLen))
++            {
++              size_t n = labelLen;
++              label = sdasLabelKey (label, &n);
++              labelLen = n;
++              entry->scope = line->labelScope;
++            }
+           memcpy (entry->name, label, labelLen);
+           entry->name[labelLen] = 0;
+           entry->refCount = -1;
+ 
+           for (e = hTabFirstItemWK (labelHash, hashSymbolName (entry->name)); e; e = hTabNextItemWK (labelHash))
+-            if (!strcmp (entry->name, e->name))
++            if (entry->scope == e->scope && !strcmp (entry->name, e->name))
+               goto c;
+ 
+           /* Assume function entry points are referenced somewhere,   */
+@@ -4177,6 +4508,34 @@
+     {
+       if (line->isComment)
+         continue;
++
++      // Scan temporary symbols once per line, independently of the
++      // spelling used at their definitions. The definition cancels -1.
++      if (TARGET_IS_MCS51)
++        for (const char *p = line->line, *stop = lineCodeEnd (p); p < stop; )
++          {
++            if (ISCHARDIGIT (*p))
++              {
++                const char *end = p + strspn (p, "0123456789");
++                if (*end == '$' && (p == line->line || (!ISCHARALNUM (p[-1]) && !strchr ("_.$", p[-1]))))
++                  {
++                    size_t n = end + 1 - p;
++                    const char *key = sdasLabelKey (p, &n);
++                    if (n <= SDCC_NAME_MAX)
++                      {
++                        char name[SDCC_NAME_MAX + 1];
++                        memcpy (name, key, n);
++                        name[n] = 0;
++                        labelHashEntry *e = getLabelRefAt (name, head, line);
++                        if (e)
++                          e->refCount++;
++                      }
++                  }
++                p = end;
++              }
++            else
++              p++;
++          }
+ 
+       /* Padauk skip instructions */
+       if (TARGET_PDK_LIKE && !line->isInline &&
+@@ -4220,6 +4579,12 @@
+ 
+           while (thisEntry)
+             {
++              if (TARGET_IS_MCS51 && ISCHARDIGIT (thisEntry->name[0]))
++                {
++                  thisEntry = hTabNextItemWK (labelHash);
++                  continue;
++                }
++
+               for (const char *s = line->line; *thisEntry->name && (s = strstr (s, thisEntry->name)); s++)
+                 if ((s == line->line || !ISCHARALNUM (s[-1])) && !ISCHARALNUM (s[strlen (thisEntry->name)]))
+                   {
+@@ -4270,7 +4635,7 @@
+ /* bookkeeping shared by all apply sites in peepHole               */
+ /*-----------------------------------------------------------------*/
+ static void
+-applyRule (peepRule *pr, lineNode **pls, lineNode **spl, lineNode *mtail,
++applyRule (peepRule *pr, lineNode **pls, lineNode **spl, lineNode *mtail, lineNode *output,
+            unsigned long *rule_application_counter, bool *restart)
+ {
+   (*rule_application_counter)++;
+@@ -4278,11 +4643,11 @@
+   /* replace at the head or in the middle of the list */
+   if (*spl == *pls)
+     {
+-      replaceRule (pls, mtail, pr);
++      replaceRule (pls, mtail, pr, output);
+       *spl = *pls;
+     }
+   else
+-    replaceRule (spl, mtail, pr);
++    replaceRule (spl, mtail, pr, output);
+ 
+   /* if retrack, re-run value tracking on modified region */
+   if (pr->retrack && port->retrack)
+@@ -4315,6 +4680,7 @@
+   lineNode *mtail = NULL;
+   bool restart, replaced, retracked = false;
+   unsigned long rule_application_counter = 0ul;
++  peepStackChanged = false;
+ 
+ #if !OPT_DISABLE_PIC14 || !OPT_DISABLE_PIC16
+   /* The PIC port uses a different peep hole optimizer based on "pCode" */
+@@ -4327,6 +4693,8 @@
+       spl->mightBeVolatileAccess = true;
+ 
+   assert(labelHash == NULL);
++  if (TARGET_IS_MCS51)
++    sdasLabelScopes (*pls);
+ 
+ rules:
+   do
+@@ -4371,9 +4739,10 @@
+               /* Tidy up any data stored in the hTab */
+ 
+               /* if it matches */
+-              if (matchRule (spl, &mtail, pr, *pls))
++              lineNode *output;
++              if (matchRule (spl, &mtail, pr, *pls, &output))
+                 {
+-                  applyRule (pr, pls, &spl, mtail, &rule_application_counter, &restart);
++                  applyRule (pr, pls, &spl, mtail, output, &rule_application_counter, &restart);
+                   if (pr->tail)
+                     break;
+                   replaced = true;
+@@ -4413,6 +4782,7 @@
+       freeTrace (&_G.labels);
+     }
+   labelHash = NULL;
++  peepStackChanged = false;
+ }
+ 
+ 
+@@ -4486,13 +4856,13 @@
+   /* read in the default rules */
+   if (!options.nopeep)
+     {
+-      readRules (port->peep.default_rules);
++      readRules (port->peep.default_rules, true);
+     }
+ 
+   /* if we have any additional file read it too */
+   if (options.peep_file)
+     {
+-      readRules (s = readFileIntoBuffer (options.peep_file));
++      readRules (s = readFileIntoBuffer (options.peep_file), false);
+       setToNull ((void *) &s);
+       /* override nopeep setting, default rules have not been read */
+       options.nopeep = 0;
+--- SDCCpeeph.h
++++ SDCCpeeph.h
+@@ -28,6 +28,21 @@
+ 
+ #define MAX_PATTERN_LEN 256
+ 
++// A possible dependency cannot establish identity. A port may prove
++// that two byte operands denote the same register throughout a match, or
++// that two expressions the generic comparison cannot tell apart are distinct.
++typedef enum { PEEP_SEPARATE, PEEP_RELATED, PEEP_SAME_REG, PEEP_DISTINCT } peepOverlap;
++
++// Address stability is per operand: loading an address register through
++// itself can change the source address without changing the destination.
++typedef struct
++  {
++    char dst[SDCC_NAME_MAX + 32], src[SDCC_NAME_MAX + 32];
++    unsigned width; // Transfer size in bits.
++    bool dstStable, srcStable;
++  }
++peepCopy;
++
+ typedef struct peepRule
+   {
+     lineNode *match;
+@@ -36,6 +51,7 @@
+     unsigned int barrier:1;
+     unsigned int tail:1;
+     unsigned int retrack:1;
++    unsigned int builtin:1;
+     char *cond;
+     hTab *vars;
+     struct peepRule *next;
+@@ -45,6 +61,7 @@
+ typedef struct
+   {
+     char name[SDCC_NAME_MAX + 1];
++    unsigned scope;
+     int refCount;
+     /* needed for deadMove: */
+     bool passedLabel;
+@@ -55,6 +72,32 @@
+ bool isLabelDefinition (const char *line, const char **start, int *len,
+                         bool isPeepRule);
+ 
++// Decimal temporary labels have no significant leading zeroes. Keep the
++// original operand and its length intact outside label lookups.
++static inline bool sdasLocal (const char *s, size_t n)
++{
++  return n > 1 && s[n - 1] == '$' && strspn (s, "0123456789") == n - 1;
++}
++
++static inline const char *sdasLabelKey (const char *s, size_t *n)
++{
++  while (*n > 2 && *s == '0' && isdigit ((unsigned char)s[1]))
++    s++, (*n)--;
++  return s;
++}
++
++// SDAS skips horizontal space before the colon of a named definition.
++static inline const char *sdasAfterLabel (const char *name, size_t len)
++{
++  const char *colon = name + len;
++  colon += strspn (colon, " \t");
++  return colon + (colon[1] == ':' ? 2 : 1);
++}
++
++void sdasLabelScopes (lineNode *head);
++bool sdasLabelMatches (const lineNode *p, const lineNode *from, const char *name, size_t n);
++lineNode *sdasFindLabel (lineNode *head, const lineNode *from, const char *name);
++labelHashEntry *getLabelRefAt (const char *label, lineNode *head, const lineNode *from);
+ extern hTab *labelHash;
+ labelHashEntry *getLabelRef (const char *label, lineNode *head);
+ const symbol *directOperandSymbol (const char *operand);
+@@ -62,6 +105,8 @@
+ bool parseSymAddr (const char *addr, char *sym, size_t symSz, int *off);
+ // Bumped whenever the peephole line list changes, for analyses cached per list version.
+ extern unsigned long peepLineGeneration;
++// Sticky across restarts and retracking of the same list.
++extern bool peepStackChanged;
+ 
+ void initPeepHole (void);
+ void peepHole (lineNode **);
+@@ -74,15 +119,42 @@
+   return (!STRNCASECMP(pl->line, inst, strlen(inst)) && (!pl->line[strlen(inst)] || isspace((unsigned char)(pl->line[strlen(inst)]))));
+ }
+ 
+-// Get a pointer to the comment of an asxxxx line, or to its end. A ';' in a character constant ('c or "cc) is not one.
++// Skip a one- or two-byte ASxxxx constant, including the optional
++// closing quote and the escapes consumed by the assembler's getmap.
++static inline const char *lineConstantEnd (const char *p)
++{
++  char quote = *p++;
++  for (int n = quote == '\'' ? 1 : 2; n && *p; n--)
++    if (*p++ == '\\' && *p)
++      {
++        if (strchr ("\\bfnrt", *p))
++          p++;
++        else
++          for (int i = 0; i < 3 && *p >= '0' && *p <= '7'; i++)
++            p++;
++      }
++  return p + (*p == quote);
++}
++
++static inline const char *lineDelimiter (const char *line, char delimiter)
++{
++  unsigned depth = 0;
++  while (*line && *line != ';')
++    if (*line == '\'' || *line == '"')
++      line = lineConstantEnd (line);
++    else
++      {
++        if (!depth && *line == delimiter) break;
++        if (*line == '(' || *line == '[') depth++;
++        if ((*line == ')' || *line == ']') && depth) depth--;
++        line++;
++      }
++  return line;
++}
++
+ static inline const char *lineCodeEnd (const char *line)
+ {
+-  for (; *line && *line != ';'; line++)
+-    if (*line == '\'' && line[1])
+-      line++;
+-    else if (*line == '"' && line[1])
+-      line += line[2] ? 2 : 1;
+-  return (line);
++  return lineDelimiter (line, 0);
+ }
+ 
+ // Get a pointer pointing just beyond the argument starting at arg (in an asxxxx syntax line).
+--- mcs51/gen.c
++++ mcs51/gen.c
+@@ -4179,8 +4179,11 @@
+         }
+       else
+         {
+-          emitcode (call, "%s", (OP_SYMBOL (IC_LEFT (ic))->rname[0] ?
+-                                 OP_SYMBOL (IC_LEFT (ic))->rname : OP_SYMBOL (IC_LEFT (ic))->name));
++          const symbol *callee = OP_SYMBOL (IC_LEFT (ic));
++          emitcode (call, "%s", *callee->rname ? callee->rname : callee->name);
++          // A prior C definition binds this symbol before use on every pass.
++          genLine.lineCurr->directCallTarget = !noreturn && !options.asmpeep && *callee->rname && callee->generated &&
++            IFFUNC_HASBODY (dtype) && !FUNC_ISNAKED (dtype) && !FUNC_ISISR (dtype) && !FUNC_ISINLINE (dtype);
+         }
+     }
+ 
+@@ -13881,13 +13884,17 @@
+   /* now we are ready to call the
+      peep hole optimizer */
+   if (!options.nopeep && !mcs51PreserveLayout ())
+-    peepHole (&genLine.lineHead);
++    {
++      mcs51BeginPeep ();
++      peepHole (&genLine.lineHead);
++    }
+ 
+   mcs51FreeTables ();
+   mcs51_dropUnusedSpills (genLine.lineHead);
+ 
+   /* now do the actual printing */
+   printLine (genLine.lineHead, codeOutBuf);
++  mcs51BankEnd (genLine.lineHead);
+ 
+   /* destroy the line list */
+   destroy_line_list ();
+--- mcs51/gen.h
++++ mcs51/gen.h
+@@ -84,6 +84,16 @@
+ }
+ asmop;
+ 
++// An absolute multi-byte SFR packs one independent direct address per
++// byte. Offset zero names the low byte, not the whole packed integer.
++static inline int
++mcs51SfrByte (const symbol *sym, unsigned offset)
++{
++  if (!SPEC_ABSA (sym->etype) || offset >= sizeof (SPEC_ADDR (sym->etype)))
++    return -1;
++  return (SPEC_ADDR (sym->etype) >> (8 * offset)) & 0xff;
++}
++
+ void gen51Code (iCode *);
+ void mcs51_emitDebuggerSymbol (const char *);
+ 
+--- mcs51/main.c
++++ mcs51/main.c
+@@ -518,7 +518,6 @@
+   #define ISINST(s) (strncmp(inst, (s), sizeof(s)-1) == 0)
+   #define IS_A(s) (*(s) == 'a' && *(s+1) == '\0')
+   #define IS_C(s) (*(s) == 'c' && *(s+1) == '\0')
+-  #define IS_Rn(s) (*(s) == 'r' && *(s+1) >= '0' && *(s+1) <= '7')
+   #define IS_atRi(s) (*(s) == '@' && *(s+1) == 'r')
+ 
+   /* Based on the current (2003-08-22) code generation for the
+@@ -541,16 +540,16 @@
+       if (IS_C (op1) || IS_C (op2)) return 2;
+       if (IS_A (op1))
+         {
+-          if (IS_Rn (op2) || IS_atRi (op2)) return 1;
++          if (mcs51Rn (op2) || IS_atRi (op2)) return 1;
+           return 2;
+         }
+-      if (IS_Rn(op1) || IS_atRi(op1))
++      if (mcs51Rn(op1) || IS_atRi(op1))
+         {
+           if (IS_A(op2)) return 1;
+           return 2;
+         }
+       if (strcmp (op1, "dptr") == 0) return 3;
+-      if (IS_A (op2) || IS_Rn (op2) || IS_atRi (op2)) return 2;
++      if (IS_A (op2) || mcs51Rn (op2) || IS_atRi (op2)) return 2;
+       return 3;
+     }
+ 
+@@ -587,12 +586,12 @@
+ 
+   if (ISINST ("add") || ISINST ("addc") || ISINST ("subb") || ISINST ("xch"))
+     {
+-      if (IS_Rn(op2) || IS_atRi(op2)) return 1;
++      if (mcs51Rn(op2) || IS_atRi(op2)) return 1;
+       return 2;
+     }
+   if (ISINST ("inc") || ISINST ("dec"))
+     {
+-      if (IS_A(op1) || IS_Rn(op1) || IS_atRi(op1)) return 1;
++      if (IS_A(op1) || mcs51Rn(op1) || IS_atRi(op1)) return 1;
+       if (strcmp(op1, "dptr") == 0) return 1;
+       return 2;
+     }
+@@ -601,7 +600,7 @@
+       if (IS_C(op1)) return 2;
+       if (IS_A(op1))
+         {
+-          if (IS_Rn(op2) || IS_atRi(op2)) return 1;
++          if (mcs51Rn(op2) || IS_atRi(op2)) return 1;
+           return 2;
+         }
+       else
+@@ -617,7 +616,7 @@
+     }
+   if (ISINST ("djnz"))
+     {
+-      if (IS_Rn(op1)) return 2;
++      if (mcs51Rn(op1)) return 2;
+       return 3;
+     }
+ 
+@@ -633,6 +632,11 @@
+ 
+   aln = Safe_alloc ( sizeof (asmLineNode));
+   aln->size = 0;
++  aln->scoped = false;
++  aln->frameBarrier = false;
++  aln->definesFlags = false;
++  aln->mayWritePSW = false;
++  aln->generation = peepLineGeneration;
+   aln->regsRead = NULL;
+   aln->regsWritten = NULL;
+ 
+@@ -718,14 +722,30 @@
+ }
+ 
+ static void
+-updateOpRW (asmLineNode *aln, const char *op_in, const char *optype, bool bitop, const iCode *ic)
++updateOpRW (asmLineNode *aln, const char *op_in, const char *optype, bool bitop, const lineNode *line, int operand)
+ {
+   mcs51operanddata *opdat;
+ 
+-  /* There are two bit instructions that accept negated souce bit operand,
+-     where a leading '/' denotes the negation.  Ignore that here.  */
+-  if (*op_in == '/')
+-    op_in += 1;
++  // Look up a direct symbol before case folding or splitting a dotted
++  // name. A bit access uses the same address but a different register.
++  bool addressed = false;
++  int direct = -1;
++  if (*optype && *op_in != '#' && *op_in != '@' && !isdigit ((unsigned char)*op_in))
++    {
++      const char *args[2];
++      if (mcs51DataOperands (line->line, args) && args[operand])
++        addressed = mcs51DirectAddress (line, args[operand], op_in, bitop, &direct);
++      aln->scoped |= addressed;
++      // Late frame analysis only: SDLD packs DSEG below the SFRs and
++      // outside reserved REG_BANK and BIT_BANK slots. No liveness kill.
++      if (addressed && direct <= MCS51_DSEG)
++        {
++          // Another module can place its __bit on F0 or F1. This matters to
++          // the frame of an ISR only, it is no evidence about the flags.
++          aln->mayWritePSW |= direct == MCS51_BIT && strchr (optype, 'w');
++          return;
++        }
++    }
+ 
+   /* Ignore dots or brackets in operand (bit numbers) for operand table search.
+      But remember that it's a bit access for special case handling.  */
+@@ -751,14 +771,16 @@
+ 
+   char *bit_sep;
+   bool bit_bracket = strchr (op, '[') != NULL;
+-  if (bit_sep = strchr (op, '.'))
++  if (addressed)
++    bit_sep = NULL;
++  else if (bit_sep = strchr (op, '.'))
+     *bit_sep = '\0';
+   else if (bit_sep = strchr (op, '['))
+     *bit_sep = '\0';
+   int bit = -1;
+   if (bit_sep && bit_sep[1] >= '0' && bit_sep[1] <= '7')
+     bit = bit_sep[1] - '0';
+-  opdat = bsearch (op, mcs51operandDataTable,
++  opdat = addressed ? NULL : bsearch (op, mcs51operandDataTable,
+                    NELEM (mcs51operandDataTable),
+                    sizeof(mcs51operanddata), mcs51operandCompare);
+ 
+@@ -771,12 +793,12 @@
+   else if (!opdat && *op && *op != '#' && *op != '@' && *optype)
+     {
+       char *end;
+-      unsigned long addr = asmNumber (op, &end);
+-      bool resolved = isdigit ((unsigned char)*op) && !*end;
++      unsigned long addr = addressed ? direct : asmNumber (op, &end);
++      bool resolved = addressed ? direct >= 0 : isdigit ((unsigned char)*op) && !*end;
+       bool bitaddr = bitop && !bit_sep;
+-      if (!resolved && *op == '_' && strlen (op_in) < sizeof(op))
+-        {
+-          const symbol *sym = operandSymbol (op, ic);
++      if (!addressed && !resolved && *op == '_' && strlen (op_in) < sizeof(op))
++        {
++          const symbol *sym = operandSymbol (op, line->ic);
+           if (sym && IS_SPEC (sym->etype))
+             {
+               if (SPEC_ABSA (sym->etype) && (SPEC_SCLS (sym->etype) == S_SFR || SPEC_SCLS (sym->etype) == S_SBIT || SPEC_SCLS (sym->etype) == S_DATA || SPEC_SCLS (sym->etype) == S_IDATA))
+@@ -798,15 +820,21 @@
+           else
+             {
+               /* a register through its direct address: acc, b, dpl, dph, a bank's rN */
+-              unsigned long byte = bitaddr ? addr & 0xf8 : addr;
++              unsigned long byte = bitaddr ? mcs51BitByte (addr) : addr;
+               int idx = byte == 0xe0 ? A_IDX : byte == 0xf0 ? B_IDX : byte == 0x82 ? DPL_IDX : byte == 0x83 ? DPH_IDX : -1;
+-              if (idx >= 0 && (bitaddr || strchr (optype, 'r')))
++              // A partial write or a direct write into an unknown bank may
++              // require a save, but cannot kill the entire relative register.
++              bool partial = bitaddr;
++              if (!bitaddr && addr < 0x20)
++                {
++                  aln->scoped = true;
++                  idx = R0_IDX - (addr & 7);
++                  partial = !mcs51SelectedByte (line, addr);
++                }
++              if (idx >= 0 && (partial || strchr (optype, 'r')))
+                 aln->regsRead = bitVectSetBit (aln->regsRead, idx);
+-              if (idx >= 0 && !bitaddr && strchr (optype, 'w'))
++              if (idx >= 0 && strchr (optype, 'w'))
+                 aln->regsWritten = bitVectSetBit (aln->regsWritten, idx);
+-              /* the bank is not known: a read only */
+-              if (!bitaddr && addr < 0x20 && strchr (optype, 'r'))
+-                aln->regsRead = bitVectSetBit (aln->regsRead, R0_IDX - (addr & 7));
+             }
+         }
+       else
+@@ -834,6 +862,20 @@
+     }
+   else if (flag >= 0 && bit_sep)
+     uncertain = true;
++  if (addressed && uncertain)
++    {
++      // An unresolved direct address may alias any addressable register.
++      // The prologue needs possible writes. A liveness scan checks reads
++      // first, so a possible write alone must not kill the old value.
++      for (int i = 0; i < END_IDX; i++)
++        if (!bitop || (i > R0_IDX && i != DPL_IDX && i != DPH_IDX))
++          {
++            aln->regsRead = bitVectSetBit (aln->regsRead, i);
++            if (strchr (optype, 'w'))
++              aln->regsWritten = bitVectSetBit (aln->regsWritten, i);
++          }
++      return;
++    }
+   if (full_psw || flag >= 0 || uncertain)
+     {
+       const int flags[] = {CND_IDX, PSW_IDX, AC_IDX, OV_IDX};
+@@ -916,7 +958,7 @@
+ 
+ static const mcs51opcodedata mcs51opcodeDataTable[] =
+ {
+-  {"acall","j", "",   "",   ""  },
++  {"acall","jc","",   "",   ""  },
+   {"add",  "",  "w",  "rw", "r" },
+   {"addc", "",  "rw", "rw", "r" },
+   {"ajmp", "j", "",   "",   ""  },
+@@ -937,7 +979,7 @@
+   {"jnc",  "j", "r",  "",   ""  },
+   {"jnz",  "j", "",   "",   ""  },
+   {"jz",   "j", "",   "",   ""  },
+-  {"lcall","j", "",   "",   ""  },
++  {"lcall","jc","",   "",   ""  },
+   {"ljmp", "j", "",   "",   ""  },
+   {"mov",  "",  "",   "w",  "r" },
+   {"movc", "",  "",   "w",  "r" },
+@@ -975,34 +1017,109 @@
+                   sizeof (mcs51opcodedata), mcs51opcodeCompare);
+ }
+ 
++static const mcs51opcodedata *
++mcs51OpcodeSpan (const char *op, size_t len)
++{
++  char inst[sizeof mcs51opcodeDataTable[0].name];
++  if (!len || len >= sizeof inst)
++    return NULL;
++  for (size_t i = 0; i < len; i++)
++    inst[i] = tolower ((unsigned char)op[i]);
++  inst[len] = '\0';
++  return mcs51OpcodeLookup (inst);
++}
++
++bool
++mcs51IsOpcode (const char *name, size_t len)
++{
++  return mcs51OpcodeSpan (name, len) != NULL;
++}
++
+ // Distinguish an unknown opcode from a known one with no explicit target.
+ bool
+ mcs51ClassifyOpcode (const char *op, size_t len, bool *hasTarget)
+ {
+-  char inst[sizeof mcs51opcodeDataTable[0].name];
+-  if (!len || len >= sizeof inst)
+-    return false;
+-  for (size_t i = 0; i < len; i++)
+-    inst[i] = tolower ((unsigned char)op[i]);
+-  inst[len] = '\0';
+-  const mcs51opcodedata *entry = mcs51OpcodeLookup (inst);
++  const mcs51opcodedata *entry = mcs51OpcodeSpan (op, len);
+   // Inline code may push a computed return PC, including in another block.
+-  if (!entry || !strcmp (inst, "push")) return false;
+-  *hasTarget = entry->class[0] == 'j' && strcmp (inst, "ret") && strcmp (inst, "reti");
++  if (!entry || !strcmp (entry->name, "push")) return false;
++  *hasTarget = entry->class[0] == 'j' && strcmp (entry->name, "ret") && strcmp (entry->name, "reti");
+   return true;
+ }
+ 
+ bool
+ mcs51OperandIsReadOnly (const char *line, int operand)
+ {
+-  char inst[sizeof mcs51opcodeDataTable[0].name];
+-  size_t len = strcspn (line, " \t;");
+-  if (!len || len >= sizeof inst)
+-    return false;
+-  memcpy (inst, line, len);
+-  inst[len] = '\0';
+-  const mcs51opcodedata *opdat = mcs51OpcodeLookup (inst);
++  const mcs51opcodedata *opdat = mcs51OpcodeSpan (line, strcspn (line, " \t;"));
+   return opdat && !strcmp (operand == 0 ? opdat->op1type : opdat->op2type, "r");
++}
++
++// Width of a direct operand, not the encoded size of the instruction.
++// Accept either a mnemonic or a line starting at the mnemonic. A branch
++// target named C is not a carry operand.
++unsigned
++mcs51AccessWidth (const char *line, const char *dst, const char *src)
++{
++  lineNode pl = {0};
++  pl.line = (char *)line;
++  if (lineIsInst (&pl, "mov"))
++    {
++      if (mcs51Carry (dst) || mcs51Carry (src)) return 1;
++      if (!STRCASECMP (dst, "dptr")) return 16;
++    }
++  else if (lineIsInst (&pl, "setb") || lineIsInst (&pl, "jb") || lineIsInst (&pl, "jnb") || lineIsInst (&pl, "jbc") ||
++           ((lineIsInst (&pl, "clr") || lineIsInst (&pl, "cpl")) && STRCASECMP (dst, "a")) ||
++           ((lineIsInst (&pl, "anl") || lineIsInst (&pl, "orl")) && mcs51Carry (dst)))
++    return 1;
++  else if (lineIsInst (&pl, "inc") && !STRCASECMP (dst, "dptr"))
++    return 16;
++  return 8;
++}
++
++// Decode the mnemonic and data operand starts together. Branch targets
++// have no data role, even in CJNE and DJNZ. Preserve the original pointers
++// so the matcher can distinguish a register suffix from a label or symbol.
++const char *
++mcs51DataOperands (const char *line, const char *args[2])
++{
++  const char *label;
++  int len;
++  args[0] = args[1] = NULL;
++  if (isLabelDefinition (line, &label, &len, false))
++    line = sdasAfterLabel (label, len);
++  line += strspn (line, " \t");
++  if (!*line || *line == ';') return "";
++  size_t size = strcspn (line, " \t;");
++  const mcs51opcodedata *op = mcs51OpcodeSpan (line, size);
++  if (!op) return NULL;
++  const char *arg = line + size;
++  for (int i = 0; i < 2 && (i ? op->op2type : op->op1type)[0]; i++)
++    {
++      if (i)
++        {
++          arg = lineDelimiter (arg, ',');
++          if (*arg != ',') return NULL;
++          arg++;
++        }
++      arg += strspn (arg, " \t");
++      if (!*arg || *arg == ';') return NULL;
++      args[i] = arg;
++    }
++  return op->name;
++}
++
++// Restrict the suffix in r%N and ar%N only in a data operand.
++static bool
++mcs51MatchVar (const char *line, const char *start, const char *end)
++{
++  if (start == line || (start[-1] != 'r' && start[-1] != 'R'))
++    return true;
++  const char *reg = start - 1, *args[2];
++  if (reg > line && (reg[-1] == 'a' || reg[-1] == 'A')) reg--;
++  if (!mcs51DataOperands (line, args)) return false;
++  for (int i = 0; i < 2 && args[i]; i++)
++    if (mcs51Expression (args[i]) + (*args[i] == '@') == reg)
++      return end == start + 1 && *start >= '0' && *start <= '7';
++  return true;
+ }
+ 
+ static const char* skip_spaces (const char* p)
+@@ -1039,12 +1156,24 @@
+ 
+   /* a label, an assignment, or a comment without an instruction.
+      In "nop; text" the comment follows the mnemonic directly.  */
+-  if (*p == ':' || *p == '=' || (*p == ';' && !*inst))
+-    return aln;
+-
++  if (*p == ':')
++    {
++      p = skip_spaces (p + (p[1] == ':' ? 2 : 1));
++      aln->frameBarrier = *p && *p != ';';
++      return aln;
++    }
++  if (*p == ';' && !*inst) return aln;
+   p = skip_spaces (p);
+-  if (*p == '=')
+-    return aln;
++  if (*p == '=' || *p == '.')
++    {
++      int size = mcs51EquateSize (ln->line);
++      if (size >= 0)
++        {
++          aln->size = size;
++          aln->frameBarrier = size != 0;
++          return aln;
++        }
++    }
+ 
+   /* extract first operand.  if it starts with '_' that usually means
+      it's a case sensitive symbol from c code.  An operand ends before
+@@ -1078,19 +1207,27 @@
+   aln->regsWritten = newBitVect (END_IDX);
+ 
+   opdat = mcs51OpcodeLookup (inst);
++  // Calls have effects beyond their explicit operands. An inline
++  // jump may also leave the function and reenter at another label.
++  aln->frameBarrier = !opdat || opdat->class[1] == 'c';
++  if (!aln->frameBarrier && opdat->class[0] == 'j' && (ln->isInline || (ln->ic && ln->ic->op == INLINEASM)))
++    {
++      aln->scoped = true;
++      aln->frameBarrier = !mcs51LocalEdge (ln);
++    }
+ 
+   if (opdat)
+     {
+-      bool bitop = !strcmp (inst, "clr") || !strcmp (inst, "setb") || !strcmp (inst, "cpl") ||
+-        !strcmp (inst, "jb") || !strcmp (inst, "jnb") || !strcmp (inst, "jbc") ||
+-        !strcmp (op1, "c") || !strcmp (op1, "cy") || !strcmp (op2, "c") || !strcmp (op2, "cy");
+-      updateOpRW (aln, op1, opdat->op1type, bitop, ln->ic);
+-      updateOpRW (aln, op2, opdat->op2type, bitop, ln->ic);
++      bool bitop = mcs51AccessWidth (inst, op1, op2) == 1;
++      updateOpRW (aln, op1, opdat->op1type, bitop, ln, 0);
++      updateOpRW (aln, op2, opdat->op2type, bitop, ln, 1);
+       if (!strcmp (inst, "jnz") || !strcmp (inst, "jz"))
+         aln->regsRead = bitVectSetBit (aln->regsRead, A_IDX);
+       if (strchr(opdat->pswtype, 'r'))
+         aln->regsRead = bitVectSetBit (aln->regsRead, CND_IDX);
+-      if (strchr(opdat->pswtype, 'w'))
++      // C is a keyword of SDAS, so MOV C, CLR C and SETB C replace all of CY.
++      aln->definesFlags = strchr (opdat->pswtype, 'w') || (!strcmp (op1, "c") && !strcmp (opdat->op1type, "w"));
++      if (aln->definesFlags)
+         aln->regsWritten = bitVectSetBit (aln->regsWritten, CND_IDX);
+ 
+       if (!strcmp (inst, "add") || !strcmp (inst, "addc") || !strcmp (inst, "subb"))
+@@ -1122,6 +1259,14 @@
+ static void
+ initializeAsmLineNode (lineNode *line)
+ {
++  asmLineNode *aln = (asmLineNode *)line->aln;
++  if (aln && aln->scoped && aln->generation != peepLineGeneration)
++    {
++      freeBitVect (aln->regsRead);
++      freeBitVect (aln->regsWritten);
++      Safe_free (line->aln);
++      line->aln = NULL;
++    }
+   if (!line->aln)
+     line->aln = (asmLineNodeBase *) asmLineNodeFromLineNode (line);
+ }
+@@ -1245,11 +1390,17 @@
+     mcs51DeadMove,
+     mcs51notUsed,
+     NULL,
+-    mcs51notUsedFrom,
++    NULL,
+     NULL,
+     NULL,
+     NULL,
+     mcs51BankGuard,
++    mcs51MatchVar,
++    mcs51Copy,
++    mcs51Observable,
++    mcs51Overlap,
++    mcs51CanGrow,
++    mcs51ForwardJump,
+   },
+   /* Sizes: char, short, int, long, long long, near ptr, far ptr, gptr, func ptr, banked func ptr, bit, float, _BitInt (in bits) */
+   { 1, 2, 2, 4, 8, 1, 2, 3, 2, 3, 1, 4, 64 },
+--- mcs51/main.h
++++ mcs51/main.h
+@@ -35,6 +35,12 @@
+     bitVect *regsRead;
+     bitVect *regsWritten;
+ #endif
++    // Only addresses resolved through the current list depend on its generation.
++    bool scoped;
++    bool frameBarrier;             // incomplete register effects
++    bool definesFlags;             // arithmetic or a write to C, independent of direct aliases
++    bool mayWritePSW;              // a write to an external __bit
++    unsigned long generation;
+   }
+ asmLineNode;
+ 
+@@ -42,8 +48,39 @@
+ void x_setDefaultOptions (void);
+ void x_finaliseOptions (void);
+ 
++// Complete normalized operand, not a prefix of a direct symbol.
++static inline bool mcs51Rn (const char *op)
++{
++  return (op[0] == 'r' || op[0] == 'R') && op[1] >= '0' && op[1] <= '7' && !op[2];
++}
++
++// SDAS recognizes C as the carry register. CY is a direct symbol.
++static inline bool mcs51Carry (const char *op)
++{
++  return (*op == 'c' || *op == 'C') && !op[1];
++}
++
++// Bit RAM occupies 0x20..0x2f. SFR bits use the aligned byte address.
++static inline unsigned mcs51BitByte (unsigned addr)
++{
++  return addr < 0x80 ? 0x20 + addr / 8 : addr & 0xf8;
++}
++
++// SDAS parses *expr, /expr and */expr without looking up registers.
++static inline const char *mcs51Expression (const char *op)
++{
++  if (!op) return NULL;
++  if (*op == '*') op += 1 + strspn (op + 1, " \t");
++  if (*op == '/') op += 1 + strspn (op + 1, " \t");
++  return op;
++}
++
++unsigned mcs51AccessWidth (const char *line, const char *dst, const char *src);
++const char *mcs51DataOperands (const char *line, const char *args[2]);
++
+ /* Query operand 0 or 1 of a line starting at its mnemonic. */
+ bool mcs51OperandIsReadOnly (const char *line, int operand);
++bool mcs51IsOpcode (const char *name, size_t len);
+ bool mcs51ClassifyOpcode (const char *op, size_t len, bool *hasTarget);
+ 
+ #endif
+--- mcs51/peep.c
++++ mcs51/peep.c
+@@ -128,11 +128,11 @@
+ /* of the list labelHash                                           */
+ /*-----------------------------------------------------------------*/
+ static bool
+-setLabelRefPassedLabel (const char *label)
++setLabelRefPassedLabel (const char *label, const lineNode *pl)
+ {
+   labelHashEntry *entry;
+ 
+-  entry = getLabelRef (label, _G.head);
++  entry = getLabelRefAt (label, _G.head, pl);
+   if (!entry)
+     return FALSE;
+   entry->passedLabel = TRUE;
+@@ -144,11 +144,11 @@
+ /* of the list labelHash                                           */
+ /*-----------------------------------------------------------------*/
+ static bool
+-incLabelJmpToCount (const char *label)
++incLabelJmpToCount (const char *label, const lineNode *pl)
+ {
+   labelHashEntry *entry;
+ 
+-  entry = getLabelRef (label, _G.head);
++  entry = getLabelRefAt (label, _G.head, pl);
+   if (!entry)
+     return FALSE;
+   entry->jmpToCount++;
+@@ -164,9 +164,6 @@
+ static lineNode *
+ findLabel (const lineNode *pl)
+ {
+-  const char *p;
+-  lineNode *cpl;
+-
+   /* 1. extract label in opcode */
+ 
+   /* In each mcs51 jumping opcode the label is the last operand, before any comment */
+@@ -189,23 +186,10 @@
+   char label[SDCC_NAME_MAX + 1];
+   memcpy (label, start, end - start);
+   label[end - start] = '\0';
+-  p = label;
+-
+-  /* 2. increment "label jump-to count" */
+-  if (!incLabelJmpToCount (p))
++
++  if (!incLabelJmpToCount (label, pl))
+     return NULL;
+-
+-  /* 3. search lineNode with label definition and return it */
+-  for (cpl = _G.head; cpl; cpl = cpl->next)
+-    {
+-      if (cpl->isLabel
+-          && strncmp (p, cpl->line, strlen(p)) == 0
+-          && cpl->line[strlen (p)] == ':')
+-        {
+-          return cpl;
+-        }
+-    }
+-  return NULL;
++  return sdasFindLabel (_G.head, pl, label);
+ }
+ 
+ /*-----------------------------------------------------------------*/
+@@ -248,13 +232,14 @@
+ /* on the type of the called function.                             */
+ /*-----------------------------------------------------------------*/
+ static S4O_RET
+-termScanAtCallee (sym_link *ftype, int rIdx)
++termScanAtCallee (sym_link *ftype, int rIdx, bool external)
+ {
+   bool banked_reg = (rIdx == R0_IDX) || (rIdx == R1_IDX) || (rIdx == R2_IDX);
+   const value *args;
+ 
+-  // A naked function can read a register byte by its physical address.
+-  if (rIdx >= R7_IDX && rIdx <= R0_IDX && FUNC_ISNAKED (ftype))
++  // A naked entry can read register RAM directly. An external transfer
++  // can also supply arguments outside the declared calling convention.
++  if (FUNC_ISNAKED (ftype) && (external || (rIdx >= R7_IDX && rIdx <= R0_IDX)))
+     return S4O_ABORT;
+   if (IFFUNC_ISBANKEDCALL(ftype) && banked_reg)
+     return S4O_ABORT;
+@@ -288,15 +273,15 @@
+   if (rIdx == PSW_IDX || rIdx == AC_IDX || rIdx == OV_IDX)
+     return S4O_ABORT;
+ 
+-  // A peephole replacement may inherit a different callee's CALL.
+-  // Its parameter and clobber information cannot describe the helper.
++  // A replacement can inherit the old callee's CALL. Check the target
++  // before using that signature for any register, including bit arguments.
+   const char *target = lineArg (pl, 0);
+-  if (rIdx >= R7_IDX && rIdx <= R0_IDX)
++  if (pl->externalRule || (rIdx >= R7_IDX && rIdx <= R0_IDX))
+     {
+       if (!isFunc (pl))
+         {
+           // Only these runtime calls have bank effects checked by mcs51BankScan.
+-          if (!target || (strcmp (target, "__gptrget") && strcmp (target, "__gptrput") && strcmp (target, "__decdptr")))
++          if (!mcs51BankHelper (target))
+             return S4O_ABORT;
+         }
+       else if (pl->ic->op == CALL)
+@@ -305,6 +290,9 @@
+           if (!target || !IS_TRUE_SYMOP (fn) || strcmp (target, OP_SYMBOL (fn)->rname))
+             return S4O_ABORT;
+         }
++      // A new indirect call need not use the original function pointer.
++      else if (pl->externalRule)
++        return S4O_ABORT;
+       // genPcall calls through these targets or returns into the callee (no operand).
+       else if (target && strcmp (target, "sdcc_call_dptr") && strcmp (target, "sdcc_banked_call") && strcmp (target, "sdcc_banked_jump"))
+         {
+@@ -332,7 +320,7 @@
+       ftype = operandType (IC_LEFT (pl->ic));
+       if (IS_FUNCPTR (ftype))
+         ftype = ftype->next;
+-      if (!IS_FUNC (ftype) || termScanAtCallee (ftype, rIdx) == S4O_ABORT)
++      if (!IS_FUNC (ftype) || termScanAtCallee (ftype, rIdx, pl->externalRule) == S4O_ABORT)
+         return S4O_ABORT;
+       return (options.model == MODEL_HUGE) && banked_reg ? S4O_ABORT : options.all_callee_saves ? S4O_CONTINUE : S4O_TERM;
+     }
+@@ -344,7 +332,7 @@
+   ftype = OP_SYM_TYPE(IC_LEFT(pl->ic));
+   if (IS_FUNCPTR (ftype))
+     ftype = ftype->next;
+-  return termScanAtCallee (ftype, rIdx);
++  return termScanAtCallee (ftype, rIdx, pl->externalRule);
+ }
+ 
+ /*-----------------------------------------------------------------*/
+@@ -400,7 +388,7 @@
+         return S4O_ABORT;
+       if (rIdx == PSW_IDX || rIdx == AC_IDX || rIdx == OV_IDX)
+         return S4O_ABORT;
+-      ret = termScanAtCallee (sym->type, rIdx);
++      ret = termScanAtCallee (sym->type, rIdx, pl->externalRule);
+     }
+   else
+     return S4O_ABORT;
+@@ -576,7 +564,7 @@
+           memcpy (label, start, len);
+           label[len] = '\0';
+           /* register passing this label */
+-          if (!setLabelRefPassedLabel (label))
++          if (!setLabelRefPassedLabel (label, *pl))
+             {
+               DEADMOVEERROR();
+               return S4O_ABORT;
+@@ -659,9 +647,10 @@
+                   p++;
+                 while (isdigit (*p))
+                   p++;
+-                if (isdigit(p[-1]) && *p == '$') /* at least one digit */
++                if (!(*pl)->externalRule && isdigit(p[-1]) && *p == '$') /* at least one digit */
+                   {
+-                    /* this is a temp label for a pcall */
++                    // Only the generator guarantees a PCALL or dummy-call sequence.
++                    // An external local RET can resume at the next instruction.
+                     *pl = findLabel (*pl);
+                     if (!*pl)
+                       return S4O_ABORT;
+@@ -844,8 +833,8 @@
+ /*-----------------------------------------------------------------*/
+ /* removeDeadPopPush - remove pop/push pair if possible            */
+ /*-----------------------------------------------------------------*/
+-static bool
+-removeDeadPopPush (const char *pReg, lineNode *currPl, lineNode *head)
++static lineNode *
++removeDeadPopPush (const char *pReg, lineNode *currPl)
+ {
+   lineNode *pushPl, *pl;
+ 
+@@ -882,46 +871,26 @@
+   /* area 1 */
+   pushPl = currPl->next;
+   if (!doPushScan (&pushPl, pReg, "push"))
+-    return FALSE;
++    return NULL;
+ 
+   if (!checkLabelRef())
+-    return FALSE;
++    return NULL;
+ 
+   /* area 2 */
+   pl = pushPl->next;
+   if (!doTermScan (&pl, pReg, false))
+-    return FALSE;
++    return NULL;
+   if (!checkLabelRef())
+-    return FALSE;
+-
+-  /* Success! */
+-  peepLineGeneration++;
+-  if (options.noPeepComments)
+-    {
+-      /* remove pushPl from list */
+-      pushPl->prev->next = pushPl->next;
+-      pushPl->next->prev = pushPl->prev;
+-    }
+-  else
+-    {
+-      /* replace 'push ar0' by comment */
+-      #define STR ";\tPeephole\t%s %s removed"
+-      int size = sizeof(STR) + 6;
+-
+-      pushPl->line = Safe_alloc (size);
+-      SNPRINTF (pushPl->line, size, STR, "push", pReg);
+-      pushPl->isComment = TRUE;
+-    }
+-
+-  /* 'pop ar0' will be removed by peephole framework after returning TRUE */
+-  return TRUE;
++    return NULL;
++
++  return pushPl;
+ }
+ 
+ /*-----------------------------------------------------------------*/
+ /* removeDeadPushPop - remove push/pop pair if possible            */
+ /*-----------------------------------------------------------------*/
+-static bool
+-removeDeadPushPop (const char *pReg, lineNode *currPl, lineNode *head)
++static lineNode *
++removeDeadPushPop (const char *pReg, lineNode *currPl)
+ {
+   lineNode *popPl;
+ 
+@@ -947,32 +916,12 @@
+ 
+   popPl = currPl->next;
+   if (!doPushScan (&popPl, pReg, "pop"))
+-    return FALSE;
++    return NULL;
+ 
+   if (!checkLabelRef())
+-    return FALSE;
+-
+-  /* Success! */
+-  peepLineGeneration++;
+-  if (options.noPeepComments)
+-    {
+-      /* remove popPl from list */
+-      popPl->prev->next = popPl->next;
+-      popPl->next->prev = popPl->prev;
+-    }
+-  else
+-    {
+-      /* replace 'push ar0' by comment */
+-      #define STR ";\tPeephole\t%s %s removed"
+-      int size = sizeof(STR) + 6;
+-
+-      popPl->line = Safe_alloc (size);
+-      SNPRINTF (popPl->line, size, STR, "pop", pReg);
+-      popPl->isComment = TRUE;
+-    }
+-
+-  /* 'push ar0' will be removed by peephole framework after returning TRUE */
+-  return TRUE;
++    return NULL;
++
++  return popPl;
+ }
+ 
+ /*-----------------------------------------------------------------*/
+@@ -1051,11 +1000,9 @@
+ }
+ 
+ /*-----------------------------------------------------------------*/
+-/* mcs51DeadMove - dispatch condition deadmove between             */
+-/* - remove pop/push                                               */
+-/* - remove mov r%1,%2                                             */
+-/*-----------------------------------------------------------------*/
+-bool
++/* mcs51DeadMove - propose a matching PUSH or POP without edits    */
++/*-----------------------------------------------------------------*/
++lineNode *
+ mcs51DeadMove (const char *reg, lineNode *currPl, lineNode *head)
+ {
+   dbglog_deadmove (printf ("mcs51DeadMove reg: %s line: %s\n", reg, currPl->line));
+@@ -1069,16 +1016,16 @@
+   cleanLabelRef();
+ 
+   if (strncmp (currPl->line, "pop", 3) == 0)
+-    return removeDeadPopPush (pReg, currPl, head);
++    return removeDeadPopPush (pReg, currPl);
+   else if (strncmp (currPl->line, "push", 4) == 0)
+-    return removeDeadPushPop (pReg, currPl, head);
++    return removeDeadPushPop (pReg, currPl);
+   else
+     {
+       fprintf (stderr, "Error: "
+                        "peephole rule with condition deadMove "
+                        "used with unknown opcode:\n"
+                        "\t%s\n", currPl->line);
+-      return FALSE;
++      return NULL;
+     }
+ }
+ 
+@@ -1095,25 +1042,6 @@
+ /*   Conservative: any read/mention, label, call, jump or inline    */
+ /*   assembler before a return yields false (assume used).          */
+ /*-----------------------------------------------------------------*/
+-/* a whole-token mention of 'what' in 'line' */
+-static bool
+-mcs51SpillMention (const char *line, const char *what)
+-{
+-  size_t whatLen = strlen (what);
+-  const char *m;
+-
+-  for (m = line; (m = strstr (m, what)); m += whatLen)
+-    {
+-      char before = (m == line) ? ' ' : m[-1];
+-      char after  = m[whatLen];
+-      bool bWord = (before == '_' || isalnum ((unsigned char) before));
+-      bool aWord = (after  == '_' || isalnum ((unsigned char) after));
+-      if (!bWord && !aWord)
+-        return true;
+-    }
+-  return false;
+-}
+-
+ static bool
+ mcs51DeadSpillStore (const char *what, lineNode *endPl)
+ {
+@@ -1250,16 +1178,3 @@
+   dbglog_deadmove (printf ("  -> %d\n", r));
+   return r;
+ }
+-
+-/*----------------------------------------------------------------------------*/
+-/* mcs51notUsedFrom - Check that 'what' is never read starting from 'label'.  */
+-/*----------------------------------------------------------------------------*/
+-bool
+-mcs51notUsedFrom (const char *what, const char *label, lineNode *head)
+-{
+-  for (lineNode *cpl = head; cpl; cpl = cpl->next)
+-    if (cpl->isLabel && !strncmp (label, cpl->line, strlen(label)) && cpl->line[strlen (label)] == ':')
+-      return (mcs51notUsed (what, cpl, head));
+-
+-  return false;
+-}
+--- mcs51/peep.h
++++ mcs51/peep.h
+@@ -22,7 +22,6 @@
+   what you give them.   Help stamp out software-hoarding!
+ -------------------------------------------------------------------------*/
+ 
+-bool mcs51DeadMove (const char *reg, lineNode *currPl, lineNode *head);
++lineNode *mcs51DeadMove (const char *reg, lineNode *currPl, lineNode *head);
+ bool mcs51notUsed (const char *what, lineNode *endPl, lineNode *head);
+-bool mcs51notUsedFrom (const char *what, const char *label, lineNode *head);
+ 
+--- mcs51/peeph.def
++++ mcs51/peeph.def
+@@ -259,12 +259,12 @@
+ } if notVolatile(%1), labelRefCount(%3 1)
+ 
+ replace {
+-	mov	%1,%2
++	mov	r%1,%2
+ 	ljmp	%3
+ %4:
+-	mov	a%1,%5
+-%3:
+-	mov	dpl,%1
++	mov	ar%1,%5
++%3:
++	mov	dpl,r%1
+ %7:
+ 	mov	sp,_bp
+ 	pop	_bp
+@@ -572,6 +572,10 @@
+ } if notVolatile(%1)
+ 
+ 
++// All legal CJNE forms other than A,src compare Rn or @Ri with an immediate.
++// A (including parity) must be dead on both exits. Redirecting multiple CJNEs
++// can increase the forward displacement of the first one.
++// 115.b instead drops CY and must not reload through a self-modifying @Ri.
+ replace {
+ 	clr	a
+ 	cjne	%1,%2,%3
+@@ -583,19 +587,19 @@
+ 	cjne	%1,%2,%3
+ 	sjmp	%4
+ %3:
+-} if labelRefCount %3 1
+-
+-replace {
+-	mov	%1,a
+-	cjne	%1,#0x00,%2
++} if labelRefCount(%3 1), operandsNotRelated('a' %1), notUsed('a'), notUsedFrom(%4 'a')
++
++replace {
++	mov	r%1,a
++	cjne	r%1,#0x00,%2
+ 	sjmp	%3
+ %2:
+ } by {
+-	mov	%1,a
++	mov	r%1,a
+ 	;	Peephole 115.b	jump optimization
+ 	jz	%3
+ %2:
+-} if labelRefCountChange(%2 -1)
++} if notUsed('c'), notUsedFrom(%3 'c'), labelRefCountChange(%2 -1)
+ 
+ replace {
+ 	clr	a
+@@ -610,7 +614,7 @@
+ 	cjne	%9,%10,%3
+ 	sjmp	%4
+ %3:
+-} if labelRefCount %3 2
++} if labelRefCount(%3 2), operandsNotRelated('a' %1), operandsNotRelated('a' %9), notUsed('a'), notUsedFrom(%4 'a')
+ 
+ replace {
+ 	clr	a
+@@ -627,7 +631,7 @@
+ 	cjne	%11,%12,%3
+ 	sjmp	%4
+ %3:
+-} if labelRefCount %3 3
++} if labelRefCount(%3 3), operandsNotRelated('a' %1), operandsNotRelated('a' %9), operandsNotRelated('a' %11), notUsed('a'), notUsedFrom(%4 'a')
+ 
+ replace {
+ 	clr	a
+@@ -646,7 +650,7 @@
+ 	cjne	%13,%14,%3
+ 	sjmp	%4
+ %3:
+-} if labelRefCount %3 4
++} if labelRefCount(%3 4), operandsNotRelated('a' %1), operandsNotRelated('a' %9), operandsNotRelated('a' %11), operandsNotRelated('a' %13), notUsed('a'), notUsedFrom(%4 'a')
+ 
+ replace {
+ 	mov	a,#0x01
+@@ -658,7 +662,7 @@
+ 	;	Peephole 115.f	jump optimization (acc not set)
+ 	cjne	%1,%2,%4
+ %3:
+-} if labelRefCount(%3 1), labelRefCountChange(%3 -1)
++} if labelRefCount(%3 1), operandsNotRelated('a' %1), notUsed('a'), notUsedFrom(%4 'a'), labelRefCountChange(%3 -1)
+ 
+ replace {
+ 	mov	a,#0x01
+@@ -672,7 +676,7 @@
+ 	cjne	%1,%2,%4
+ 	cjne	%10,%11,%4
+ %3:
+-} if labelRefCount(%3 2), labelRefCountChange(%3 -2), labelRefCountChange(%4 1)
++} if labelRefCount(%3 2), operandsNotRelated('a' %1), operandsNotRelated('a' %10), labelInRange(%4), notUsed('a'), notUsedFrom(%4 'a'), labelRefCountChange(%3 -2), labelRefCountChange(%4 1)
+ 
+ replace {
+ 	mov	a,#0x01
+@@ -688,7 +692,7 @@
+ 	cjne	%10,%11,%4
+ 	cjne	%12,%13,%4
+ %3:
+-} if labelRefCount(%3 3), labelRefCountChange(%3 -3), labelRefCountChange(%4 2)
++} if labelRefCount(%3 3), operandsNotRelated('a' %1), operandsNotRelated('a' %10), operandsNotRelated('a' %12), labelInRange(%4), notUsed('a'), notUsedFrom(%4 'a'), labelRefCountChange(%3 -3), labelRefCountChange(%4 2)
+ 
+ replace {
+ 	mov	a,#0x01
+@@ -706,7 +710,7 @@
+ 	cjne	%12,%13,%4
+ 	cjne	%14,%15,%4
+ %3:
+-} if labelRefCount(%3 4), labelRefCountChange(%3 -4), labelRefCountChange(%4 3)
++} if labelRefCount(%3 4), operandsNotRelated('a' %1), operandsNotRelated('a' %10), operandsNotRelated('a' %12), operandsNotRelated('a' %14), labelInRange(%4), notUsed('a'), notUsedFrom(%4 'a'), labelRefCountChange(%3 -4), labelRefCountChange(%4 3)
+ 
+ replace {
+ 	mov	a,#0x01
+@@ -719,7 +723,7 @@
+ 	cjne	%1,%2,%3
+ 	sjmp	%4
+ %3:
+-} if labelRefCount %3 1
++} if labelRefCount(%3 1), operandsNotRelated('a' %1), notUsed('a'), notUsedFrom(%4 'a')
+ 
+ replace {
+ 	mov	a,#0x01
+@@ -734,7 +738,7 @@
+ 	cjne	%10,%11,%3
+ 	sjmp	%4
+ %3:
+-} if labelRefCount %3 2
++} if labelRefCount(%3 2), operandsNotRelated('a' %1), operandsNotRelated('a' %10), notUsed('a'), notUsedFrom(%4 'a')
+ 
+ replace {
+ 	mov	a,#0x01
+@@ -751,7 +755,7 @@
+ 	cjne	%12,%13,%3
+ 	sjmp	%4
+ %3:
+-} if labelRefCount %3 3
++} if labelRefCount(%3 3), operandsNotRelated('a' %1), operandsNotRelated('a' %10), operandsNotRelated('a' %12), notUsed('a'), notUsedFrom(%4 'a')
+ 
+ replace {
+ 	mov	a,#0x01
+@@ -770,7 +774,7 @@
+ 	cjne	%14,%15,%3
+ 	sjmp	%4
+ %3:
+-} if labelRefCount %3 4
++} if labelRefCount(%3 4), operandsNotRelated('a' %1), operandsNotRelated('a' %10), operandsNotRelated('a' %12), operandsNotRelated('a' %14), notUsed('a'), notUsedFrom(%4 'a')
+ 
+ replace {
+ 	cjne	%1,%2,%3
+@@ -1310,7 +1314,7 @@
+ } by {
+ 	;	Peephole 159	avoided xrl during execution
+ 	mov	%1,#(%2 ^ 0x80)
+-}
++} if notVolatile %1
+ 
+ replace {
+ 	jnc	%1
+@@ -1380,7 +1384,7 @@
+ 	mov	%1,%2
+ 	mov	%3,%1
+ 	;	Peephole 166	removed redundant mov
+-} if notVolatile %1 %2
++} if redundantCopies()
+ 
+ replace {
+ 	mov	c,%1
+@@ -1511,7 +1515,7 @@
+ } by {
+ 	mov	%1,%2
+ 	;	Peephole 177.a	removed redundant mov
+-} if notVolatile(%1 %2)
++} if redundantCopies()
+ 
+ // applies to f.e. scott-add.asm (--model-large)
+ replace {
+@@ -1529,7 +1533,7 @@
+ } by {
+ 	;	Peephole 177.c	removed redundant mov
+ 	mov	%1,%3
+-} if notVolatile(%1 %2),operandsNotRelated(%1 %3)
++} if overwrittenCopy(), notVolatile(%1 %2)
+ 
+ // applies to f.e. bug-408972.c
+ // not before peephole 177.c
+@@ -1541,24 +1545,16 @@
+ 	mov	%1,%2
+ 	mov	%3,%4
+ 	;	Peephole 177.d	removed redundant mov
+-} if notVolatile(%1 %2),operandsNotRelated(%1 %2 %3)
+-
+-// applies to f.e. bug-607243.c
++} if redundantCopies()
++
++// As in 177.c, but the destinations use different register names.
+ replace {
+ 	mov	%1,%2
+-	mov	a%1,%3
++	mov	%4,%3
+ } by {
+ 	;	peephole 177.e	removed redundant mov %1,%2
+-	mov	a%1,%3
+-} if notVolatile(%2), operandsNotRelated(%1 %3)
+-
+-replace {
+-	mov	ar%1,%2
+-	mov	r%1,%3
+-} by {
+-	;	peephole 177.f	removed redundant mov
+-	mov	r%1,%3
+-} if notVolatile %2
++	mov	%4,%3
++} if same(%1 'r0' 'r1' 'r2' 'r3' 'r4' 'r5' 'r6' 'r7'), same(%1 %4), overwrittenCopy(), notVolatile(%2)
+ 
+ replace {
+ 	mov	%1,%2
+@@ -1567,7 +1563,7 @@
+ 	;	peephole 177.g	optimized mov sequence
+ 	mov	a,%2
+ 	mov	%1,a
+-} if notVolatile %1
++} if stableCopy(%1), notVolatile %1
+ 
+ replace {
+ 	mov	%1,%2
+@@ -1576,7 +1572,7 @@
+ 	;	peephole 177.h	optimized mov sequence
+ 	mov	a,%2
+ 	mov	%1,a
+-} if notVolatile(%2), notSame(%1 'dptr'), operandsNotRelated(%1 %2)
++} if stableCopy(%2), notVolatile(%2), notSame(%1 'a' 'A')
+ 
+ // applies to f.e. testfwk.c
+ replace {
+@@ -1596,7 +1592,7 @@
+ 	;	peephole 177.j	optimized mov sequence
+ 	mov	r%3,%2
+ 	mov	r%1,%4
+-}
++} if overwrittenCopy()
+ 
+ replace {
+ 	mov	a,%1
+@@ -2869,7 +2865,7 @@
+ 	mov	%7,%15
+ 	mov	%8,%16
+ 	;	Peephole 238.a	removed 4 redundant moves
+-} if notSame(%1 %2 %3 %4 %5 %6 %7 %8), notVolatile(%1 %2 %3 %4 %9 %10 %11 %12)
++} if redundantCopies()
+ 
+ // applies to device/lib/log10f.c
+ replace {
+@@ -2887,7 +2883,7 @@
+ 	mov	%3,%7
+ 	mov	%4,%8
+ 	;	Peephole 238.b	removed 3 redundant moves
+-} if notSame(%1 %2 %3 %4 %5 %6 %7), notVolatile(%1 %2 %3 %5 %6 %7)
++} if redundantCopies()
+ 
+ // applies to f.e. device/lib/time.c
+ replace {
+@@ -2906,7 +2902,7 @@
+ 	mov	%3,%7
+ 	mov	%4,%8
+ 	;	Peephole 238.c	removed 2 redundant moves
+-} if notSame(%1 %2 %3 %4), notVolatile(%1 %2 %5 %6)
++} if redundantCopies()
+ 
+ // applies to f.e. support/regression/tests/bug-524209.c
+ replace {
+@@ -2922,7 +2918,7 @@
+ 	mov	%2,%5
+ 	mov	%3,%6
+ 	;	Peephole 238.d	removed 3 redundant moves
+-} if notSame(%1 %2 %3 %4 %5 %6), notVolatile(%1 %2 %3 %4 %5 %6)
++} if redundantCopies()
+ 
+ // applies to f.e. ser_ir.asm
+ replace {
+@@ -4132,7 +4128,7 @@
+ } by {
+ 	;	Peephole 253.b	optimized decrement with compare
+ 	djnz	%1,%2
+-} if notVolatile(%1), operandsNotRelated(%1 '@r0' '@r1'), notUsed('a')
++} if notVolatile(%1), notSame(%1 'r0' 'r1' '@r0' '@r1'), notUsed('a')
+ 
+ 
+ // applies to f.e. funptrs.c
+@@ -4272,7 +4268,7 @@
+ } by {
+ 	ljmp	%6
+ 	; peephole 257.c jumped to %6 directly instead of via %5.
+-} if label5IsUncondJumpTo6(), notInJumpTable(), notSame(%5 %6), labelRefCountChange(%5 -1), labelRefCountChange(%6 +1)
++} if label5IsUncondJumpTo6(), notInJumpTable(), canGrow(1), notSame(%5 %6), labelRefCountChange(%5 -1), labelRefCountChange(%6 +1)
+ 
+ replace restart {
+ 	jz	%5
+--- mcs51/ralloc.h
++++ mcs51/ralloc.h
+@@ -87,6 +87,7 @@
+ bool mcs51_isSpillLocation (const char *rname);
+ 
+ /* no storage for the spill locations the final code does not name */
++bool mcs51SpillMention (const char *line, const char *what);
+ void mcs51_dropUnusedSpills (const lineNode *head);
+ 
+ 
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -74,8 +74,8 @@
+ 
+ // Physical bank possibilities (mask of banks 0..3, 15 = unknown) are independent of the lexical assembler alias environment.
+ // Equates are kept in definition order; a lexical scope is a prefix of that array and the newest binding of a name wins.
+-typedef struct { char *name; int address; } bankAlias;
+-typedef struct { bankAlias *item; size_t count, size; } bankEnv;
++typedef enum { NOT_EQUATE, EQUATE, LOCAL_EQUATE, GLOBAL_EQUATE } equateKind;
++typedef struct bankAlias { char *name; int address; equateKind kind; } bankAlias;
+ typedef struct { const bankAlias *item; size_t count; } bankView;
+ // The facts of one line of the list the peephole optimizer works on; text detects a line rewritten in place.
+ typedef struct bankTable {
+@@ -85,7 +85,9 @@
+   int *targets;
+ } bankTable;
+ static bankTable *tables;
+-typedef struct { lineNode *line; const char *text, *label; int labelLen, target, incoming; unsigned in, out; size_t env; bool fall, barrier, plain; bankTable *table; } bankFact;
++// Only an actual selector write preserves the physical register bytes.
++typedef enum { BANK_KEEP, BANK_CLOBBER, BANK_SELECT, BANK_EXCHANGE } bankEffect;
++typedef struct { lineNode *line; const char *text, *label, *jump; int labelLen, target, incoming; unsigned in, out; size_t env; bankEffect effect; bool fall, plain, relative, stackIn; bankTable *table; } bankFact;
+ 
+ static bankEnv bankAliases;                        // equates seen during code generation
+ static size_t bankEntryCount;                      // equates in scope at function entry
+@@ -93,20 +95,27 @@
+ static bool bankFirstLabel;
+ static bankView bankScope;                         // equates the tracker resolves operands with
+ static unsigned long bankEpoch;                    // a new function invalidates the facts
+-static bankEnv bankAbsolute;                       // absolute objects the function's iCode uses
++// An unresolved binding shadows the C declaration just like an exact
++// address. Only an absent binding permits a fallback to DATA.
++enum { BANK_UNKNOWN = -2, BANK_LABEL = -3 };
++static bankEnv bankAbsolute;                       // direct objects with absolute addresses or unknown SFRs
++// Out-of-range SFR bytes still denote volatile direct accesses after
++// warning 182. Their numeric spelling no longer names the C object.
++static bitVect *volatileData;
+ static bankEnv bankData;                           // relocatable direct objects and their sizes
++static bankEnv bankBit;                            // __bit objects, nonzero for those allocated in BSEG
+ static bool bankAsmFree;                           // the function has no inline assembly
+-static struct { lineNode *head; unsigned long epoch, generation; bankFact *fact; size_t count, slots, *lineSlot, *labelSlot; bankEnv env; bool localReads; } bankCache;
+-static const char *rtrack_jump_label (const char *line, size_t *len);
+-
+-static void bank_env_push (bankEnv *env, const char *name, int address)
++static struct { lineNode *head; unsigned long epoch, generation; bankFact *fact; size_t count, slots, *lineSlot, *labelSlot; bankEnv env; bool localReads, fixedLayout, tailLayout; } bankCache;
++
++static bankAlias *bank_env_push (bankEnv *env, const char *name, int address)
+ {
+   if (env->count == env->size) {
+     env->size = env->size ? env->size * 2 : 32;
+     env->item = Safe_realloc (env->item, env->size * sizeof (*env->item));
+   }
+-  env->item[env->count].name = Safe_strdup (name);
+-  env->item[env->count++].address = address;
++  bankAlias *a = &env->item[env->count++];
++  *a = (bankAlias){Safe_strdup (name), address, NOT_EQUATE};
++  return a;
+ }
+ 
+ static void bank_env_clear (bankEnv *env)
+@@ -121,6 +130,7 @@
+   // Keep a whole immediate expression: it cannot access DATA, but the
+   // first term alone cannot determine the value written to PSW.
+   const char *end = *s == '#' ? s + strcspn (s, ",;") : argEnd (s);
++  if (*s != '#' && memchr (s, ';', end - s)) end = lineCodeEnd (s);
+   // Whitespace may introduce an expression, not just end an operand.
+   const char *tail = end + strspn (end, " \t");
+   if (*tail && *tail != ',' && *tail != ';') return false;
+@@ -131,77 +141,644 @@
+   return true;
+ }
+ 
++// Only a definition allocates storage. The linker can bind an external
++// SFR or bit directly to a hardware address. __data promises internal RAM.
++static bool linkerDirect (const symbol *sym)
++{
++  if (!sym || !sym->etype || !IS_SPEC (sym->etype) || SPEC_ABSA (sym->etype)) return false;
++  const memmap *map = SPEC_OCLS (sym->etype);
++  return SPEC_SCLS (sym->etype) == S_SFR || SPEC_SCLS (sym->etype) == S_SBIT ||
++    (IS_EXTERN (sym->etype) && !sym->ival && !IS_FUNC (sym->type) && map == bit);
++}
++
++// Generated from sdas/as8051/i51pst.c preDef. Dotted names are separate
++// symbols, not a computation on a possibly rebound base (IE.6 is absent).
++// Use the same symbol table for byte and bit operands on every pass.
++static bool replayBindings;
++static bool foldSymbols, relocateAssignments;
++
++// getid consumes the whole token but only retains NCPS - 1 bytes.
++// As in SDAS symeq, -z folds assembler symbols, not C identifiers.
++enum { SDAS_KEY = 255 };
++static bool symbolToken (const char *s, size_t n, const char *name)
++{
++  if (n > SDAS_KEY) n = SDAS_KEY;
++  return !(foldSymbols ? STRNCASECMP (s, name, n) : strncmp (s, name, n)) && (n == SDAS_KEY || !name[n]);
++}
++
++static bool sameSymbol (const char *a, const char *b)
++{
++  return symbolToken (a, strlen (a), b);
++}
++
++// SDAS getid consumes the whole identifier, including '$' and '.'.
++static bool symbolChar (unsigned char c)
++{
++  return isalnum (c) || c == '_' || c == '$' || c == '.' || c >= 0x80;
++}
++
++bool mcs51SpillMention (const char *line, const char *what)
++{
++  while (*line)
++    {
++      if (!symbolChar (*line)) { line++; continue; }
++      const char *start = line++;
++      while (symbolChar (*line)) line++;
++      if (symbolToken (start, line - start, what)) return true;
++    }
++  return false;
++}
++
++static const bankAlias *binding (bankView v, const char *name)
++{
++  for (size_t i = v.count; i--; )
++    if (sameSymbol (name, v.item[i].name)) return &v.item[i];
++  return NULL;
++}
++
++static int bank_predefined (const char *name, int dot)
++{
++  static const struct { const char *name; unsigned char addr, bits; } pre[] = {
++    {"a",0xe0,0xff}, {"ac",0xd6,0x00}, {"ov",0xd2,0x00}, {"p",0xd0,0x00}, {"f0",0xd5,0x00}, {"sp",0x81,0x00},
++    {"dpl",0x82,0x00}, {"dph",0x83,0x00}, {"psw",0xd0,0xff}, {"acc",0xe0,0xff}, {"b",0xf0,0xff}, {"cy",0xd7,0x00},
++    {"rs0",0xd3,0x00}, {"rs1",0xd4,0x00}, {"p0",0x80,0xff}, {"pcon",0x87,0x00}, {"tcon",0x88,0xff}, {"tmod",0x89,0x00},
++    {"tl0",0x8a,0x00}, {"tl1",0x8b,0x00}, {"th0",0x8c,0x00}, {"th1",0x8d,0x00}, {"p1",0x90,0xff}, {"scon",0x98,0xff},
++    {"sbuf",0x99,0x00}, {"p2",0xa0,0xff}, {"ie",0xa8,0xbf}, {"p3",0xb0,0xff}, {"ip",0xb8,0x3f}, {"t2con",0xc8,0xff},
++    {"rcap2l",0xca,0x00}, {"rcap2h",0xcb,0x00}, {"tl2",0xcc,0x00}, {"th2",0xcd,0x00},
++    // Peripheral bit aliases
++    {"cprl2",0xc8,0x00}, {"ct2",0xc9,0x00}, {"ea",0xaf,0x00}, {"es",0xac,0x00}, {"et0",0xa9,0x00}, {"et1",0xab,0x00},
++    {"et2",0xad,0x00}, {"ex0",0xa8,0x00}, {"ex1",0xaa,0x00}, {"exen2",0xcb,0x00}, {"exf2",0xce,0x00}, {"ie0",0x89,0x00},
++    {"ie1",0x8b,0x00}, {"int0",0xb2,0x00}, {"int1",0xb3,0x00}, {"it0",0x88,0x00}, {"it1",0x8a,0x00}, {"ps",0xbc,0x00},
++    {"pt0",0xb9,0x00}, {"pt1",0xbb,0x00}, {"pt2",0xbd,0x00}, {"px0",0xb8,0x00}, {"px1",0xba,0x00}, {"rb8",0x9a,0x00},
++    {"rclk",0xcd,0x00}, {"ren",0x9c,0x00}, {"ri",0x98,0x00}, {"rxd",0xb0,0x00}, {"sm0",0x9f,0x00}, {"sm1",0x9e,0x00},
++    {"sm2",0x9d,0x00}, {"tb8",0x9b,0x00}, {"tclk",0xcc,0x00}, {"tf0",0x8d,0x00}, {"tf1",0x8f,0x00}, {"tf2",0xcf,0x00},
++    {"ti",0x99,0x00}, {"tr0",0x8c,0x00}, {"tr1",0x8e,0x00}, {"tr2",0xca,0x00}, {"txd",0xb1,0x00}
++  };
++  if (!isalpha ((unsigned char)*name) || (!foldSymbols && strpbrk (name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") && strpbrk (name, "abcdefghijklmnopqrstuvwxyz"))) return -1;
++  for (size_t i = 0; i < sizeof pre / sizeof *pre; i++)
++    if (!STRCASECMP (name, pre[i].name)) {
++      if (dot < 0) return pre[i].addr;
++      return pre[i].bits & (1u << dot) ? pre[i].addr + dot : BANK_UNKNOWN;
++    }
++  return -1;
++}
++
++// SDAS writes the global symbol table before pass 2. Under -N a
++// reference to an assigned global uses that export, not a later value.
++// Save an index, not a pointer into the growing history.
++static size_t exportEnd;
++
++static int bindingAddress (const bankAlias *a)
++{
++  if (relocateAssignments && a->kind != LOCAL_EQUATE) {
++    // SDLD reads one REL line into a host-sized buffer (minimum 255).
++    // Allow for the longest 24-bit spelling, newline and terminator.
++    if (!replayBindings || a->kind != GLOBAL_EQUATE || strlen (a->name) + sizeof ("S  Def00000000\n") > 255) return BANK_UNKNOWN;
++    a = binding ((bankView){bankAliases.item, exportEnd}, a->name);
++    if (!a || a->kind != GLOBAL_EQUATE) return BANK_UNKNOWN;
++  }
++  return a->address < 0 ? BANK_UNKNOWN : a->address;
++}
++
++static int bank_base (const char *name)
++{
++  if (strncmp (name, "rbank", 5) || name[5] < '0' || name[5] > '3' || name[6]) return -1;
++  // Only banks emitted by glue have an ABI base. Without that label
++  // the same name can be a forward reference to a user assignment.
++  int b = name[5] - '0';
++  return RegBankUsed[b] || (b == 1 && options.parms_in_bank1) ? 8 * b : BANK_UNKNOWN;
++}
++
++// A predefined name need not have its initial value at the start of
++// the final pass. Collect only the live-ins, not explicit assignments.
++static bankEnv *assumptions;
++
++static bool assumeInput (const char *name, int address)
++{
++  if (!assumptions) return false;
++  const bankAlias *old = binding ((bankView){assumptions->item, assumptions->count}, name);
++  if (old) return old->address == address;
++  bank_env_push (assumptions, name, address);
++  return true;
++}
++
++static bool checkInputs;
++
++// External operands first appear during matching, not while emitting C.
++// Keep checking even on a second pass without a speculative snapshot.
++bool mcs51BeginPeep (void)
++{
++  checkInputs |= options.peep_file != NULL;
++  return checkInputs;
++}
++
++static int predefinedInput (const char *name, int address)
++{
++  // Reads, address comparisons and register kills need the same proof
++  // as selector writes. A second pass without a snapshot may not assume it.
++  if (replayBindings || address < 0 || !checkInputs) return address;
++  return assumeInput (name, address) ? address : BANK_UNKNOWN;
++}
++
+ // Resolve complete absolute operands, never prefixes of an expression.
+-static int bank_address (const char *s, bankView v, bool bit)
++static int bank_resolve (const char *s, bankView v, bool bit, bool operand)
+ {
+   char op[SDCC_NAME_MAX + 32], base[SDCC_NAME_MAX + 32];
+   int off;
+-  if (!bank_operand (s, op, sizeof (op)) || *op == '#' || *op == '@') return -1;
+-  char *sep = strchr (op, '.');
+-  if (!sep) sep = strchr (op, '[');
++  const char *expr = mcs51Expression (s);
++  if (!bank_operand (expr, op, sizeof (op)) || *op == '#' || *op == '@') return -1;
++  if (operand && expr == s && !STRCASECMP (op, "a")) return 0xe0;
++  if (expr == s && bit && mcs51Carry (op)) return 0xd7;
++  const bankAlias *alias = binding (v, op);
++  if (alias) return bindingAddress (alias);
++  char *sep = strchr (op, '[');
++  if (!sep && (sep = strchr (op, '.'))) {
++    if (sep[1] < '0' || sep[1] > '7' || sep[2]) return BANK_UNKNOWN;
++    *sep = 0;
++    int a = bank_predefined (op, sep[1] - '0');
++    *sep = '.';
++    a = predefinedInput (op, a);
++    return a >= 0 ? a : BANK_UNKNOWN;
++  }
+   if (sep) {
+     char *end;
+     long n = asmNumber (sep + 1, &end);
+-    if (n < 0 || n > 7 || (sep[0] == '[' ? strcmp (end, "]") : *end != 0)) return -1;
++    if (end == sep + 1 || n < 0 || n > 7 || strcmp (end, "]")) return BANK_UNKNOWN;
+     *sep = 0;
+-    int byte = bank_address (op, v, false);
+-    return byte >= 0x80 && !(byte & 7) ? byte + n : -1;
+-  }
+-  if (!STRCASECMP (op, "sp")) return 0x81;
+-  if (!STRCASECMP (op, "psw")) return 0xd0;
+-  if (!strcmp (op, "acc") || !strcmp (op, "a")) return 0xe0;
+-  if (!strcmp (op, "b")) return 0xf0;
+-  if (!strcmp (op, "dpl")) return 0x82;
+-  if (!strcmp (op, "dph")) return 0x83;
+-  if (bit && (!strcmp (op, "c") || !strcmp (op, "cy"))) return 0xd7;
+-  if (bit && !strcmp (op, "rs0")) return 0xd3;
+-  if (bit && !strcmp (op, "rs1")) return 0xd4;
+-  if (!parseSymAddr (op, base, sizeof (base), &off)) return -1;
++    int byte = bank_resolve (op, v, false, false);
++    return byte >= 0x80 && !(byte & 7) ? byte + n : byte == BANK_UNKNOWN ? BANK_UNKNOWN : -1;
++  }
++  // Byte selectors on an external __sfr16 are resolved by SDLD.
++  bool projection = *op == '<' || *op == '>';
++  if (!parseSymAddr (op + projection, base, sizeof (base), &off)) return -1;
++  if (projection) {
++    if (relocateAssignments || binding (v, base)) return BANK_UNKNOWN;
++    if (linkerDirect (directOperandSymbol (base))) return BANK_UNKNOWN;
++    for (size_t i = 0; i < bankAbsolute.count; i++)
++      if (sameSymbol (base, bankAbsolute.item[i].name) && bankAbsolute.item[i].address == BANK_UNKNOWN)
++        return BANK_UNKNOWN;
++    return -1;
++  }
+   if (!*base) return off >= 0 && off <= 255 ? off : -1;
+-  for (size_t i = v.count; i--; )
+-    if (!strcmp (base, v.item[i].name)) return v.item[i].address < 0 ? -1 : v.item[i].address + off;
+-  if (!strncmp (base, "rbank", 5) && base[5] >= '0' && base[5] <= '3' && !base[6]) return (base[5] - '0') * 8 + off;
+-  const symbol *sym = directOperandSymbol (op);
++  if (strcmp (base, op) && (alias = binding (v, base))) {
++    int a = bindingAddress (alias);
++    return a >= 0 && off >= -a && off <= 255 - a ? a + off : BANK_UNKNOWN;
++  }
++  // The C declaration does not fix the export. Before the final
++  // replay, a later assignment can redirect even a C-only store.
++  if (relocateAssignments && *base == '_') return BANK_UNKNOWN;
++  int a = predefinedInput (base, bank_predefined (base, -1));
++  if (a == BANK_UNKNOWN) return a;
++  if (a >= 0) return off >= -a && off <= 255 - a ? a + off : BANK_UNKNOWN;
++  a = bank_base (base);
++  if (a == BANK_UNKNOWN) return a;
++  if (a >= 0) return a + off;
++  const symbol *sym = directOperandSymbol (base);
++  if (linkerDirect (sym)) return BANK_UNKNOWN;
+   if (sym && IS_SPEC (sym->etype) && SPEC_ABSA (sym->etype) &&
+-      (SPEC_SCLS (sym->etype) == S_SFR || SPEC_SCLS (sym->etype) == S_SBIT || SPEC_SCLS (sym->etype) == S_DATA || SPEC_SCLS (sym->etype) == S_IDATA))
++      (SPEC_SCLS (sym->etype) == S_SFR || SPEC_SCLS (sym->etype) == S_SBIT || SPEC_SCLS (sym->etype) == S_BIT || SPEC_SCLS (sym->etype) == S_DATA || SPEC_SCLS (sym->etype) == S_IDATA))
+     return SPEC_ADDR (sym->etype) + off;
+   for (size_t i = 0; i < bankAbsolute.count; i++)
+-    if (!strcmp (base, bankAbsolute.item[i].name)) return bankAbsolute.item[i].address + off;
++    if (sameSymbol (base, bankAbsolute.item[i].name))
++      return bankAbsolute.item[i].address < 0 ? bankAbsolute.item[i].address : bankAbsolute.item[i].address + off;
+   return -1;
+ }
+ 
+-// "name = expr", "name == expr" or "name .equ expr"
+-static bool bank_equate_parse (const char *line, char *name, char *expr)
++static int bank_address (const char *s, bankView v, bool bit)
++{
++  return bank_resolve (s, v, bit, true);
++}
++
++static equateKind equateDirective (const char *p, size_t len)
++{
++  if (len == 4 && !STRNCASECMP (p, ".equ", 4)) return EQUATE;
++  if (len == 7 && !STRNCASECMP (p, ".gblequ", 7)) return GLOBAL_EQUATE;
++  if (len == 7 && !STRNCASECMP (p, ".lclequ", 7)) return LOCAL_EQUATE;
++  return NOT_EQUATE;
++}
++
++// "name = expr", "name == expr", "name =: expr" and both directive forms.
++static equateKind bank_equate_parse (const char *line, char *name, char *expr)
+ {
+   const char *p = line;
+   while (isspace ((unsigned char)*p)) p++;
+   size_t n = strspn (p, "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.$");
+-  if (!n || n > SDCC_NAME_MAX) return false;
++  if (!n || n > SDCC_NAME_MAX) return NOT_EQUATE;
+   memcpy (name, p, n); name[n] = 0; p += n;
+   while (isspace ((unsigned char)*p)) p++;
+-  if (*p == '=') { p++; if (*p == '=') p++; }
+-  else if (!strncmp (p, ".equ", 4) && isspace ((unsigned char)p[4])) p += 4;
+-  else return false;
+-  size_t j = 0;
+-  for (; *p && *p != ';' && j + 1 < SDCC_NAME_MAX + 32; p++)
+-    if (!isspace ((unsigned char)*p)) expr[j++] = *p;
+-  expr[j] = 0;
+-  return true;
+-}
++  equateKind kind = equateDirective (name, n);
++  if (*p == '=') {
++    p++;
++    kind = *p == '=' ? GLOBAL_EQUATE : *p == ':' ? LOCAL_EQUATE : EQUATE;
++    if (kind != EQUATE) p++;
++  } else if (kind) {
++    size_t len = strspn (p, "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.$");
++    if (!len || len > SDCC_NAME_MAX) return NOT_EQUATE;
++    memcpy (name, p, len); name[len] = 0; p += len;
++    p += strspn (p, " \t");
++    if (*p++ != ',') return NOT_EQUATE;
++  } else {
++    // SDAS checks '=' before the opcode table but checks infix .equ
++    // only after an opcode miss. DEC .equ +0 is a two-byte DEC.
++    size_t len = strcspn (p, " \t;");
++    kind = equateDirective (p, len);
++    if (!kind || *name == '.' || mcs51IsOpcode (name, n)) return NOT_EQUATE;
++    p += len;
++  }
++  // SDAS resumes parsing after the expression. Do not turn "0x0 dec a"
++  // into a different literal or accept a truncated prefix as a value.
++  p += strspn (p, " \t");
++  const char *end = lineCodeEnd (p);
++  while (end > p && isspace ((unsigned char)end[-1])) end--;
++  size_t len = end - p;
++  if (len >= SDCC_NAME_MAX + 32) len = 0;
++  memcpy (expr, p, len);
++  expr[len] = 0;
++  return kind;
++}
++
++// An assignment binds a symbol even if more statements follow it.
++// Only a complete expression proves that this line emits no code.
++static bool bank_rhs (const char *expr)
++{
++  char base[SDCC_NAME_MAX + 1], *tail;
++  int off;
++  // A chain of literal terms is a single expression even when its
++  // value is outside our address model. Do not try to evaluate it.
++  const char *p = expr;
++  while (isdigit ((unsigned char)*p)) {
++    asmNumber (p, &tail);
++    if (tail == p) break;
++    p = tail + strspn (tail, " \t");
++    if (!*p) return true;
++    if (!strchr ("+-*/&|%^", *p)) break;
++    p++;
++    p += strspn (p, " \t");
++  }
++  asmNumber (expr, &tail);
++  return (tail != expr && !*tail) || parseSymAddr (expr, base, sizeof base, &off) ||
++    (isalpha ((unsigned char)*expr) && !expr[strspn (expr, "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.$")]);
++}
++
++int mcs51EquateSize (const char *line)
++{
++  char name[SDCC_NAME_MAX + 1], expr[SDCC_NAME_MAX + 32];
++  if (!bank_equate_parse (line, name, expr)) return -1;
++  // Assigning to dot moves the area cursor; .ds need not survive it.
++  return strcmp (name, ".") && bank_rhs (expr) ? 0 : 999;
++}
++
++// An event shared by both versions can have two different values.
++// Keep its position and name but publish neither value to other functions.
++static set *conditionalBindings;
+ 
+ static bool bank_equate (const char *line, bankEnv *env)
+ {
+   char name[SDCC_NAME_MAX + 1], expr[SDCC_NAME_MAX + 32];
+-  if (!line || !bank_equate_parse (line, name, expr)) return false;
++  equateKind kind = line ? bank_equate_parse (line, name, expr) : NOT_EQUATE;
++  if (!kind) return false;
++  if (isinSet (conditionalBindings, line)) {
++    bank_env_push (env, name, BANK_UNKNOWN);
++    return true;
++  }
+   bankView v = {env->item, env->count};
+   // Location-counter symbols (debug records) are code addresses; record one only to shadow an older data alias.
+-  if (!strcmp (expr, ".")) {
+-    size_t i = v.count;
+-    while (i-- && strcmp (v.item[i].name, name)) ;
+-    if (i == (size_t)-1) return true;
+-  }
+-  bank_env_push (env, name, bank_address (expr, v, false));
++  if (!strcmp (expr, ".") && !binding (v, name)) return true;
++  if (relocateAssignments) {
++    // A plain assignment does not clear S_GBL. Do not infer locality
++    // from a previous pass: .globl or -a can intervene. Expressions
++    // depending on a relocated symbol are not absolute literals.
++    const bankAlias *prev = binding (v, name);
++    if (kind == EQUATE && prev && prev->kind == GLOBAL_EQUATE) kind = GLOBAL_EQUATE;
++    char *end;
++    long a = asmNumber (expr, &end);
++    bank_env_push (env, name, end != expr && !*end && a >= 0 && a <= 255 ? a : BANK_UNKNOWN)->kind = kind;
++    return true;
++  }
++  // The compiler emits e.g. "ar7 = rbank0 + 0x07". Normalize only
++  // after proving that the entire RHS is one address expression.
++  if (strpbrk (expr, " \t")) {
++    char base[SDCC_NAME_MAX + 1]; int off;
++    if (parseSymAddr (expr, base, sizeof base, &off)) {
++      char *dest = expr;
++      for (const char *p = expr; *p; p++) if (!isspace ((unsigned char)*p)) *dest++ = *p;
++      *dest = 0;
++    } else *expr = 0;
++  }
++  // An equate is an expression, not an instruction. Even A can be rebound.
++  int addr = bank_resolve (expr, v, false, false);
++  // A previous pass can change even a predefined symbol used on the
++  // right. Before replay use only literals, established bindings and
++  // offsets from the ABI register banks.
++  if (!replayBindings && addr >= 0) {
++    char base[SDCC_NAME_MAX + 1]; int off;
++    if (!parseSymAddr (expr, base, sizeof base, &off) ||
++        (*base && !binding (v, base) && bank_base (base) < 0))
++      addr = BANK_UNKNOWN;
++  }
++  bank_env_push (env, name, addr);
+   return true;
++}
++
++// Keep the emitted expressions, not just their provisional values. SDAS
++// installs predefined symbols once and rewinds the input between passes.
++static set *bindings;
++static size_t bindingCount;
++static bool opaqueBindings;
++
++// A reserve directive advances the current area, not the symbol table.
++// Only classify complete literal reservations in CODE. In particular,
++// changing the DATA cursor can invalidate an earlier allocation proof.
++static bool codeDirective (const char *text, size_t n, bool replay)
++{
++  const char *arg = text + n;
++  arg += strspn (arg, " \t");
++  if (n == 5 && !STRNCASECMP (text, ".area", n)) {
++    const char *p = arg + strspn (arg, "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.$");
++    if (p == arg) return false;
++    p += strspn (p, " \t");
++    if (!STRNCASECMP (p, "(CODE)", 6)) p += 6;
++    else if (replay && !STRNCASECMP (p, "(ABS,CODE)", 10)) p += 10;
++    else return false;
++    return p + strspn (p, " \t") == lineCodeEnd (p);
++  }
++  // Data and listing control. SDAS rejects anything left after the data
++  // and skips the rest of a listing line, so no second statement can hide.
++  static const char *const neutral[] = {".byte", ".db", ".fcb", ".word", ".dw", ".fdb",
++    ".ascii", ".ascis", ".asciz", ".str", ".strs", ".strz", ".fcc", ".title", ".sbttl", ".list", ".nlist", ".page"};
++  for (size_t i = 0; i < sizeof neutral / sizeof *neutral; i++)
++    if (n == strlen (neutral[i]) && !STRNCASECMP (text, neutral[i], n)) return true;
++  // Exporting a name does not bind it, but -N makes locality matter.
++  if (n == 6 && !STRNCASECMP (text, ".globl", n)) return !relocateAssignments;
++  // A literal .org in an absolute area changes dot, not a binding.
++  // Permit replay across it, never insertion by an external rule.
++  static const char *const reserve[] = {".ds", ".blkb", ".rmb", ".rs", ".blkw", ".org"};
++  for (size_t i = 0; i < sizeof reserve / sizeof *reserve; i++)
++    if (n == strlen (reserve[i]) && !STRNCASECMP (text, reserve[i], n)) {
++      char *end;
++      long count = asmNumber (arg, &end);
++      if (!replay && !strcmp (reserve[i], ".org")) return false;
++      return isdigit ((unsigned char)*arg) && end != arg && count >= 0 && count <= 65535 / (n == 5 && !STRNCASECMP (text, ".blkw", n) ? 2 : 1) &&
++        end + strspn (end, " \t") == lineCodeEnd (arg);
++    }
++  return false;
++}
++
++// The caller has already handled labels and assignments.
++static bool bindingNeutral (const char *text, bool replay)
++{
++  // A directive or a second statement can hide an assignment, change
++  // the radix or change which statements SDAS will execute.
++  // Inspect the emitted statement, not its iCode: replacement lines
++  // can inherit the iCode of a completely different instruction.
++  size_t n = strcspn (text, " \t;");
++  return !memchr (text, '=', lineCodeEnd (text) - text) &&
++    (mcs51IsOpcode (text, n) || (*text == '.' && codeDirective (text, n, replay)));
++}
++
++// Even without peephole optimization, the next function needs to know
++// whether the preceding text might have changed an assembler binding.
++static void recordBinding (const char *text)
++{
++  const char *line = text;
++  if (opaqueBindings) return;
++  text += strspn (text, " \t");
++  const char *label;
++  int len;
++  if (isLabelDefinition (text, &label, &len, false)) {
++    if (!options.nopeep && !sdasLocal (label, len)) {
++      // A bare name shadows a direct address but is not a reassignment.
++      addSetHead (&bindings, Safe_strndup (label, len));
++      bindingCount++;
++    }
++    text = sdasAfterLabel (label, len);
++    text += strspn (text, " \t");
++  }
++  if (!*text || *text == ';') return;
++  int size = mcs51EquateSize (text);
++  if (size == 0) {
++    if (options.nopeep) return;
++    char *copy = addSetHead (&bindings, Safe_strdup (text));
++    // The text in the history outlives the original instruction list.
++    replaceSetItem (conditionalBindings, (void *)line, copy);
++    bindingCount++;
++    return;
++  }
++  if (size > 0 || !bindingNeutral (text, true)) opaqueBindings = true;
++}
++
++size_t mcs51BindingCount (void)
++{
++  return bindingCount;
++}
++
++// On MCS51 SDCCglue appends static objects after the function lists.
++// Those lists contributed their events already, including pending frames.
++static size_t codeEnd;
++
++static void generatedBindings (memmap *map, bankEnv *env)
++{
++  if (!map || !dbuf_is_initialized (&map->oBuf)) return;
++  // Only the default DATA area has SDLD's DSEG packing guarantee.
++  bool dseg = map == data && (!options.data_seg || !strcmp (options.data_seg, DATA_NAME));
++  size_t start = map == code ? codeEnd : 0;
++  if (start == dbuf_get_length (&map->oBuf)) return;
++  wassert (start < dbuf_get_length (&map->oBuf));
++  for (const char *p = dbuf_c_str (&map->oBuf) + start; *p; ) {
++    size_t n = strcspn (p, "\n");
++    // Static names and their assignments start in column zero. Do not
++    // interpret the contents of a string literal in an .ascii directive.
++    if (map == code ? (*p == '_') : memchr (p, '=', n) != NULL) {
++      char *line = Safe_strndup (p, n);
++      if (map == code) recordBinding (line);
++      else bank_equate (line, env);
++      Safe_free (line);
++    }
++    // emitRegularMap emits the storage immediately after its label.
++    // Extern declarations and skipped locals do not allocate anything.
++    const char *name;
++    int len;
++    if ((dseg || map == bit) && *p == '_' && isLabelDefinition (p, &name, &len, false) && len < SDAS_KEY &&
++        sdasAfterLabel (name, len) == p + n && !strncmp (p + n, "\n\t.ds ", 6)) {
++      char *end;
++      long bytes = strtol (p + n + 6, &end, 10);
++      if (*end == '\n' && bytes > 0 && bytes <= 0x80) {
++        char base[SDCC_NAME_MAX + 1];
++        memcpy (base, name, len);
++        base[len] = 0;
++        bank_env_push (map == bit ? &bankBit : &bankData, base, bytes);
++      }
++    }
++    p += n + (p[n] != 0);
++  }
++}
++
++static size_t bodyStart;
++static void bank_data (const symbol *sym);
++
++// Reuse the lexical lookup and instruction effects with the prefix at
++// the actual point of use on pass 2. One entry per event in each pass.
++bool mcs51CloseBindings (bool needed)
++{
++  if (needed) generatedBindings (code, NULL);
++  if (bindings) bindings = reverseSet (bindings);
++  bank_env_clear (&bankAliases);
++  bank_env_clear (&bankAbsolute);
++  bank_env_clear (&bankData);
++  bank_env_clear (&bankBit);
++  bankAsmFree = false;
++  bankEntry = 15;
++  bankView none = {NULL, 0};
++  bankScope = none;
++  replayBindings = needed && !opaqueBindings;
++  if (replayBindings) {
++    bankEnv pre = {0};
++    memmap *maps[] = {idata, d_abs, i_abs, bit, pdata, xdata, x_abs, xidata, xconst, home};
++    generatedBindings (sfr, &pre);
++    generatedBindings (sfrbit, &pre);
++    generatedBindings (data, &pre);
++    generatedBindings (initialized, &pre);
++    for (namedspacemap *nm = namedspacemaps; nm; nm = nm->next) generatedBindings (nm->map, &pre);
++    for (size_t i = 0; i < sizeof maps / sizeof *maps; i++) generatedBindings (maps[i], &pre);
++    // An extern declaration promises the same placement as our own DSEG.
++    memmap *direct[] = {data, bit};
++    for (size_t i = 0; i < sizeof direct / sizeof *direct; i++)
++      for (symbol *sym = setFirstItem (direct[i]->syms); sym; sym = setNextItem (direct[i]->syms))
++        if (IS_EXTERN (sym->etype)) bank_data (sym);
++    for (unsigned pass = 0; pass < 3; pass++) {
++      if (pass == 2) {
++        exportEnd = bankAliases.count;
++        // The generated .globl preamble can promote a local from a
++        // preceding pass. Never carry proof of locality across it.
++        if (relocateAssignments)
++          for (size_t i = 0; i < exportEnd; i++)
++            if (bankAliases.item[i].kind == LOCAL_EQUATE) bankAliases.item[i].kind = EQUATE;
++      }
++      for (size_t i = 0; i < pre.count; i++)
++        bank_env_push (&bankAliases, pre.item[i].name, pre.item[i].address)->kind = pre.item[i].kind;
++      bodyStart = bankAliases.count;
++      for (set *item = bindings; item; item = item->next)
++        if (!bank_equate (item->item, &bankAliases)) bank_env_push (&bankAliases, item->item, BANK_LABEL);
++      if (bankAliases.count - bodyStart != bindingCount) opaqueBindings = true;
++    }
++    bank_env_clear (&pre);
++    Safe_free (pre.item);
++  }
++  deleteSet (&conditionalBindings);
++  for (set *item = bindings; item; item = item->next) Safe_free (item->item);
++  deleteSet (&bindings);
++  return !opaqueBindings;
++}
++
++// Move the function's physical object facts, including linker-bound SFRs.
++// The assembler environment is separate and must be reconstructed at use.
++bankEnv mcs51TakeObjects (void)
++{
++  bankEnv objects = bankAbsolute;
++  bankAbsolute = (bankEnv){0};
++  return objects;
++}
++
++void mcs51FrameScope (size_t prefix, bankEnv objects)
++{
++  bank_env_clear (&bankAbsolute);
++  Safe_free (bankAbsolute.item);
++  bankAbsolute = objects;
++  bankEntryCount = opaqueBindings ? 0 : bodyStart + prefix;
++  wassert (bankEntryCount <= bankAliases.count);
++  bankEpoch++;
++}
++
++// The late choice must not change the order of binding events. An
++// external rule can rewrite even a zero-width assignment.
++static const lineNode *nextBinding (const lineNode *p)
++{
++  for (; p; p = p->next) {
++    if (p->isDebug || p->isComment) continue;
++    const char *name;
++    int n;
++    if (isLabelDefinition (p->line, &name, &n, false)) {
++      if (!sdasLocal (name, n)) return p;
++      continue;
++    }
++    if (mcs51EquateSize (p->line) >= 0 || p->line[strspn (p->line, " \t")] == '.') return p;
++  }
++  return NULL;
++}
++
++// Join only aligned assignments. For a change in name, visibility or
++// event count, the caller must use an unconditional version instead.
++bool mcs51JoinBindings (const lineNode *a, const lineNode *b)
++{
++  set *changed = NULL;
++  for (;;) {
++    a = nextBinding (a);
++    b = nextBinding (b);
++    if (!a || !b) {
++      if (a != b) break;
++      mergeSets (&conditionalBindings, changed);
++      return true;
++    }
++    if (strcmp (a->line, b->line)) {
++      char x[SDCC_NAME_MAX + 1], y[SDCC_NAME_MAX + 1], rhs[SDCC_NAME_MAX + 32];
++      if (relocateAssignments || mcs51EquateSize (a->line) != 0 || mcs51EquateSize (b->line) != 0) break;
++      equateKind kind = bank_equate_parse (a->line, x, rhs);
++      if (kind != bank_equate_parse (b->line, y, rhs) || !sameSymbol (x, y)) break;
++      addSetHead (&changed, b->line);
++    }
++    a = a->next;
++    b = b->next;
++  }
++  deleteSet (&changed);
++  return false;
++}
++
++void mcs51AssumeInputs (bankEnv *env)
++{
++  assumptions = env;
++  bankEpoch++;
++  peepLineGeneration++;
++}
++
++bool mcs51CheckInputs (bankEnv *env, bool known)
++{
++  bankView v = {bankAliases.item, bankEntryCount};
++  for (size_t k = 0; known && k < env->count; k++) {
++    const bankAlias *expected = &env->item[k];
++    if (expected->address == BANK_LABEL) {
++      // An absent name is resolved by the linker. A definition in this
++      // unit must be a label, never an assignment, on every pass.
++      for (size_t i = 0; i < bankAliases.count; i++) {
++        const bankAlias *a = &bankAliases.item[i];
++        if (a->address != BANK_LABEL && sameSymbol (a->name, expected->name)) {
++          known = false;
++          break;
++        }
++      }
++      continue;
++    }
++    const bankAlias *actual = binding (v, expected->name);
++    if (actual && bindingAddress (actual) != expected->address) known = false;
++  }
++  bank_env_clear (env);
++  Safe_free (env->item);
++  *env = (bankEnv){0};
++  return known;
++}
++
++// Replace this function's provisional equates with the ones SDAS will
++// actually see, including definitions inserted or removed by a rule.
++void mcs51BankEnd (const lineNode *head)
++{
++  if (codeOutBuf == &code->oBuf) codeEnd = dbuf_get_length (codeOutBuf);
++  while (bankAliases.count > bankEntryCount)
++    Safe_free (bankAliases.item[--bankAliases.count].name);
++  for (; head; head = head->next)
++    if (!head->isComment && !head->isDebug)
++      {
++        bank_equate (head->line, &bankAliases);
++        if (codeOutBuf == &code->oBuf) recordBinding (head->line);
++      }
+ }
+ 
+ static int bank_number (unsigned mask)
+@@ -215,10 +792,11 @@
+ 
+ static void bank_data (const symbol *sym)
+ {
+-  if (!*sym->rname || !sym->etype || !IS_SPEC (sym->etype) || SPEC_ABSA (sym->etype) || IS_EXTERN (sym->etype) ||
++  if (!*sym->rname || !sym->etype || !IS_SPEC (sym->etype) || SPEC_ABSA (sym->etype) ||
+       sym->psbase || sym->onStack || IS_FUNC (sym->type)) return;
+   const memmap *map = SPEC_OCLS (sym->etype);
+-  if (map && (map == data || map == overlay)) {
++  if (map && map == bit) bank_env_push (&bankBit, sym->rname, !linkerDirect (sym));
++  else if (map && (map == data || map == overlay)) {
+     unsigned size = getSize (sym->type);
+     if (size && size <= 0x80) bank_env_push (&bankData, sym->rname, size);
+   }
+@@ -232,16 +810,44 @@
+     if (sym->isspilt && SPIL_LOC (op)) bank_data (SPIL_LOC (op));
+   } else
+     bank_data (sym);
+-  if (*sym->rname && sym->etype && IS_SPEC (sym->etype) && SPEC_ABSA (sym->etype) &&
+-      (SPEC_SCLS (sym->etype) == S_SFR || SPEC_SCLS (sym->etype) == S_SBIT || SPEC_SCLS (sym->etype) == S_DATA || SPEC_SCLS (sym->etype) == S_IDATA))
+-    {
+-      bank_env_push (&bankAbsolute, sym->rname, SPEC_ADDR (sym->etype));
+-      // SP named in C can move the stack anywhere, including over the reserved bank.
+-      if (SPEC_SCLS (sym->etype) == S_SFR && SPEC_ADDR (sym->etype) == 0x81) stackMayAlias = true;
+-      // PSW byte or its RS1/RS0 bits: the function may select another bank in C
+-      if (SPEC_ADDR (sym->etype) == (SPEC_SCLS (sym->etype) == S_SBIT ? 0xd3 : 0xd0) || (SPEC_SCLS (sym->etype) == S_SBIT && SPEC_ADDR (sym->etype) == 0xd4))
+-        bankPswC = true;
+-    }
++  if (!sym->etype || !IS_SPEC (sym->etype)) return;
++  int space = SPEC_SCLS (sym->etype);
++  // A prior function can have rebound this C operand. Let the ordinary
++  // instruction transfer decide which writes actually change the bank.
++  if (*sym->rname && binding ((bankView){bankAliases.item, bankAliases.count}, sym->rname)) bankPswC = true;
++  if (linkerDirect (sym))
++    {
++      bankPswC = true;
++      stackMayAlias |= space == S_SFR;
++      if (*sym->rname) bank_env_push (&bankAbsolute, sym->rname, BANK_UNKNOWN);
++      return;
++    }
++  if (!SPEC_ABSA (sym->etype)) return;
++  unsigned base = SPEC_ADDR (sym->etype);
++  if (space == S_SFR)
++    {
++      unsigned size = getSize (sym->type);
++      for (unsigned i = 0; i < size; i++)
++        {
++          int addr = mcs51SfrByte (sym, i);
++          if (addr >= 0 && addr < 0x80) volatileData = bitVectSetBit (volatileData, addr);
++          stackMayAlias |= addr < 0 || addr == 0x81;
++          bankPswC |= addr < 0 || addr == 0xd0;
++        }
++      // The packed address itself is not a direct byte.
++      if (size != 1) return;
++    }
++  else if (space == S_SBIT || space == S_BIT)
++    bankPswC |= base == 0xd3 || base == 0xd4;
++  else if (space == S_DATA)
++    {
++      // Out-of-range __data is diagnosed but still addressed directly.
++      unsigned size = getSize (sym->type);
++      stackMayAlias |= base <= 0x81 && 0x81 - base < size;
++      bankPswC |= base <= 0xd0 && 0xd0 - base < size;
++    }
++  else if (space != S_IDATA) return;
++  if (*sym->rname) bank_env_push (&bankAbsolute, sym->rname, base);
+ }
+ 
+ static bool preserveLayout;
+@@ -270,17 +876,14 @@
+       const char *p = line, *label;
+       int n;
+       if (isLabelDefinition (p, &label, &n, false))
+-        {
+-          p = label + n + 1;
+-          if (*p == ':') p++;
+-        }
++        p = sdasAfterLabel (label, n);
+       while (isspace ((unsigned char)*p)) p++;
+       if (!*p) continue;
+       if (bank_equate_parse (p, name, expr))
+         {
+           char *tail;
+           asmNumber (expr, &tail);
+-          if (tail == expr || *tail) return true;
++          if (!strcmp (name, ".") || tail == expr || *tail) return true;
+           continue;
+         }
+       // Admit simple operands only. In particular, @a+pc reads the code
+@@ -323,15 +926,45 @@
+   return preserveLayout;
+ }
+ 
++// A C call restores the caller's bank. Inline assembly or explicit
++// accesses to PSW and its selector bits require a separate proof.
++static bool bank_stable (void)
++{
++  return bankAsmFree && !bankPswC && !relocateAssignments;
++}
++
+ void mcs51BankBegin (const iCode *lic)
+ {
+   // Local and compiler-generated objects are not necessarily in SymbolTab under their assembler names.
+-  bool asmFree = true;
++  // -Wa fields are joined with spaces, not passed as individual argv
++  // entries. An SDAS -I or -o+ consumes only the rest of its own word.
++  foldSymbols = relocateAssignments = preserveLayout = false;
++  for (const set *opt = asmOptionsSet; opt; opt = opt->next) {
++    const char *p = opt->item;
++    // Do not guess how the host shell expands nonliteral arguments.
++    if (strpbrk (p, "\"'`$%&|<>^!;*?()\r\n")) preserveLayout = true;
++    while (*p) {
++      p += strspn (p, " \t");
++      const char *end = p + strcspn (p, " \t");
++      if (*p == '-')
++        for (p++; p < end && *p != 'I'; p++) {
++          if (*p == '+' && (p[-1] == 'o' || p[-1] == 'O')) break;
++          foldSymbols |= *p == 'z' || *p == 'Z';
++          relocateAssignments |= *p == 'N';
++        }
++      p = end;
++    }
++  }
++  replayBindings = false;
++  // An opaque prefix can redirect a direct store even in a C-only body.
++  preserveLayout |= opaqueBindings;
++  bool asmFree = !preserveLayout;
+   bank_env_clear (&bankAbsolute);
+   bank_env_clear (&bankData);
++  bank_env_clear (&bankBit);
++  bitVectClear (volatileData);
+   bankPswC = false;
+   stackMayAlias = false;
+-  preserveLayout = false;
+   for (; lic; lic = lic->next) {
+     if (lic->op == INLINEASM) {
+       asmFree = false;
+@@ -340,112 +973,128 @@
+     bank_object (lic->left); bank_object (lic->right); bank_object (lic->result);
+   }
+   bankAsmFree = asmFree;
++  checkInputs = options.asmpeep && !bankAsmFree;
+   stackMayAlias |= preserveLayout;
+   bankEntryCount = bankAliases.count;
+   bankEntry = currFunc && !IFFUNC_ISNAKED (currFunc->type) && !IFFUNC_ISISR (currFunc->type) ? 1u << FUNC_REGBANK (currFunc->type) : 15;
+-  // Generated code selects another bank only around a call and restores it right after (genCall swapBanks),
+-  // so without inline assembly every label of a function is entered in the bank of the function.
+-  bankLabel = asmFree && !bankPswC ? bankEntry : 15;
++  bankLabel = bank_stable () ? bankEntry : 15;
+   bankCurrent = bankEntry;
+   bankFirstLabel = true;
+   bankEpoch++;
+ }
+ 
+-// Writing these assembler SFR names never changes PSW; rs0/rs1 are resolved by bank_address.
+-static bool bank_other_sfr (const char *s)
+-{
+-  static const char *const names[] = {"sp", "dpl", "dph", "dps", "dpx", "b", "acc", "ie", "ip", "p0", "p1", "p2", "p3", "scon", "sbuf", "tcon", "tmod",
+-    "tl0", "tl1", "th0", "th1", "pcon", "ea", "es", "et0", "et1", "ex0", "ex1", "tr0", "tr1", "tf0", "tf1", "ie0", "ie1", "it0", "it1", "ri", "ti", "ren",
+-    "sm0", "sm1", "sm2", "tb8", "rb8", "p", "ov", "ac", "f0", "f1"};
+-  for (size_t i = 0; i < sizeof (names) / sizeof (*names); i++) if (!strcmp (s, names[i])) return true;
+-  return false;
+-}
+-
+ // An in-object byte of linker-allocated DATA cannot address an SFR.
+-static bool bank_data_offset (const char *op, bankView v)
++static bool bank_data_byte (const char *op, bankView v, int minimum)
+ {
+   char base[SDCC_NAME_MAX + 1];
+   int off;
+-  if (!bankAsmFree || *op != '(' || !parseSymAddr (op, base, sizeof (base), &off) || base[0] != '_' || off <= 0 || off >= 0x80)
++  if (!parseSymAddr (op, base, sizeof (base), &off) || base[0] != '_' || off < minimum || off >= 0x80)
+     return false;
+-  for (size_t i = v.count; i--; )
+-    if (!strcmp (base, v.item[i].name)) return false;
++  if (binding (v, base)) return false;
+   for (size_t i = 0; i < bankAbsolute.count; i++)
+-    if (!strcmp (base, bankAbsolute.item[i].name)) return false;
++    if (sameSymbol (base, bankAbsolute.item[i].name)) return false;
+   for (size_t i = 0; i < bankData.count; i++)
+-    if (!strcmp (base, bankData.item[i].name)) return off < bankData.item[i].address;
++    if (sameSymbol (base, bankData.item[i].name)) return off < bankData.item[i].address;
+   return false;
+ }
+ 
+-static unsigned bank_transfer (unsigned in, const char *line, bankView v, bool *barrier)
+-{
+-  lineNode node = {0}; node.line = (char *)line;
+-  char inst[16], dst[SDCC_NAME_MAX + 32], src[SDCC_NAME_MAX + 32];
+-  const char *p = line;
+-  while (isspace ((unsigned char)*p)) p++;
+-  size_t n = strcspn (p, " \t;");
+-  if (!n || n >= sizeof (inst) || *p == ';') return in;
+-  memcpy (inst, p, n); inst[n] = 0;
++// SDLD keeps BSEG in bytes 0x20..0x2F. An external __bit can be a port
++// pin. A bit of A, B or PSW should be an __sbit, but nothing checks the
++// other module, so only a bit allocated here proves that RS is unchanged.
++static bool bank_bit (const char *op, bankView v, bool allocated)
++{
++  if (binding (v, op) || (relocateAssignments && !replayBindings)) return false;
++  for (size_t i = 0; i < bankAbsolute.count; i++)
++    if (bankAbsolute.item[i].address != BANK_UNKNOWN && sameSymbol (op, bankAbsolute.item[i].name)) return false;
++  for (size_t i = 0; i < bankBit.count; i++)
++    if ((bankBit.item[i].address || !allocated) && sameSymbol (op, bankBit.item[i].name)) return true;
++  return false;
++}
++
++static bool bank_data_offset (const char *op, bankView v)
++{
++  return bankAsmFree && *op == '(' && bank_data_byte (op, v, 1);
++}
++
++// The runtime stack cursors live in DSEG (mcs51-common).
++static bool stackCursor (const char *op)
++{
++  return !strcmp (op, "bp") || !strcmp (op, "bpx") || !strcmp (op, "spx");
++}
++
++// Runtime calls with bank effects modeled by the tracker and scan4op.
++bool mcs51BankHelper (const char *target)
++{
++  return target && (!strcmp (target, "__gptrget") || !strcmp (target, "__gptrput") || !strcmp (target, "__decdptr"));
++}
++
++// A possible direct write to SP is sticky along a path. The streaming
++// tracker has no edges yet and keeps the function-wide upper bound.
++static unsigned bank_transfer (unsigned in, const char *line, bankView v, bankEffect *effect, bool *stack, const bankFact *f, bool edit)
++{
++  const char *args[2];
++  const char *inst = mcs51DataOperands (line, args);
++  if (!inst) {
++    if (mcs51EquateSize (line) == 0) return in;
++    *stack = true;
++    *effect = BANK_CLOBBER; return 15;
++  }
+   // A called C function returns in the bank it was entered with: callers select the callee bank and restore their own.
+   // A local label, or any target in a function with inline assembly, may be code that selects another bank.
+   if (!strcmp (inst, "lcall") || !strcmp (inst, "acall")) {
++    lineNode node = {0}; node.line = (char *)line;
+     const char *target = lineArg (&node, 0);
+-    if (bankAsmFree && target && !memchr (target, '$', argEnd (target) - target)) return in;
+-    *barrier = true; return 15;
+-  }
+-  if (!strcmp (inst, "jmp")) { *barrier = true; return 15; }
+-  if (strcmp (inst, "mov") && strcmp (inst, "movx") && strcmp (inst, "movc") && strcmp (inst, "push") && strcmp (inst, "pop") &&
+-      strcmp (inst, "inc") && strcmp (inst, "dec") && strcmp (inst, "anl") && strcmp (inst, "orl") && strcmp (inst, "xrl") &&
+-      strcmp (inst, "add") && strcmp (inst, "addc") && strcmp (inst, "subb") && strcmp (inst, "mul") && strcmp (inst, "div") &&
+-      strcmp (inst, "xch") && strcmp (inst, "xchd") && strcmp (inst, "setb") && strcmp (inst, "clr") && strcmp (inst, "cpl") &&
+-      strcmp (inst, "rl") && strcmp (inst, "rr") && strcmp (inst, "rlc") && strcmp (inst, "rrc") && strcmp (inst, "swap") &&
+-      strcmp (inst, "da") && strcmp (inst, "nop") && strcmp (inst, "sjmp") && strcmp (inst, "ljmp") && strcmp (inst, "ajmp") &&
+-      strcmp (inst, "jz") && strcmp (inst, "jnz") && strcmp (inst, "jc") && strcmp (inst, "jnc") && strcmp (inst, "jb") &&
+-      strcmp (inst, "jnb") && strcmp (inst, "jbc") && strcmp (inst, "cjne") && strcmp (inst, "djnz") && strcmp (inst, "ret") && strcmp (inst, "reti")) {
+-    const char *label; int len;
+-    char name[SDCC_NAME_MAX + 1], expr[SDCC_NAME_MAX + 32];
+-    if (isLabelDefinition (line, &label, &len, false) || bank_equate_parse (line, name, expr)) return in;
+-    *barrier = true; return 15;
+-  }
+-  bool bit = !strcmp (inst, "setb") || !strcmp (inst, "clr") || !strcmp (inst, "cpl") || !strcmp (inst, "jbc");
+-  const char *first = lineArg (&node, 0), *second = lineArg (&node, 1);
+-  if (!first) return in;
+-  bool haveSrc = bank_operand (second, src, sizeof (src));
+-  if (!bank_operand (first, dst, sizeof (dst)) || (second && !haveSrc)) {
+-    // Even an unparsed expression can be a write to SP.
+-    stackMayAlias = true;
+-    *barrier = true; return 15;
+-  }
+-  if (!strcmp (inst, "mov") && haveSrc && (!strcmp (src, "c") || !strcmp (src, "cy"))) bit = true;
++    // A replacement can inherit an unrelated CALL iCode. A relocatable
++    // label alone says nothing about RS on return from assembler code.
++    if (bankAsmFree && target && !memchr (target, '$', argEnd (target) - target) &&
++        (!f || !f->line->externalRule || mcs51BankHelper (target))) return in;
++    *effect = BANK_CLOBBER; return 15;
++  }
++  if (!strcmp (inst, "jmp")) { *effect = BANK_CLOBBER; return 15; }
++  // Branch targets are not data. The only two-destination instructions
++  // exchange A with operand 1; only the other operand can name PSW.
++  if (!args[0] || mcs51OperandIsReadOnly (inst, 0)) return in;
++  char data[2][SDCC_NAME_MAX + 32] = {{0}};
++  for (int i = 0; i < 2 && args[i]; i++)
++    if (!bank_operand (args[i], data[i], sizeof data[i])) {
++      *stack = true;
++      *effect = BANK_CLOBBER; return 15;
++    }
++  bool bit = mcs51AccessWidth (inst, data[0], data[1]) == 1;
++  const char *dst = args[1] && !mcs51OperandIsReadOnly (inst, 1) ? data[1] : data[0];
++  const char *src = data[1];
++  // SDAS register and indirect modes do not look up a direct symbol.
++  if (*dst == '@' || mcs51Rn (dst) || mcs51Carry (dst) || !STRCASECMP (dst, "a") ||
++      !STRCASECMP (dst, "dptr") || !STRCASECMP (dst, "ab")) return in;
+   int addr = bank_address (dst, v, bit);
+-  if (!strcmp (inst, "xch") && haveSrc) {
+-    // XCH writes its second operand too. Check that address, not A.
+-    strcpy (dst, src);
+-    addr = bank_address (dst, v, false);
+-  }
+-  bool writes = !strcmp (inst, "mov") || !strcmp (inst, "pop") || !strcmp (inst, "inc") || !strcmp (inst, "dec") ||
+-    !strcmp (inst, "anl") || !strcmp (inst, "orl") || !strcmp (inst, "xrl") || !strcmp (inst, "xch") || !strcmp (inst, "djnz") || bit;
++  if (bit && addr < 0 && bank_bit (dst, v, true)) return in;
++  // A write to an unresolved byte or bit can change RS on either edge.
++  if (addr == BANK_UNKNOWN) {
++    if (!bit) *stack = true;
++    *effect = BANK_CLOBBER; return 15;
++  }
+   // SP writes can put even the reserved register bank under PUSH or CALL.
+   // Generated code moves SP only within the linker-allocated stack (frames,
+   // pushes). Inline assembler or external rules may set it anywhere.
+-  if (writes && !bit && addr == 0x81 && (!bankAsmFree || options.peep_file)) stackMayAlias = true;
+-  if (writes && addr < 0 && dst[0] != '@' && !(dst[0] == 'r' && dst[1] >= '0' && dst[1] <= '7' && !dst[2]) &&
+-      strcmp (dst, "a") && strcmp (dst, "b") && strcmp (dst, "dptr") && strcmp (dst, "c") && strcmp (dst, "cy") && !bank_other_sfr (dst)) {
++  if (!bit && addr == 0x81 && (!bankAsmFree || options.peep_file || strcmp (dst, "sp"))) *stack = true;
++  if (addr < 0) {
++    // An external rule may introduce symbols not present in the C unit.
++    if (edit && !bit && !bank_data_byte (dst, v, 0)) *stack = true;
+     const symbol *sym = directOperandSymbol (dst);
+-    // The ABI frame pointer is a DSEG byte (mcs51-common/bp.s), not PSW.
+-    // Keep DATA alias invalidation in bank_update, including for bp.
+-    if (!bit && bankAsmFree && !strcmp (dst, "bp")) return in;
+-    // Without inline assembly every other C name is a relocatable object: direct DATA addresses below 0x80, never PSW.
++    // A shadowing equate took precedence above. Keep DATA invalidation
++    // in bank_update.
++    if (!bit && bankAsmFree && stackCursor (dst)) return in;
++    // Linker-bound direct operands and shadowing equates were handled above.
+     // Do not assume DATA is separate from registers of an unknown or explicitly selected bank.
+     if (!sym && !(bankAsmFree && dst[0] == '_') && (bit || in == 15 || in != bankEntry || !bank_data_offset (dst, v))) {
+-      if (!bit) stackMayAlias = true;
+-      *barrier = true; return 15;
+-    }
+-  }
+-  if (!writes || !((!bit && addr == 0xd0) || (bit && (addr == 0xd3 || addr == 0xd4)))) return in;
+-  *barrier = true;
++      if (!bit) *stack = true;
++      *effect = BANK_CLOBBER; return 15;
++    }
++  }
++  if (bit ? addr != 0xd3 && addr != 0xd4 : addr != 0xd0) return in;
++  *effect = !strcmp (inst, "xch") ? BANK_EXCHANGE : BANK_SELECT;
+   int imm = -1;
+-  if (haveSrc && src[0] == '#') {
++  if (src[0] == '#') {
+     char *end; long val = asmNumber (src + 1, &end);
+     if (end != src + 1 && !*end && val >= 0 && val <= 255) imm = val;
+   }
+@@ -491,16 +1140,61 @@
+ static bool bank_symbol (const char *s, size_t n)
+ {
+   // SDAS reads $$, $#, $& and $% as radix prefixes of a number. SDCC names never start with $.
+-  if (!n || *s == '$' || (isdigit ((unsigned char)*s) && s[n - 1] != '$')) return false;
++  if (!n || *s == '$') return false;
++  if (isdigit ((unsigned char)*s)) return sdasLocal (s, n);
+   for (size_t i = 0; i < n; i++) if (!isalnum ((unsigned char)s[i]) && s[i] != '_' && s[i] != '$') return false;
+   return true;
+ }
+ 
+-static bankFact *bank_label_fact (const char *s, size_t n)
+-{
++// A direct transfer has one target after the opcode's data operands.
++// A comma inside a constant or a comment is not an operand separator.
++// Do not turn a prefix of an expression into a control-flow edge.
++static const char *rtrack_jump_label (const char *line, size_t *len)
++{
++  const char *args[2];
++  if (!mcs51DataOperands (line, args)) return NULL;
++  const char *p = line + strcspn (line, " \t;");
++  if (args[0]) {
++    p = lineDelimiter (args[1] ? args[1] : args[0], ',');
++    if (*p != ',') return NULL;
++    p++;
++  }
++  p += strspn (p, " \t");
++  *len = strcspn (p, " \t;");
++  const char *tail = p + *len + strspn (p + *len, " \t");
++  return (!*tail || *tail == ';') && bank_symbol (p, *len) ? p : NULL;
++}
++
++// A C call to a number enters another function at a fixed address.
++static bool numericTarget (const char *line)
++{
++  if (strncmp (line, "lcall", 5) && strncmp (line, "ljmp", 4)) return false;
++  const char *p = line + strcspn (line, " \t");
++  p += strspn (p, " \t");
++  char *end;
++  asmNumber (p, &end);
++  end += strspn (end, " \t");
++  return isdigit ((unsigned char)*p) && (!*end || *end == ';');
++}
++
++static bool bank_reassigned (const char *s, size_t n)
++{
++  if (n >= SDAS_KEY) return true;
++  for (size_t i = bankCache.env.count; i--; )
++    if (bankCache.env.item[i].address != BANK_LABEL && symbolToken (s, n, bankCache.env.item[i].name)) return true;
++  return false;
++}
++
++static bankFact *bank_label_fact (const bankFact *from, const char *s, size_t n)
++{
++  bool local = sdasLocal (s, n);
++  if (local) s = sdasLabelKey (s, &n);
+   for (size_t h = bank_hash (s, n) & (bankCache.slots - 1); bankCache.labelSlot[h]; h = (h + 1) & (bankCache.slots - 1)) {
+     bankFact *f = &bankCache.fact[bankCache.labelSlot[h] - 1];
+-    if ((size_t)f->labelLen == n && !strncmp (f->label, s, n)) return f;
++    if ((local && f->line->labelScope != from->line->labelScope) || (size_t)f->labelLen != n || strncmp (f->label, s, n)) continue;
++    // Only named labels can be reassigned. Misses need no alias search.
++    if (!local && bank_reassigned (s, n)) return NULL;
++    return f;
+   }
+   return NULL;
+ }
+@@ -509,7 +1203,7 @@
+ // replacements free them) or iCode annotations (which can be reassigned).
+ void mcs51RecordTable (lineNode *first, lineNode *dispatch, unsigned count)
+ {
+-  if (!bankAsmFree || bankPswC || !count || !first || !dispatch) return;
++  if (!bank_stable () || !count || !first || !dispatch) return;
+   unsigned lines = 0, jump = 0;
+   for (lineNode *p = first; p; p = p->next) {
+     if (!p->line || p->isInline) return;
+@@ -564,6 +1258,7 @@
+ // Facts are computed once per list version: replaceRule, the retrack splice and push/pop removal bump peepLineGeneration.
+ static void bank_build (lineNode *head)
+ {
++  sdasLabelScopes (head);
+   size_t count = 0;
+   for (lineNode *p = head; p; p = p->next) count++;
+   bank_env_clear (&bankCache.env);
+@@ -573,9 +1268,11 @@
+   bankCache.fact = Safe_alloc (sizeof (bankFact) * (count + 1));
+   bankCache.lineSlot = Safe_alloc (sizeof (size_t) * bankCache.slots);
+   bankCache.labelSlot = Safe_alloc (sizeof (size_t) * bankCache.slots);
+-  for (size_t k = 0; k < bankEntryCount; k++) bank_env_push (&bankCache.env, bankAliases.item[k].name, bankAliases.item[k].address);
++  for (size_t k = 0; k < bankEntryCount; k++)
++    bank_env_push (&bankCache.env, bankAliases.item[k].name, bankAliases.item[k].address)->kind = bankAliases.item[k].kind;
+   bool unknownLabels = false, unknownAll = false;
+-  bool localReads = bankAsmFree && !bankPswC && !tables;
++  bankCache.fixedLayout = bankCache.tailLayout = false;
++  bool localReads = bank_stable () && !tables;
+   size_t i = 0, tableEnd = 0;
+   for (lineNode *p = head; p; p = p->next, i++) {
+     bankFact *f = &bankCache.fact[i];
+@@ -585,6 +1282,8 @@
+     bankCache.lineSlot[h] = i + 1;
+     if (!p->line) continue;
+     if (bank_equate (p->line, &bankCache.env)) {
++      if (options.peep_file && !p->isDebug && mcs51EquateSize (p->line) != 0)
++        bankCache.fixedLayout = unknownAll = true;
+       if (options.peep_file) {
+         const bankAlias *a = bankCache.env.count > f->env ? &bankCache.env.item[f->env] : NULL;
+         if (!a || strncmp (a->name, "ar", 2) || a->address < 0 || a->address >= 32 ||
+@@ -604,8 +1303,9 @@
+     const char *label; int len;
+     if (isLabelDefinition (p->line, &label, &len, false)) {
+       if (label[len] != ':' || label[len + 1]) localReads = false;
+-      f->label = label; f->labelLen = len;
+-      h =bank_hash (f->label, f->labelLen) & (bankCache.slots - 1);
++      size_t n = len;
++      f->label = sdasLabelKey (label, &n); f->labelLen = n;
++      h = bank_hash (f->label, f->labelLen) & (bankCache.slots - 1);
+       while (bankCache.labelSlot[h]) h = (h + 1) & (bankCache.slots - 1);
+       bankCache.labelSlot[h] = i + 1;
+       continue;
+@@ -633,7 +1333,7 @@
+     }
+     if (lineIsInst (&t, "jmp")) unknownLabels = true;
+     if (lineIsInst (&t, "lcall") || lineIsInst (&t, "acall")) {
+-      if (strchr (text, '$')) { unknownLabels = true; f->target = -2; }
++      if (strchr (text, '$') || (p->ic && p->ic->op == INLINEASM)) { unknownLabels = true; f->target = -2; }
+       const char *arg = lineArg (&t, 0);
+       // A call can read IDATA even when it has no register arguments.
+       // Only the exact runtime read below has a checked address.
+@@ -643,6 +1343,7 @@
+     bool cond = lineIsInst (&t, "jb") || lineIsInst (&t, "jnb") || lineIsInst (&t, "jbc") || lineIsInst (&t, "jc") || lineIsInst (&t, "jnc") ||
+       lineIsInst (&t, "jz") || lineIsInst (&t, "jnz") || lineIsInst (&t, "cjne") || lineIsInst (&t, "djnz");
+     f->fall = !(jump || lineIsInst (&t, "ret") || lineIsInst (&t, "reti") || lineIsInst (&t, "jmp"));
++    f->relative = cond || lineIsInst (&t, "sjmp");
+     if (jump || cond) f->target = -2;
+   }
+   for (i = 0; i < count; i++) {
+@@ -650,31 +1351,55 @@
+     if (f->table) {
+       bankTable *t = f->table;
+       for (unsigned k = 0; k < t->count; k++) {
+-        size_t n;
+-        const char *name = rtrack_jump_label (t->text[t->jump + 2 + k], &n);
+-        bankFact *dest = bank_label_fact (name, n);
++        // mcs51RecordTable checked the complete low-byte directive.
++        const char *name = t->text[t->jump + 2 + k] + 4;
++        bankFact *dest = bank_label_fact (f, name, strlen (name));
+         t->targets[k] = dest ? dest - bankCache.fact : -1;
+         if (!dest) unknownAll = true;
+       }
+     }
+     if (f->target != -2) continue;
+     size_t len;
+-    const char *s = rtrack_jump_label (f->line->line + strspn (f->line->line, " \t"), &len);
+-    bankFact *t = bank_label_fact (s, len);
++    const char *inst = f->text + strspn (f->text, " \t");
++    bool user = !bankAsmFree && (!f->line->ic || f->line->ic->op == INLINEASM);
++    const char *s = rtrack_jump_label (inst, &len);
++    if (!s) {
++      f->target = -1;
++      if (!user && numericTarget (inst)) {
++        localReads = false;
++        continue;
++      }
++      bankCache.fixedLayout |= user;
++      unknownAll = true;
++      continue;
++    }
++    bankFact *t = bank_label_fact (f, s, len);
++    // A named inline target can be a numeric equate, even one defined
++    // in a later function. Moving any instruction may change its meaning.
++    if (user && !t) {
++      if (f->line->directCallTarget && !f->line->ic && !f->line->isInline && lineIsInst (f->line, "ljmp") &&
++          !opaqueBindings && !bank_reassigned (s, len))
++        bankCache.tailLayout = true;
++      else bankCache.fixedLayout = true;
++    }
++    if (!f->fall && (t || !user)) f->jump = s;
+     // One explicit predecessor in addition to fall-through; reject more.
+     if (t) t->incoming = t->incoming ? -1 : (int)i + 1;
+     if (!t || (s[len] && s[len] != ';')) localReads = false;
+     f->target = t ? t - bankCache.fact : -1;
+     // Only a jump to another module's symbol leaves the function; anything else unresolved may land on any line.
+-    if (!t && (!bank_symbol (s, len) || s[len - 1] == '$')) unknownAll = true;
++    if (!t && (s[len - 1] == '$' || !bankAsmFree)) unknownAll = true;
+   }
+   bankCache.localReads = localReads && !unknownLabels && !unknownAll;
+   for (i = 0; i < count; i++) {
+     bankFact *f = &bankCache.fact[i];
+     if (unknownAll) f->in = 15;
+     else if (!i) f->in = bankEntry;
+-    else if (f->label && (unknownLabels || !memchr (f->label, '$', f->labelLen)))
++    else if (f->label && (unknownLabels || !sdasLocal (f->label, f->labelLen)))
+       f->in = currFunc && strlen (currFunc->rname) == f->labelLen && !strncmp (f->label, currFunc->rname, f->labelLen) ? bankEntry : 15;
++    // Only the normal entry has an ABI stack. Unresolved jumps can
++    // reach a label after a stack write not visible to this graph.
++    f->stackIn = f->in == 15 || head->prev || !bankAsmFree || preserveLayout;
+   }
+   bool changed;
+   do {
+@@ -683,14 +1408,21 @@
+       bankFact *f = &bankCache.fact[i];
+       if (!f->in) continue;
+       bankView v = {bankCache.env.item, f->env};
+-      f->barrier = false;
+-      f->out = f->plain || f->table ? f->in : bank_transfer (f->in, f->line->line, v, &f->barrier);
++      f->effect = BANK_KEEP;
++      bool stack = false;
++      f->out = f->plain || f->table ? f->in : bank_transfer (f->in, f->line->line, v, &f->effect, &stack, f, false);
++      stackMayAlias |= stack;
++      stack |= f->stackIn;
+       int normal[2] = {f->fall && i + 1 < count ? (int)i + 1 : -1, f->target};
+       const int *edges = f->table ? f->table->targets : normal;
+       unsigned n = f->table ? f->table->count : 2;
+       for (unsigned e = 0; e < n; e++) if (edges[e] >= 0) {
+-        unsigned joined = bankCache.fact[edges[e]].in | f->out;
+-        if (joined != bankCache.fact[edges[e]].in) { bankCache.fact[edges[e]].in = joined; changed = true; }
++        bankFact *to = &bankCache.fact[edges[e]];
++        if ((f->out & ~to->in) || (stack && !to->stackIn)) {
++          to->in |= f->out;
++          to->stackIn |= stack;
++          changed = true;
++        }
+       }
+     }
+   } while (changed);
+@@ -711,8 +1443,8 @@
+ // The register number of an "rN"/"arN" token at s, or of "r%"/"ar%" in a rule replacement (8); -1 otherwise.
+ static int bank_reg_token (const char *line, const char *s)
+ {
+-  const char *reg = s + (s[0] == 'a' && s[1] == 'r');
+-  if (reg[0] != 'r' || (s != line && (isalnum ((unsigned char)s[-1]) || s[-1] == '_' || s[-1] == '$'))) return -1;
++  const char *reg = s + (!STRNCASECMP (s, "ar", 2));
++  if ((reg[0] != 'r' && reg[0] != 'R') || (s != line && (isalnum ((unsigned char)s[-1]) || s[-1] == '_' || s[-1] == '$'))) return -1;
+   if (reg[1] == '%') return 8;
+   if (reg[1] < '0' || reg[1] > '7' || isalnum ((unsigned char)reg[2]) || reg[2] == '_' || reg[2] == '$') return -1;
+   return reg[1] - '0';
+@@ -726,7 +1458,9 @@
+     if (n < 0) continue;
+     *any = true;
+     if (n == 8) continue;
++    // SDAS folds register names, but not necessarily symbol names.
+     char op[4] = {'a', 'r', (char)('0' + n), 0};
++    if (*s == 'a' || *s == 'A') memcpy (op, s, 3);
+     if (b < 0 || bank_address (op, v, false) != b * 8 + n) return false;
+   }
+   return true;
+@@ -736,37 +1470,58 @@
+ static bool bank_ar_token (const char *line)
+ {
+   for (const char *s = line; s && *s && *s != ';'; s++)
+-    if (s[0] == 'a' && bank_reg_token (line, s) >= 0) return true;
++    if ((s[0] == 'a' || s[0] == 'A') && bank_reg_token (line, s) >= 0) return true;
+   return false;
+ }
+ 
+ // Whether a line of the list keeps the bank it is entered with, whatever that is.
+ static bool bank_kept (const bankFact *q, const bankFact *f)
+ {
+-  return q && q->env == f->env && (q->plain || (q->in == f->in && q->out == f->in && !q->barrier));
+-}
+-
+-// Rn names a register of the current bank: a rule that only names Rn, introduces no Rn the matched lines do not name and
+-// keeps the bank over its lines rewrites the same bytes in any bank.  arN names one fixed bank and needs it known.
+-static bool bank_guard_relative (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace, const bankFact *f)
+-{
+-  bool named[8] = {false};
+-  for (lineNode *p = first; p; p = p->next) {
+-    if (!p->isComment && !p->isDebug) {
+-      if (bank_ar_token (p->line) || !bank_kept (bank_fact (head, p), f)) return false;
+-      for (const char *s = p->line; *s && *s != ';'; s++) {
+-        int n = bank_reg_token (p->line, s);
+-        if (n >= 0 && n < 8) named[n] = true;
+-      }
+-    }
+-    if (p == last) break;
+-  }
+-  for (; replace; replace = replace->next) {
+-    if (bank_ar_token (replace->line)) return false;
+-    for (const char *s = replace->line; *s && *s != ';'; s++) {
+-      int n = bank_reg_token (replace->line, s);
+-      if (n >= 0 && n < 8 && !named[n]) return false;
+-    }
++  return q && q->env == f->env && (q->plain || (q->in == f->in && q->out == f->in && q->effect == BANK_KEEP));
++}
++
++// The rule guard separately checks that arN denotes Rn throughout the match.
++static int bank_reg (const char *op)
++{
++  int n = bank_reg_token (op, op);
++  return n >= 0 && n < 8 && !op[(*op == 'a' || *op == 'A') ? 3 : 2] ? n : -1;
++}
++
++// Only complete data operands supply evidence for a relative register.
++// Unknown syntax containing a register token cannot supply that proof.
++static bool bank_rule_regs (const char *line, lineNode *head, lineNode *first, unsigned *regs)
++{
++  const char *args[2];
++  bool any = false;
++  bankView none = {NULL, 0};
++  const char *inst = mcs51DataOperands (line, args);
++  if (!inst) return bank_regs_match (line, -1, none, &any);
++  char data[2][SDCC_NAME_MAX + 32] = {{0}};
++  bool parsed[2];
++  for (int i = 0; i < 2 && args[i]; i++)
++    parsed[i] = bank_operand (args[i], data[i], sizeof (data[i]));
++  // No bit address can refer to the 32 bytes of register RAM.
++  if (mcs51AccessWidth (inst, data[0], data[1]) == 1) return true;
++  for (int i = 0; i < 2 && args[i]; i++) {
++    if (*args[i] == '#') continue;
++    const char *expr = mcs51Expression (args[i]);
++    bool direct = expr != args[i];
++    const char *reg = parsed[i] ? data[i] + (direct ? expr - args[i] : *data[i] == '@') : expr;
++    int n = parsed[i] ? bank_reg (reg) : -1;
++    if (n < 0 && bank_regs_match (reg, -1, none, &any)) continue;
++    const bankFact *f = bank_fact (head, first);
++    if (!f) return false;
++    int b = bank_number (f->in);
++    bankView v = {bankCache.env.item, f->env};
++    if (direct) {
++      // *rN looks up rN itself, not the usual arN alias. Never use a
++      // forced address as evidence that the input uses a relative Rn.
++      if (n < 0 || b < 0 || bank_address (args[i], v, false) != b * 8 + n) return false;
++      n = -1;
++    } else if (b < 0 ? (n < 0 || bank_ar_token (reg)) : !bank_regs_match (reg, b, v, &any)) return false;
++    // An expression can refer to a bank equate without denoting Rn.
++    if (n < 0) n = 8;
++    *regs |= 1u << n;
+   }
+   return true;
+ }
+@@ -782,27 +1537,147 @@
+   return ((value ^ expected) & mask) != 0;
+ }
+ 
+-// A rule touching registers must stay within one known bank whose arN equates name its registers, for the matched and the replacement lines.
+-bool mcs51BankGuard (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace)
+-{
+-  bool any = false;
+-  bankView none = {NULL, 0};
+-  for (lineNode *p = first; p; p = p->next) {
+-    if (!p->isComment && !p->isDebug) bank_regs_match (p->line, 0, none, &any);
+-    if (p == last) break;
+-  }
+-  for (; replace; replace = replace->next) bank_regs_match (replace->line, 0, none, &any);
+-  if (!any) return true;
+-  const bankFact *f = bank_fact (head, first);
+-  int b = f ? bank_number (f->in) : -1;
+-  if (b < 0) return f && bank_guard_relative (first, last, head, replace, f);
+-  bankView v = {bankCache.env.item, f->env};
+-  for (lineNode *p = first; p; p = p->next) {
+-    const bankFact *q = bank_fact (head, p);
+-    if (!q || q->env != f->env) return false;
+-    if (!q->plain && (q->in != f->in || q->out != f->in || q->barrier || !bank_regs_match (p->line, b, v, &any))) return false;
+-    if (p == last) break;
+-  }
++// A later bank query must be able to reconstruct every binding edit.
++// SDAS resumes after an assignment. Require a complete expression.
++// An opaque directive can instead change any name, the radix or execution.
++static bool visibleStatement (const char *text)
++{
++  const char *name;
++  int len;
++  if (isLabelDefinition (text, &name, &len, false)) {
++    text = sdasAfterLabel (name, len);
++    text += strspn (text, " \t");
++    // An attached assignment is not a separate event in bank_build.
++    if (mcs51EquateSize (text) >= 0) return false;
++  } else {
++    int size = mcs51EquateSize (text);
++    if (size >= 0) return size == 0;
++  }
++  return !*text || *text == ';' || bindingNeutral (text, false);
++}
++
++// An equate can denote a fixed offset into this function. Only a real
++// definition follows its instruction when a later pass shortens the code.
++static bool replacementTarget (lineNode *head, lineNode *first, lineNode *last, const lineNode *replace, const lineNode *branch, const char *name, size_t len)
++{
++  const bankFact *begin = bank_fact (head, first), *end = bank_fact (head, last);
++  if (!begin || !end) return false;
++  const bankFact *old = bank_label_fact (begin, name, len);
++  bool found = old && (old < begin || old > end);
++  if (!sdasLocal (name, len)) {
++    if (opaqueBindings || bank_reassigned (name, len)) return false;
++    if (!old) {
++      // Only absolute calls and jumps can leave this function without a
++      // local target proof. Recheck the whole module before using them.
++      if (!lineIsInst (branch, "lcall") && !lineIsInst (branch, "acall") &&
++          !lineIsInst (branch, "ljmp") && !lineIsInst (branch, "ajmp")) return false;
++      char key[SDAS_KEY];
++      memcpy (key, name, len);
++      key[len] = 0;
++      return bank_predefined (key, -1) == -1 && bank_base (key) == -1 && assumeInput (key, BANK_LABEL);
++    }
++  }
++  for (const lineNode *p = replace; p; p = p->next)
++    if (!p->isComment && sdasLabelMatches (p, first, name, len)) {
++      if (found) return false;
++      found = true;
++    }
++  return found;
++}
++
++// An assignment in this or a later rule cannot rebind a code label.
++static bool shadowsLabel (const char *text, const bankFact *from)
++{
++  char name[SDCC_NAME_MAX + 1], expr[SDCC_NAME_MAX + 32];
++  if (!bank_equate_parse (text, name, expr)) return false;
++  if (!from || strlen (name) >= SDAS_KEY) return true;
++  if (!foldSymbols) return bank_label_fact (from, name, strlen (name)) != NULL;
++  for (size_t k = 0; k < bankCache.count; k++) {
++    const bankFact *f = &bankCache.fact[k];
++    if (f->label && (size_t)f->labelLen == strlen (name) && !STRNCASECMP (f->label, name, f->labelLen)) return true;
++  }
++  return false;
++}
++
++// Preserve the stack contract on every exit. Accept closed forward
++// diamonds, or a straight-line fragment with one conditional side exit.
++// Compare resolved destinations, not the spelling of temporary labels.
++static bool stackNeutral (const lineNode *p, const lineNode *end, const bankFact *first, const bankFact *last, const bankFact **side)
++{
++  bankView v = {bankCache.env.item, first->env};
++  bool closed = false;
++  for (; p != end; p = p->next) {
++    if (p->isComment || p->isDebug) continue;
++    const char *text = p->line + strspn (p->line, " \t"), *label;
++    int len;
++    if (isLabelDefinition (text, &label, &len, false)) {
++      if (*side || !sdasLocal (label, len) || *sdasAfterLabel (label, len)) return false;
++      closed = true;
++      continue;
++    }
++    bool branch, stack = false;
++    size_t n = strcspn (text, " \t;");
++    // ClassifyOpcode rejects PUSH. Test the normalized mnemonic even
++    // when the instruction starts after whitespace or ends at a comment.
++    const char *args[2], *op = mcs51DataOperands (text, args);
++    if (!op || !mcs51ClassifyOpcode (text, n, &branch) || !strcmp (op, "pop") || !strcmp (op, "ret") || !strcmp (op, "reti")) return false;
++    if (!strcmp (op, "acall") || !strcmp (op, "lcall")) {
++      const char *target = rtrack_jump_label (text, &n);
++      if (!bankAsmFree || !target || !mcs51BankHelper (target) || bank_label_fact (first, target, n) || bank_reassigned (target, n)) return false;
++      continue;
++    }
++    if (branch) {
++      const char *target = rtrack_jump_label (text, &n);
++      if (!target || !sdasLocal (target, n)) return false;
++      const lineNode *q = p->next;
++      while (q != end && !sdasLabelMatches (q, p, target, n)) q = q->next;
++      if (q == end) {
++        if (closed || *side || !strcmp (op, "sjmp") || !strcmp (op, "ajmp") || !strcmp (op, "ljmp")) return false;
++        *side = bank_label_fact (first, target, n);
++        if (!*side || *side <= last) return false;
++      }
++    }
++    bankEffect effect = BANK_KEEP;
++    bank_transfer (15, text, v, &effect, &stack, NULL, true);
++    if (stack || effect != BANK_KEEP) return false;
++  }
++  return true;
++}
++
++// A rule using Rn must keep the bank and the alias scope. With an
++// unknown selector, it may reuse relative operands but not add new ones.
++bool mcs51BankGuard (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace, bool eraseLocal, bool builtin, bool *stackChanged)
++{
++  unsigned input = 0, output = 0;
++  bool fixed = (!bankAsmFree || options.peep_file) && (!bank_fact (head, first) || bankCache.fixedLayout ||
++    (bankCache.tailLayout && !eraseLocal));
++  for (lineNode *p = first; p != last->next; p = p->next)
++    if (!p->isComment && !p->isDebug && ((fixed && mcs51EquateSize (p->line) != 0) ||
++        !bank_rule_regs (p->line, head, first, &input))) return false;
++  for (const lineNode *p = replace; p; p = p->next) {
++    if (p->isComment) continue;
++    const char *text = p->line + strspn (p->line, " \t");
++    if (fixed && mcs51EquateSize (text) != 0) return false;
++    if (options.peep_file && !visibleStatement (text)) return false;
++    if (!builtin && shadowsLabel (text, bank_fact (head, first))) return false;
++    size_t n = strcspn (text, " \t;"), len;
++    bool transfer;
++    if (mcs51ClassifyOpcode (text, n, &transfer) && transfer && !lineIsInst (p, "jmp")) {
++      const char *name = rtrack_jump_label (text, &len);
++      if (name ? !builtin && !replacementTarget (head, first, last, replace, p, name, len) : !builtin || !numericTarget (text)) return false;
++    }
++    if (!bank_rule_regs (p->line, head, first, &output)) return false;
++  }
++  const bankFact *f = (input | output) || !builtin ? bank_fact (head, first) : NULL;
++  if (!builtin && !peepStackChanged) {
++    const bankFact *end = bank_fact (head, last), *before = NULL, *after = NULL;
++    *stackChanged = !f || !end || !stackNeutral (first, last->next, f, end, &before) ||
++      !stackNeutral (replace, NULL, f, end, &after) || before != after;
++  }
++  if (!(input | output)) return true;
++  if (!f || (bank_number (f->in) < 0 && (output & ~input))) return false;
++  for (lineNode *p = first; p != last->next; p = p->next)
++    if (!bank_kept (bank_fact (head, p), f)) return false;
+   return true;
+ }
+ 
+@@ -858,6 +1733,264 @@
+   return false;
+ }
+ 
++// An unresolved equate may name a bank byte, even in the entry bank.
++static bool bank_separate (const char *op, bankView v, bool entry)
++{
++  if (binding (v, op)) return false;
++  if (!strcmp (op, "dptr") || !strcmp (op, "ab") || !strcmp (op, "c")) return true;
++  // Only the entry bank is reserved against linker-allocated DATA.
++  return entry && (bank_symbol (op, strlen (op)) || bank_data_offset (op, v));
++}
++
++// The streaming selector is reset at labels, even before all edges
++// are available. Do not trust it across opaque assembler text.
++int mcs51CurrentBank (void)
++{
++  return bankAsmFree ? bank_number (bankCurrent) : -1;
++}
++
++// Query the generated body, including every edge into the return label.
++// Do not rely on parsing arbitrary assembler macros or late equates.
++bool mcs51BankAtExit (unsigned bank)
++{
++  if (!bankAsmFree) return false;
++  const bankFact *f = bank_fact (genLine.lineHead, genLine.lineCurr);
++  bankEpoch++; // The epilogue will extend this prefix before the next query.
++  return f && f->out == (1u << bank);
++}
++
++// An inline transfer without a local successor can execute code
++// whose register effects are missing from the frame scan.
++bool mcs51LocalEdge (const lineNode *line)
++{
++  const bankFact *f = bank_fact (genLine.lineHead, line);
++  return f && f->target >= 0;
++}
++
++// Use the decoded edge, not a mnemonic prefix in an arbitrary source
++// line. Follow the chain only to rule out cycles; copy just the first hop.
++const char *mcs51ForwardJump (lineNode *head, const lineNode *line, const char *label)
++{
++  const bankFact *from = bank_fact (head, line);
++  if (!from || from->target < 0 || bank_label_fact (from, label, strlen (label)) != bankCache.fact + from->target) return NULL;
++  const bankFact *edge = from;
++  const char *target = NULL;
++  // Brent's cycle detector compares destinations, not label spelling.
++  // A self-loop is a fixed point, not an alternating rewrite.
++  int anchor = from->target;
++  size_t period = 1, steps = 0;
++  while (edge->target >= 0) {
++    const bankFact *dest = bankCache.fact + edge->target;
++    if (dest->line->labelScope != line->labelScope || dest->line->isAttached) return target;
++    const lineNode *p = dest->line->next;
++    while (p && (p->isComment || p->isDebug)) p = p->next;
++    if (!p || p->isAttached) return target;
++    edge = bank_fact (head, p);
++    if (!edge || !edge->jump) return target;
++    if (edge == from || edge->target == from->target) return NULL;
++    if (edge->target >= 0 && bankCache.fact + edge->target == dest) return target;
++    if (edge->target == anchor) return NULL;
++    if (++steps == period) {
++      anchor = edge->target;
++      steps = 0;
++      period *= 2;
++    }
++    if (!target) target = edge->jump;
++  }
++  return target;
++}
++
++// Widening one instruction shifts only those relative displacements
++// whose half-open span contains it. Count from the PC after the branch:
++// skip the branch itself going forward, include it going backward.
++bool mcs51CanGrow (lineNode *head, const lineNode *line, unsigned bytes)
++{
++  const bankFact *at = bank_fact (head, line);
++  if (!at || bankCache.fixedLayout || bankCache.tailLayout || head != genLine.lineHead || bytes > 127) return false;
++  for (const bankFact *f = bankCache.fact; f != bankCache.fact + bankCache.count; f++) {
++    if (f == at || !f->relative) continue;
++    if (f->target < 0) return false;
++    const bankFact *dest = bankCache.fact + f->target;
++    bool forward = f < dest;
++    const bankFact *start = forward ? f + 1 : dest;
++    const bankFact *stop = forward ? dest : f + 1;
++    if (at < start || at >= stop) continue;
++    int room = (forward ? 127 : 128) - (int)bytes;
++    for (const bankFact *p = start; p < stop; p++) {
++      if (p->plain || p->label) continue;
++      int size = port->peep.getSize (p->line);
++      if (size < 1 || size > 3 || size > room) return false;
++      room -= size;
++    }
++  }
++  return true;
++}
++
++// A direct store kills the entire Rn only when every incoming
++// selector chooses this byte. Otherwise it is just a possible write.
++bool mcs51SelectedByte (const lineNode *line, unsigned addr)
++{
++  const bankFact *f = bank_fact (genLine.lineHead, line);
++  return f && addr < 32 && f->in == (1u << (addr / 8));
++}
++
++// SDAS register modes are independent of equates. All other direct
++// operands have the same lexical scope, with or without a prefix.
++bool mcs51DirectAddress (const lineNode *line, const char *arg, const char *op, bool bit, int *addr)
++{
++  if (*op == '#' || *op == '@' || !*op || mcs51Carry (op) || !strcmp (op, "a") || !strcmp (op, "ab") || !strcmp (op, "dptr"))
++    return false;
++  int n = bank_reg (op);
++  if (*op == 'r' && n >= 0) return false;
++  const bankFact *f = bank_fact (genLine.lineHead, line);
++  bankView view = {bankCache.env.item, f ? f->env : 0};
++  // A definition can hide BIT_BANK even when storage has been allocated.
++  if (BitBankUsed && !strncmp (arg, "bits", 4) && (!strcmp (op, "bits") || !strncmp (op, "bits[", 5))) {
++    if (!binding (view, "bits")) return false;
++  }
++  int a = f ? bank_address (arg, view, bit) : -1;
++  // scan4op checks the selector before treating an arN alias as Rn.
++  if (!bit && n >= 0 && a >= 0 && a < 32 && (a & 7) == n) return false;
++  char text[SDCC_NAME_MAX + 32];
++  if (bit && a < 0 && f && bank_operand (mcs51Expression (arg), text, sizeof text) && bank_bit (text, view, false)) {
++    *addr = bank_bit (text, view, true) ? MCS51_DSEG : MCS51_BIT;
++    return true;
++  }
++  // After replay an absent definition is not evidence of a DATA allocation.
++  // In particular the linker may still bind an external symbol to an SFR.
++  if (replayBindings && a < 0) {
++    *addr = f && !bit && bank_operand (mcs51Expression (arg), text, sizeof text) &&
++      (bank_data_byte (text, view, 0) || (stackCursor (text) && !binding (view, text))) ? MCS51_DSEG : -1;
++    return true;
++  }
++  if (a < 0 && a != BANK_UNKNOWN && ((*op == '_' && (bankAsmFree || directOperandSymbol (op))) || (!bit && bankAsmFree && *op != '*' && *op != '/'))) return false;
++  *addr = a >= 0 && a <= 255 ? a : -1;
++  return true;
++}
++
++// A known address does not imply a stable value: an SFR may read and
++// write different devices. The generic check still applies C qualifiers.
++bool mcs51Observable (lineNode *head, lineNode *line, lineNode *last, const char *op)
++{
++  if (*op == '#' || *op == '@') return false;
++  const bankFact *f = bank_fact (head, line);
++  if (!f) return true;
++  bankView v = {bankCache.env.item, f->env};
++  bool reg = ((*op == 'r' || *op == 'R') && bank_reg (op) >= 0) || !STRCASECMP (op, "a") || mcs51Carry (op) || !STRCASECMP (op, "dptr");
++  int addr = reg ? -1 : bank_address (op, v, false);
++  if (!reg) {
++    if (addr < 0) return addr == BANK_UNKNOWN || (!bankAsmFree && !directOperandSymbol (op));
++    if (addr < 0x80) return bitVectBitValue (volatileData, addr);
++    // Only explicit CPU registers, not arbitrary SFRs. As bit operands
++    // SP, DPL and DPH would access pins of P0 instead.
++    if ((addr == 0xe0 && !STRCASECMP (op, "acc")) || (addr == 0xf0 && !STRCASECMP (op, "b"))) return false;
++    if (!((addr == 0x81 && !STRCASECMP (op, "sp")) || (addr == 0x82 && !STRCASECMP (op, "dpl")) ||
++          (addr == 0x83 && !STRCASECMP (op, "dph")))) return true;
++  }
++  for (; line != last->next; line = line->next)
++    if (!line->isComment && !line->isDebug) {
++      // A pattern may bind only the name inside a forced expression.
++      if (reg && !strpbrk (line->line, "*/")) continue;
++      const char *args[2];
++      char data[2][SDCC_NAME_MAX + 32] = {{0}};
++      const char *inst = mcs51DataOperands (line->line, args);
++      if (!inst) return true;
++      for (int i = 0; i < 2 && args[i]; i++) {
++        const char *expr = mcs51Expression (args[i]);
++        if (!bank_operand (expr, data[i], sizeof (data[i]))) return true;
++        if (expr != args[i] && !strcmp (data[i], op)) {
++          int direct = bank_address (args[i], v, false);
++          if (direct < 0 || direct >= 0x80) return true;
++        }
++      }
++      if (!reg && mcs51AccessWidth (inst, data[0], data[1]) == 1)
++        for (int i = 0; i < 2 && args[i]; i++) {
++          int bit = bank_address (args[i], v, true);
++          if (bit < 0 || bit == addr) return true;
++        }
++    }
++  return false;
++}
++
++// Additional overlap beyond the ordinary operand name comparison.
++peepOverlap mcs51Overlap (lineNode *head, lineNode *line, const char *left, const char *right, unsigned lw, unsigned rw)
++{
++  if (*left == '#' || *right == '#') return PEEP_SEPARATE;
++  // The two bytes of DPTR have no bit addresses, even for an unresolved bit symbol.
++  if ((lw == 16 && rw == 1) || (lw == 1 && rw == 16)) return PEEP_SEPARATE;
++  // In a bit instruction even arN is a direct bit address, not a bank byte.
++  int l = lw == 8 ? bank_reg (left) : -1;
++  int r = rw == 8 ? bank_reg (right) : -1;
++  if (l >= 0 && r >= 0) return l == r ? PEEP_SAME_REG : PEEP_SEPARATE;
++  const bankFact *f = bank_fact (head, line);
++  if (!f) return PEEP_RELATED;
++  bankView v = {bankCache.env.item, f->env};
++  if (l < 0 && r < 0) {
++    int a = lw == 16 ? 0x82 : bank_address (left, v, lw == 1);
++    int b = rw == 16 ? 0x82 : bank_address (right, v, rw == 1);
++    if (a == BANK_UNKNOWN || b == BANK_UNKNOWN) return PEEP_RELATED;
++    if (lw == 1 && a >= 0) a = mcs51BitByte (a);
++    if (rw == 1 && b >= 0) b = mcs51BitByte (b);
++    if (lw != 8 || rw != 8) {
++      // An unplaced bit is not in an SFR such as B or PSW. The checks
++      // below compare it by name with another object, as for bytes.
++      if ((a < 0 && b >= 0 && b < 0x80) || (b < 0 && a >= 0 && a < 0x80)) return PEEP_RELATED;
++      if ((lw == 16 && b == 0x83) || (rw == 16 && a == 0x83)) return PEEP_RELATED;
++    }
++    if (*left == '@' || *right == '@') return a < 0x80 && b < 0x80 ? PEEP_RELATED : PEEP_SEPARATE;
++    // ACC and PSW are different bytes but not independent: P follows A.
++    if (a >= 0 && b >= 0) return a == b || (a == 0xe0 && b == 0xd0) || (a == 0xd0 && b == 0xe0) ? PEEP_RELATED : PEEP_SEPARATE;
++    // An assembler expression or an unresolved equate may name the same byte.
++    if ((a < 0 && !bank_separate (left, v, true)) || (b < 0 && !bank_separate (right, v, true))) return PEEP_RELATED;
++    // Both are bytes of DATA objects here. Compare the parsed offsets:
++    // the same byte can be spelled in more than one way. A later equate
++    // or another module can place two names on one byte.
++    if (*left == '(' && *right == '(') {
++      char leftBase[SDCC_NAME_MAX + 1], rightBase[SDCC_NAME_MAX + 1];
++      int leftOff, rightOff;
++      return parseSymAddr (left, leftBase, sizeof leftBase, &leftOff) && parseSymAddr (right, rightBase, sizeof rightBase, &rightOff) &&
++        leftOff != rightOff && sameSymbol (leftBase, rightBase) ? PEEP_DISTINCT : PEEP_RELATED;
++    }
++    // In inline assembly even an unresolved name can alias a known SFR.
++    return !bankAsmFree ? PEEP_RELATED : PEEP_SEPARATE;
++  }
++  // No register bank occupies bit RAM or a DPTR byte.
++  if (lw != 8 || rw != 8) return PEEP_SEPARATE;
++  const char *other = l < 0 ? left : right;
++  if (*other == '@') return PEEP_RELATED;
++  int addr = bank_address (other, v, false);
++  if (addr == BANK_UNKNOWN) return PEEP_RELATED;
++  if (addr < 0) return !bank_separate (other, v, bankAsmFree && bank_number (f->in) >= 0 && f->in == bankEntry) ? PEEP_RELATED : PEEP_SEPARATE;
++  if (addr >= 32 || (addr & 7) != (l < 0 ? r : l)) return PEEP_SEPARATE;
++  unsigned bank = 1u << (addr / 8);
++  if (f->in == bank) return PEEP_SAME_REG;
++  return !f->in || (f->in & bank) ? PEEP_RELATED : PEEP_SEPARATE;
++}
++
++// The byte read can be written back to itself. Changing the register
++// used for the address is different: a later access can hit another byte.
++bool mcs51Copy (lineNode *head, lineNode *line, peepCopy *copy)
++{
++  char *dst = copy->dst, *src = copy->src;
++  const char *args[2];
++  if (!lineIsInst (line, "mov") || !mcs51DataOperands (line->line, args) ||
++      !bank_operand (args[0], dst, sizeof (copy->dst)) || !bank_operand (args[1], src, sizeof (copy->src)))
++    return false;
++  copy->width = mcs51AccessWidth (line->line, dst, src);
++  copy->dstStable = *dst != '@' || mcs51Overlap (head, line, dst, dst + 1, 8, 8) == PEEP_SEPARATE;
++  copy->srcStable = *src != '@' || mcs51Overlap (head, line, dst, src + 1, 8, 8) == PEEP_SEPARATE;
++  return true;
++}
++
++// No graph during emission. On replay use the incoming paths, not
++// unrelated opaque lines (such as a jump table's CODE bytes).
++static bool bankStackAlias (const bankFact *f)
++{
++  // An external edit can expose a bank byte by POP alone, without
++  // any explicit SP destination in the original or resulting list.
++  return peepStackChanged || (stackMayAlias && (!f || !f->in || f->stackIn));
++}
++
+ // scan4op may follow a register through lines that keep one known bank naming it, or through lines that keep an unknown
+ // bank and name registers only as Rn: no arN and no direct address of a register byte of any bank.
+ bool mcs51BankScan (lineNode *head, lineNode *line, bool fromEntryBank, bool findPushPop, int deadReg)
+@@ -869,9 +2002,10 @@
+   lineNode t = *line; t.line = (char *)line->line + strspn (line->line, " \t");
+   // POP reads RAM[SP]; a return reads both bytes of its destination.
+   // Only the entry bank is reserved against the linker-allocated stack.
+-  if (!findPushPop && (stackMayAlias || (!fromEntryBank && (b < 0 || f->in != bankEntry))) &&
++  bool stack = bankStackAlias (f);
++  if (!findPushPop && (stack || (!fromEntryBank && (b < 0 || f->in != bankEntry))) &&
+       (lineIsInst (&t, "pop") || lineIsInst (&t, "ret") || lineIsInst (&t, "reti"))) return false;
+-  if (stackMayAlias && (lineIsInst (&t, "lcall") || lineIsInst (&t, "acall"))) return false;
++  if (stack && (lineIsInst (&t, "lcall") || lineIsInst (&t, "acall"))) return false;
+   // scan4op sees the address register, not an IDATA byte read through it.
+   // An unresolved read may observe the value being considered for deletion.
+   if (!line->isLabel && !lineIsInst (&t, "movx") && !lineIsInst (&t, "movc"))
+@@ -904,20 +2038,13 @@
+       bool target;
+       if (!lineArg (&t, n + 1) && mcs51ClassifyOpcode (t.line, strcspn (t.line, " \t"), &target) && target) continue;
+       // Explicit Rn/arN accesses are handled by scan4op and bank_regs_match.
+-      if (bank_reg_token (op, op) >= 0 && strlen (op) == (*op == 'a' ? 3 : 2)) continue;
++      if ((*op == 'r' || !strncmp (op, "ar", 2)) && bank_reg_token (op, op) >= 0 && strlen (op) == (*op == 'a' ? 3 : 2)) continue;
+       int addr = bank_address (op, v, false);
+       if (addr >= 0) {
+         if (addr < 32 && (b < 0 || b == addr / 8)) return false;
+         continue;
+       }
+-      // An unresolved equate can name a bank byte, even in the entry bank.
+-      for (size_t i = v.count; i--; )
+-        if (!strcmp (op, v.item[i].name)) return false;
+-      if (bank_other_sfr (op) || !strcmp (op, "dptr") || !strcmp (op, "ab") || !strcmp (op, "c")) continue;
+-      // Only the entry bank is reserved against linker-allocated DATA.
+-      // A scan starting in that bank cannot cross a selector change, even
+-      // when another predecessor makes the bank at a label ambiguous.
+-      if ((!fromEntryBank && (b < 0 || f->in != bankEntry)) || (!bank_symbol (op, strlen (op)) && !bank_data_offset (op, v))) return false;
++      if (!bank_separate (op, v, fromEntryBank || (b >= 0 && f->in == bankEntry))) return false;
+     }
+   // An LJMP slot has no selector input in the prepass. It neither
+   // observes register bytes nor changes PSW; its target is scanned too.
+@@ -929,7 +2056,7 @@
+     }
+     if (!low) return true;
+   }
+-  return b >= 0 && (f->plain || (f->out == f->in && !f->barrier)) && bank_regs_match (line->line, b, v, &any);
++  return b >= 0 && (f->plain || (f->out == f->in && f->effect == BANK_KEEP)) && bank_regs_match (line->line, b, v, &any);
+ }
+ 
+ // Each value owns its symbol. Copy classes are local to one tracker snapshot.
+@@ -1027,7 +2154,7 @@
+   char op[SDCC_NAME_MAX + 32];
+   if (!bank_operand (operand, op, sizeof (op))) return false;
+   const char *r = op[0] == 'a' && op[1] == 'r' ? op + 1 : op;
+-  return (r[0] == 'r' && r[1] >= '0' && r[1] <= '7' && !r[2]) ||
++  return mcs51Rn (r) ||
+          !strcmp (op, "a") || !strcmp (op, "b") || !strcmp (op, "dpl") || !strcmp (op, "dph");
+ }
+ 
+@@ -1035,7 +2162,7 @@
+ {
+   char op[SDCC_NAME_MAX + 32];
+   if (!bank_operand (operand, op, sizeof (op))) return -1;
+-  if (op[0] == 'r' && op[1] >= '0' && op[1] <= '7' && !op[2])
++  if (mcs51Rn (op))
+     return rx_slot (op[1] - '0');
+   int addr = op[0] == '@' ? indirect_address (op) : bank_address (op, bankScope, false);
+   if (addr >= 0 && addr < 32) return REG_RAM + addr;
+@@ -1817,24 +2944,19 @@
+       !strncmp (line, "jbc\t", 4))
+     return false;
+ 
+-  /* if branch not taken in "cjne r2,#0x08,somewhere"
+-     r2 is known to be 8 */
++  // CJNE changes CY, not its operands. Only the fall-through proves
++  // equality. A comparison through @Ri does not establish a stable byte.
+   if (!strncmp (line, "cjne\t", 5))
+     {
+-      // CJNE @Ri compares a memory read, not an immutable register value.
+       int regIdx = register_operand (line + 5) ? bank_reg_index (line + 5) : -1;
+-      if (0 <= regIdx)
+-        {
+-          const char *argument = strstr (line, ",") + 1;
+-          int value = *argument == '#' ? valuefromliteral (argument + 1) : -1;
+-
+-          /* check literal compare to register */
+-          if (0 <= value)
+-            {
+-               rtrack_data_set_val (regIdx, (unsigned char) value);
+-               return false;
+-            }
+-          rtrack_data_unset (regIdx);
++      const char *arg = lineDelimiter (line + 5, ',');
++      if (regIdx >= 0 && *arg == ',')
++        {
++          arg++;
++          arg += strspn (arg, " \t");
++          int value = *arg == '#' ? valuefromliteral (arg + 1) : -1;
++          if (value >= 0)
++            rtrack_data_set_val (regIdx, (unsigned char)value);
+         }
+       return false;
+     }
+@@ -2101,55 +3223,47 @@
+ 
+ 
+ // Resolve operands in the incoming bank. Apply the PSW effect only after the instruction.
+-static bool bank_update (const char *line)
++static bool bank_update (const char *line, const bankFact *f)
+ {
+   while (isspace ((unsigned char)*line)) line++;
+   // a line without code does nothing: blank, a comment, or a protected preprocessor line, which is printed as a comment
+   if (!*line || *line == ';' || *line == '#' && genLine.lineElement.isInline) return false;
+-  bool barrier = false;
+-  unsigned next = bank_transfer (bankCurrent, line, bankScope, &barrier);
++  bankEffect effect = BANK_KEEP;
++  unsigned next = bank_transfer (bankCurrent, line, bankScope, &effect, &stackMayAlias, f, false);
+   // a protected line or inline assembler stays as it is and what it does is unknown; only its bank effect is followed
+   if (genLine.lineElement.isInline || genLine.lineElement.ic && genLine.lineElement.ic->op == INLINEASM) { invalidateAll (); bankCurrent = next; return false; }
++  // The transfer already classified the data destination. A branch or
++  // call target equal to 0xd0 is a CODE address, not a write to PSW.
++  if (effect != BANK_KEEP)
++    {
++      if (effect == BANK_CLOBBER)
++        invalidateAll ();
++      else
++        {
++          invalidateRelative ();
++          if (effect == BANK_EXCHANGE) rtrack_data_unset (A_IDX);
++        }
++      bankCurrent = next;
++      return false;
++    }
+   lineNode node = {0}; node.line = (char *)line;
+-  bool bit = lineIsInst (&node, "setb") || lineIsInst (&node, "clr") || lineIsInst (&node, "cpl") || lineIsInst (&node, "jb") ||
+-    lineIsInst (&node, "jnb") || lineIsInst (&node, "jbc");
+   char op[2][SDCC_NAME_MAX + 32];
+   bool have[2], readBit = false;
+   for (int n = 0; n < 2; n++) have[n] = bank_operand (lineArg (&node, n), op[n], sizeof (op[n]));
+-  bool carry = have[0] && !strcmp (op[0], "c");
+-  if ((lineIsInst (&node, "mov") || lineIsInst (&node, "anl") || lineIsInst (&node, "orl")) && have[0] && have[1] &&
+-      (carry || !strcmp (op[1], "c") || !strcmp (op[1], "/c")))
+-    bit = true;
+-  /* PSW changes the selection, never the bytes it selects. Do not treat
+-     PSW as a stable byte value: arithmetic and parity also update it. */
+-  if (barrier)
+-    {
+-      invalidateRelative ();
+-      int dst = have[0] ? bank_address (op[0], bankScope, bit) : -1;
+-      if ((bit && (dst == 0xd3 || dst == 0xd4)) || (!bit && dst == 0xd0))
+-        {
+-          bankCurrent = next;
+-          return false;
+-        }
+-      if (lineIsInst (&node, "xch") && have[1] && bank_address (op[1], bankScope, false) == 0xd0)
+-        {
+-          rtrack_data_unset (A_IDX);
+-          bankCurrent = next;
+-          return false;
+-        }
+-      invalidateAll ();
+-      bankCurrent = next;
+-      return false;
+-    }
+-
++  bool carry = have[0] && mcs51Carry (op[0]);
++  bool bit = mcs51AccessWidth (line, have[0] ? op[0] : "", have[1] ? op[1] : "") == 1;
+   /* Linker-allocated DATA and stack slots may occupy unused banks. */
+   unsigned unreserved = bank_number (bankEntry) < 0 ? 15 : 15 & ~bankEntry;
+   if (lineIsInst (&node, "push") || lineIsInst (&node, "lcall") || lineIsInst (&node, "acall"))
+     {
+-      unsigned mask = stackMayAlias ? 15 : unreserved;
++      unsigned mask = bankStackAlias (f) ? 15 : unreserved;
+       invalidateBanks (mask);
+       if (bankCurrent & mask) invalidateRelative ();
+     }
++  // After implicit stack writes, an instruction with a read-only first
++  // operand has no byte destination. Keep the read, even through an
++  // unknown alias. JBC and DJNZ are read-modify-write, not tests.
++  if (mcs51OperandIsReadOnly (line, 0)) return rtrack_update (line);
+   for (int n = 0; n < 2; n++) {
+     const char *o = op[n];
+     if (bit && n == 1 && carry && have[n] && o[0] == '/') o++;
+@@ -2173,7 +3287,7 @@
+           }
+         continue;
+       }
+-    if (o[0] == 'r' && o[1] >= '0' && o[1] <= '7' && !o[2])
++    if (mcs51Rn (o))
+       {
+         if (bank_number (bankCurrent) < 0 && !mcs51OperandIsReadOnly (line, n))
+           for (unsigned b = 0; b < 4; b++)
+@@ -2182,6 +3296,8 @@
+         continue;
+       }
+     int addr = bank_address (o, bankScope, bit);
++    if (addr == BANK_UNKNOWN || (addr >= 0 && addr < 0x80 && bitVectBitValue (volatileData, addr)))
++      { invalidateAll (); bankCurrent = next; return false; }
+     if (!bit && addr >= 0 && addr < 32 && !register_operand (o))
+       {
+         // Only numeric addresses and the register banks themselves denote raw bytes here.
+@@ -2189,7 +3305,7 @@
+         char base[SDCC_NAME_MAX + 1];
+         int off;
+         if (!parseSymAddr (o, base, sizeof (base), &off) ||
+-            (*base && (strncmp (base, "rbank", 5) || base[5] < '0' || base[5] > '3' || base[6])))
++            (*base && bank_base (base) < 0))
+           {
+             invalidateAll ();
+             bankCurrent = next;
+@@ -2199,7 +3315,7 @@
+     if (bit) {
+       if ((addr & 0xf8) == 0xe0 || (addr & 0xf8) == 0xf0) {
+         // A read leaves A/B and the other tracked bytes intact. The only possible destination is untracked carry.
+-        if ((!n || carry) && mcs51OperandIsReadOnly (line, n)) readBit = true;
++        if (carry && mcs51OperandIsReadOnly (line, n)) readBit = true;
+         else { invalidateAll (); bankCurrent = next; return false; }
+       }
+       continue;
+@@ -2210,7 +3326,7 @@
+       {
+         if (addr >= 0 && addr < 32 && (bankCurrent & (1u << (addr / 8))))
+           rtrack_data_unset (R0_IDX - (addr & 7));
+-        else if (addr < 0 && !n && !bank_other_sfr (o))
++        else if (addr < 0 && !n)
+           {
+             unsigned mask = o[0] == 'a' && o[1] == 'r' ? 15 : unreserved;
+             invalidateBanks (mask);
+@@ -2235,7 +3351,7 @@
+     bankFirstLabel = false;
+     return rtrack_update (line);
+   }
+-  return bank_update (line);
++  return bank_update (line, NULL);
+ }
+ 
+ /* The state a jump carries to its label.  A local label whose references
+@@ -2244,6 +3360,7 @@
+ typedef struct jumpState
+ {
+   struct jumpState *next;
++  unsigned scope;
+   char *label;
+   rtrackValue regs[TRACK_COUNT];
+ }
+@@ -2251,29 +3368,12 @@
+ 
+ static jumpState *jumpStates;
+ 
+-/* the label operand of a jump: the last operand */
+-static const char *rtrack_jump_label (const char *line, size_t *len)
+-{
+-  // the label is the last operand, before any comment
+-  const char *end = lineCodeEnd (line), *s = NULL;
+-  for (const char *p = line; p < end; p++)
+-    if (*p == ',')
+-      s = p + 1;
+-  if (!s)
+-    s = line + strcspn (line, " \t");
+-  while (s < end && isblank ((unsigned char) *s))
+-    s++;
+-  *len = strcspn (s, " \t;");
+-  if (s + *len > end)
+-    *len = end - s;
+-  return s;
+-}
+-
+ static void rtrack_save_jump (const char *label, size_t len)
+ {
+   jumpState *js = Safe_alloc (sizeof (*js));
+   unsigned int i;
+ 
++  label = sdasLabelKey (label, &len);
+   js->label = Safe_strndup (label, len);
+   for (i = 0; i < TRACK_COUNT; i++)
+     js->regs[i] = value_clone (&tracked[i]);
+@@ -2343,8 +3443,11 @@
+   if (!isLabelDefinition (pl->line, &name, &len, false))
+     return false;
+ 
++  size_t keyLen = len;
++  name = sdasLabelKey (name, &keyLen);
++  len = keyLen;
+   for (jsp = &jumpStates; *jsp; )
+-    if (!strncmp ((*jsp)->label, name, len) && !(*jsp)->label[len])
++    if ((*jsp)->scope == pl->labelScope && !strncmp ((*jsp)->label, name, len) && !(*jsp)->label[len])
+       {
+         js = *jsp;
+         *jsp = js->next;
+@@ -2360,7 +3463,7 @@
+      another way in; inline assembler may enter any label in ways no line
+      shows */
+   if (in && bankAsmFree && isdigit ((unsigned char) *name) && name[len - 1] == '$' && labelHash &&
+-      (ref = getLabelRef (in->label, NULL)) && ref->refCount == n)
++      (ref = getLabelRefAt (in->label, NULL, pl)) && ref->refCount == n)
+     {
+       unsigned int i, j;
+       unsigned char class[TRACK_COUNT];
+@@ -2426,7 +3529,7 @@
+ static unsigned gptr_high_copies (void)
+ {
+   unsigned mask = 0;
+-  if (!stackMayAlias && bankCurrent == bankEntry && bank_number (bankEntry) >= 0 && tracked[DPH_IDX].copyClass)
++  if (!bankStackAlias (NULL) && bankCurrent == bankEntry && bank_number (bankEntry) >= 0 && tracked[DPH_IDX].copyClass)
+     for (unsigned n = 0; n < 8; n++)
+       if (tracked[rx_slot (n)].copyClass == tracked[DPH_IDX].copyClass)
+         mask |= 1u << n;
+@@ -2542,9 +3645,10 @@
+         {
+           size_t len;
+           const char *label = rtrack_jump_label (p, &len);
+-          if (len)
++          if (label)
+             {
+               rtrack_save_jump (label, len);
++              jumpStates->scope = pl->labelScope;
+               if (!strncmp (p, "jz\t", 3))
+                 rtrack_zero_a (jumpStates->regs);
+             }
+@@ -2572,7 +3676,7 @@
+           if (bankCurrent != f->in) invalidateRelative ();
+           bankCurrent = f->in ? f->in : 15;
+           bankScope = (bankView){bankCache.env.item, f->env};
+-          deleted = (bankAsmFree && !pl->isInline && gptr_reload (&highCopies, p, next)) || bank_update (p);
++          deleted = (bankAsmFree && !pl->isInline && gptr_reload (&highCopies, p, next)) || bank_update (p, f);
+         }
+ 
+       options.verboseAsm = saved_verbose;
+@@ -2595,7 +3699,9 @@
+           for (n = first_new; n; n = n->next)
+             {
+               n->ic = pl->ic;
++              n->labelScope = pl->labelScope;
+               n->mightBeVolatileAccess = pl->mightBeVolatileAccess;
++              n->externalRule = pl->externalRule;
+             }
+ 
+           /* splice chain in place of pl */
+--- mcs51/rtrack.h
++++ mcs51/rtrack.h
+@@ -18,11 +18,35 @@
+   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301 USA
+ -------------------------------------------------------------------------*/
+ 
++size_t mcs51BindingCount (void);
++typedef struct { struct bankAlias *item; size_t count, size; } bankEnv;
++bankEnv mcs51TakeObjects (void);
++bool mcs51BeginPeep (void);
++bool mcs51BankHelper (const char *target);
++void mcs51AssumeInputs (bankEnv *env);
++bool mcs51CheckInputs (bankEnv *env, bool known);
++bool mcs51JoinBindings (const lineNode *a, const lineNode *b);
++bool mcs51CloseBindings (bool needed);
++void mcs51FrameScope (size_t prefix, bankEnv objects);
++void mcs51BankEnd (const lineNode *head);
++const char *mcs51ForwardJump (lineNode *head, const lineNode *line, const char *label);
++int mcs51EquateSize (const char *line);
++bool mcs51CanGrow (lineNode *head, const lineNode *line, unsigned bytes);
++bool mcs51LocalEdge (const lineNode *line);
++bool mcs51SelectedByte (const lineNode *line, unsigned addr);
++// Proven DATA or bit object and an external __bit, neither an exact address.
++enum { MCS51_DSEG = -2, MCS51_BIT = -3 };
++bool mcs51DirectAddress (const lineNode *line, const char *arg, const char *op, bool bit, int *addr);
++bool mcs51Copy (lineNode *head, lineNode *line, peepCopy *copy);
++bool mcs51Observable (lineNode *head, lineNode *line, lineNode *last, const char *op);
++peepOverlap mcs51Overlap (lineNode *head, lineNode *line, const char *left, const char *right, unsigned lw, unsigned rw);
+ void mcs51BankBegin (const iCode *lic);
++int mcs51CurrentBank (void);
++bool mcs51BankAtExit (unsigned bank);
+ bool mcs51PreserveLayout (void);
+ void mcs51RecordTable (lineNode *first, lineNode *dispatch, unsigned count);
+ void mcs51FreeTables (void);
+-bool mcs51BankGuard (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace);
++bool mcs51BankGuard (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace, bool eraseLocal, bool builtin, bool *stackChanged);
+ bool mcs51BankScan (lineNode *head, lineNode *line, bool fromEntryBank, bool findPushPop, int deadReg);
+ 
+ bool _mcs51_rtrackUpdate (const char *line);
+--- port.h
++++ port.h
+@@ -183,14 +183,20 @@
+     int (*getSize) (lineNode * line);
+     bitVect *(*getRegsRead) (lineNode * line);
+     bitVect *(*getRegsWritten) (lineNode * line);
+-    bool (*deadMove) (const char *reg, lineNode * currPl, lineNode * head);
++    lineNode *(*deadMove) (const char *reg, lineNode * currPl, lineNode * head);
+     bool (*notUsed) (const char *reg, lineNode * currPl, lineNode * head);
+     bool (*canAssign) (const char *op1, const char *op2, const char *op3);
+     bool (*notUsedFrom) (const char *reg, const char *label, lineNode *head);
+     bool (*symmParmStack) (const char *name);
+     bool (*canJoinRegs) (const char **regs, char dst[20]);
+     bool (*canSplitReg) (const char *reg, char dst[][16], int nDst);
+-    bool (*bankGuard) (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace);
++    bool (*bankGuard) (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace, bool eraseLocal, bool builtin, bool *stackChanged);
++    bool (*matchVar) (const char *line, const char *start, const char *end);
++    bool (*getCopy) (lineNode *head, lineNode *line, peepCopy *copy);
++    bool (*observable) (lineNode *head, lineNode *line, lineNode *last, const char *op);
++    peepOverlap (*overlap) (lineNode *head, lineNode *line, const char *left, const char *right, unsigned lw, unsigned rw);
++    bool (*canGrow) (lineNode *head, const lineNode *line, unsigned bytes);
++    const char *(*forwardJump) (lineNode *head, const lineNode *line, const char *label);
+   }
+   peep;
+ 

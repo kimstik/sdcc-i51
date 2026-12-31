@@ -35,7 +35,7 @@ the label edits if the pair was accepted.
  
  #if !OPT_DISABLE_PIC14
  void peepRules2pCode(peepRule *);
-@@ -763,7 +780,13 @@
+@@ -788,7 +805,13 @@
    const char *reg = hTabItemWithKey (vars, 1);
  
    if (port->peep.deadMove)
@@ -50,7 +50,7 @@ the label edits if the pair was accepted.
  
    fprintf (stderr, "Function deadMove not initialized in port structure\n");
    return false;
-@@ -796,6 +819,28 @@
+@@ -821,6 +844,28 @@
        entry = hTabNextItemWK (labelHash);
      }
    return entry;
@@ -79,7 +79,7 @@ the label edits if the pair was accepted.
  }
  
  /* labelRefCount:
-@@ -817,17 +862,17 @@
+@@ -842,17 +887,17 @@
  
        if (label)
          {
@@ -102,27 +102,34 @@ the label edits if the pair was accepted.
              }
            else
              {
-@@ -851,79 +896,43 @@
-   return rc;
+@@ -877,17 +922,18 @@
  }
  
-+static bool
+ static bool
+-changeLabelRef (const char *label, lineNode *head, int delta)
+-{
+-  labelHashEntry *entry = getLabelRef (label, head);
+-  if (!entry) // Not a local label.
 +changeLabelRef (peepMatch *trial, const char *label, lineNode *head, int delta)
 +{
 +  int *count = matchRefCount (trial, label, head, true);
 +  if (!count) // Not a local label.
-+    return true;
+     return true;
+-  if (entry->refCount + delta < 0)
+-    {
+-      fprintf (stderr, "*** internal error: label %s may not get negative refCount in %s peephole.\n", label, __func__);
 +  long long next = (long long)*count + delta;
 +  if (next < 0 || next > INT_MAX)
 +    {
 +      fprintf (stderr, "*** internal error: label %s has invalid refCount change in %s peephole.\n", label, __func__);
-+      return false;
-+    }
+       return false;
+     }
+-  entry->refCount += delta;
 +  *count = (int)next;
-+  return true;
-+}
-+
- /* labelRefCountChange:
+   return true;
+ }
+ 
+@@ -895,11 +941,8 @@
   * takes two parameters: a variable (bound to a label name)
   * and a signed int for changing the reference count.
   *
@@ -136,75 +143,25 @@ the label edits if the pair was accepted.
   */
  FBYNAME (labelRefCountChange)
  {
-   int varNumber, RefCountDelta;
--  bool rc = false;
--
--  /* If we don't have the label hash table yet, build it. */
--  if (!labelHash)
--    {
--      buildLabelRefCountHash (head);
--    }
- 
-   if (sscanf (cmdLine, "%*[ \t%]%d %i", &varNumber, &RefCountDelta) == 2)
+@@ -909,7 +952,7 @@
      {
        char *label = hTabItemWithKey (vars, varNumber);
--
        if (label)
--        {
--          labelHashEntry *entry;
--
--          entry = hTabFirstItemWK (labelHash, hashSymbolName (label));
--
--          while (entry)
--            {
--              if (!strcmp (label, entry->name))
--                {
--                  break;
--                }
--              entry = hTabNextItemWK (labelHash);
--            }
--          if (entry)
--            {
--              if (0 <= entry->refCount + RefCountDelta)
--                {
--                  entry->refCount += RefCountDelta;
--                  rc = true;
--                }
--              else
--                {
--                  fprintf (stderr, "*** internal error: label %s may not get"
--                          " negative refCount in %s peephole.\n",
--                           label, __func__);
--                }
--            }
--            else
--            {
--              // Not a local label. We do not know how often it might be referenced.
--              return true;
--            }
--        }
--      else
--        {
--          fprintf (stderr, "*** internal error: var %d not bound"
--                   " in peephole %s rule.\n",
--                   varNumber, __func__);
--        }
+-        return changeLabelRef (label, head, RefCountDelta);
 +        return changeLabelRef (trial, label, head, RefCountDelta);
-+      fprintf (stderr, "*** internal error: var %d not bound in peephole %s rule.\n", varNumber, __func__);
+       fprintf (stderr, "*** internal error: var %d not bound in peephole %s rule.\n", varNumber, __func__);
      }
    else
--    {
--      fprintf (stderr,
--               "*** internal error: labelRefCountChange peephole restriction"
--               " malformed: %s\n", cmdLine);
--    }
--  return rc;
-+    fprintf (stderr, "*** internal error: labelRefCountChange peephole restriction malformed: %s\n", cmdLine);
-+  return false;
- }
+@@ -925,7 +968,7 @@
+   if (!label)
+     return false;
+   if (!currPl->ic || currPl->ic->op != JUMPTABLE)
+-    return changeLabelRef (label, head, -1);
++    return changeLabelRef (trial, label, head, -1);
  
- /* newLabel creates new dollar-label and returns it in the specified container.
-@@ -977,12 +986,17 @@
+   // A second label (200.b) could gain an uncounted computed entry.
+   for (const lineNode *p = currPl->next; p != endPl; p = p->next)
+@@ -994,12 +1037,17 @@
        if (maxLabel < n)
          maxLabel = n;
      }
@@ -223,7 +180,7 @@ the label edits if the pair was accepted.
  
    char *value = traceAlloc (&_G.values, Safe_strdup(entry->name));
    hTabAddItem (&vars, varNumber, value);
-@@ -2915,7 +2929,7 @@
+@@ -2932,7 +2980,7 @@
  static const struct ftab
  {
    const char *fname;
@@ -232,7 +189,7 @@ the label edits if the pair was accepted.
  }
  ftab[] =                                            // sorted on the number of times used
  {                                                   // in the peephole rules on 2010-06-12
-@@ -3027,8 +3041,7 @@
+@@ -3047,8 +3095,7 @@
  /* callFuncByName - calls a function as defined in the table       */
  /*-----------------------------------------------------------------*/
  static int
@@ -242,7 +199,7 @@ the label edits if the pair was accepted.
                  lineNode *currPl, /* first source line matched */
                  lineNode *endPl,  /* last source line matched */
                  lineNode *head)
-@@ -3041,7 +3054,7 @@
+@@ -3061,7 +3108,7 @@
    /* Isolate the function name part (we are passed the full condition
     * string including arguments)
     */
@@ -251,7 +208,7 @@ the label edits if the pair was accepted.
  
    do
      {
-@@ -3100,7 +3113,7 @@
+@@ -3120,7 +3167,7 @@
          {
            if (strcmp (ftab[i].fname, funcName) == 0)
              {
@@ -260,7 +217,7 @@ the label edits if the pair was accepted.
                break;
              }
          }
-@@ -3578,37 +3591,30 @@
+@@ -3598,37 +3645,30 @@
          spl = spl->next;
      }
  

@@ -1,0 +1,197 @@
+mcs51: keep code after a label visible to instruction analysis
+
+A label and an instruction can share an assembler line. Treating the
+whole line as a label misses writes to PSW, control-flow edges and the
+size of the instruction. Split them before register tracking and when
+reading both sides of peephole rules. Keep the original line boundary
+for matching: a label-only rule must not drop an entry point, and a rule
+adding a label to its own match must not match the suffix again.
+A newly visible label before RET is a return target only when its
+whole name matches the jump operand.
+
+--- SDCCgen.h
++++ SDCCgen.h
+@@ -47,6 +47,7 @@
+   unsigned int isLabel:1;
+   unsigned int visited:1;
+   unsigned int mightBeVolatileAccess:1;
++  unsigned int isAttached:1;  // Same assembler line as the preceding label.
+   asmLineNodeBase *aln;
+ }
+ lineElem_t;
+@@ -65,6 +66,7 @@
+   unsigned int isLabel:1;
+   unsigned int visited:1;
+   unsigned int mightBeVolatileAccess:1;
++  unsigned int isAttached:1;  // Same assembler line as the preceding label.
+   asmLineNodeBase *aln;
+ #endif
+   struct lineNode_s *prev;
+@@ -115,6 +117,7 @@
+ void emitComment (unsigned int level, const char *fmt, ...);
+ void setCommentLevel (unsigned int level);
+ void emitLabel (const symbol * tlbl);
++char *attachedCode (char *line, bool isPeepRule);
+ void genInline (iCode * ic);
+ void printLine (lineNode *, struct dbuf_s *);
+ iCode *ifxForOp (const operand *op, const iCode *ic);
+--- SDCCgen.c
++++ SDCCgen.c
+@@ -276,6 +276,48 @@
+   return false;
+ }
+ 
++// The ordinary inline parser already splits labels followed by white space.
++// Recognize only a leading definition, never colons in operands or comments.
++char *
++attachedCode (char *line, bool isPeepRule)
++{
++  const char *name;
++  int len;
++  if (!TARGET_IS_MCS51 || !isLabelDefinition (line, &name, &len, isPeepRule))
++    return NULL;
++  char *code = (char *)name + len + 1;
++  if (*code == ':')
++    code++;
++  const char *op = code + strspn (code, " \t");
++  return *op && *op != ';' ? code : NULL;
++}
++
++static void
++emitInlineLine (char *line)
++{
++  char *code;
++  bool attached = false;
++  while (isspace ((unsigned char)*line))
++    line++;
++  if (!*line)
++    return;
++
++  while ((code = attachedCode (line, false)))
++    {
++      char c = *code;
++      *code = '\0';
++      emitcode (line, NULL);
++      genLine.lineCurr->isLabel = true;
++      genLine.lineCurr->isAttached = attached;
++      *code = c;
++      line = code;
++      attached = true;
++    }
++  emitcode (line, NULL);
++  if (attached)
++    genLine.lineCurr->isAttached = true;
++}
++
+ /*-----------------------------------------------------------------*/
+ /* genInline - write the inline code out                           */
+ /*-----------------------------------------------------------------*/
+@@ -326,10 +368,7 @@
+               ++bp;
+               *bp = '\0';
+               ++bp;
+-              /* Don't emit leading whitespaces */
+-              while (isspace (*begin))
+-                ++begin;
+-              emitcode (begin, NULL);
++              emitInlineLine (begin);
+               genLine.lineCurr->isLabel = 1;
+               begin = bp;
+             }
+@@ -346,12 +385,7 @@
+           inComment = false;
+           *bp++ = '\0';
+ 
+-          /* Don't emit leading whitespaces */
+-          while (isspace (*begin))
+-            ++begin;
+-
+-          if (*begin)
+-            emitcode (begin, NULL);
++          emitInlineLine (begin);
+ 
+           begin = bp;
+           break;
+@@ -362,14 +396,7 @@
+         }
+     }
+   if (begin != bp)
+-    {
+-      /* Don't emit leading whitespaces */
+-      while (isspace (*begin))
+-        ++begin;
+-
+-      if (*begin)
+-        emitcode (begin, NULL);
+-    }
++    emitInlineLine (begin);
+ 
+   Safe_free (buf);
+ 
+@@ -402,8 +429,19 @@
+             }
+         }
+ 
++      // Preserve the original spelling of a label with attached code.
++      if (head->next && head->next->isAttached)
++        {
++          lineNode *first = head;
++          while (head->next && head->next->isAttached)
++            head = head->next;
++          if (!head->isLabel && first->ic && first->ic->op == INLINEASM)
++            dbuf_append_char (oBuf, '\t');
++          for (; first != head; first = first->next)
++            dbuf_append_str (oBuf, first->line);
++        }
+       /* don't indent comments & labels */
+-      if (head->line && (head->isComment || head->isLabel))
++      if (head->line && (head->isComment || head->isLabel || head->isAttached))
+         {
+           dbuf_printf (oBuf, "%s\n", head->line);
+         }
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -539,7 +539,7 @@
+     {
+       if (pl->line && !pl->isDebug && !pl->isComment && pl->isLabel)
+         {
+-          if (strncmp(pl->line, label, len) == 0)
++          if (strncmp(pl->line, label, len) == 0 && (!TARGET_IS_MCS51 || pl->line[len] == ':'))
+             break; /* Found Label */
+           if (strlen(pl->line) != 7       || !ISCHARDIGIT(*(pl->line))   ||
+               !ISCHARDIGIT(*(pl->line+1)) || !ISCHARDIGIT(*(pl->line+2)) ||
+@@ -3228,6 +3228,15 @@
+           else
+             currL = connectLine (currL, newLineNode (lines));
+           currL->isComment = isComment;
++          // Split both patterns and replacements just like the inline source.
++          while ((lp = attachedCode (currL->line, true)))
++            {
++              lineNode *next = newLineNode (lp + strspn (lp, " \t"));
++              *lp = '\0';
++              currL->isLabel = true;
++              currL = connectLine (currL, next);
++              currL->isAttached = true;
++            }
+           currL->isLabel = isLabelDefinition (currL->line, &dummy1, &dummy2, true);
+         }
+     }
+@@ -3570,7 +3579,9 @@
+           continue;
+         }
+ 
+-      if (!matchLine (spl->line, rpl->line, &pr->vars))
++      // Match entire assembler lines, never just a label or just its code.
++      if (spl->isAttached != rpl->isAttached || (!rpl->next && spl->next && spl->next->isAttached) ||
++          !matchLine (spl->line, rpl->line, &pr->vars))
+         return false;
+ 
+       rpl = rpl->next;
+@@ -3866,6 +3877,7 @@
+         lhead = cl = newLineNode (dbuf_c_str (&lb));
+       cl->isComment = pl->isComment;
+       cl->isLabel   = pl->isLabel;
++      cl->isAttached = pl->isAttached;
+       cl->mightBeVolatileAccess = mightBeVolatileAccess && !cl->isComment;
+     }
+ 

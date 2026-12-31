@@ -1,0 +1,269 @@
+mcs51: address the bytes of a wide SFR by their own names
+
+The bytes of a multi-byte SFR are separate registers and need not be
+adjacent. Format each byte operand from its own address, and use a
+temporary when writing one byte would change a source byte that is
+still to be read.
+
+--- SDCCsymt.c
++++ SDCCsymt.c
+@@ -2298,6 +2298,12 @@
+         else
+           SPEC_VOLATILE (sym->etype) = 1;
+       }
++
++  // An allocated RSEG label is one address, not a packed list of
++  // direct bytes. A separate translation unit may provide the list.
++  if (TARGET_IS_MCS51 && SPEC_SCLS (sym->etype) == S_SFR && IS_SPEC (sym->type) && !IS_ABSOLUTE (sym->etype) &&
++      !IS_TYPEDEF (sym->etype) && (!IS_EXTERN (sym->etype) || sym->ival) && getSize (sym->type) > 1)
++    werrorfl (sym->fileDef, sym->lineDef, E_NOT_ALLOWED, "multi-byte SFR definition without __at");
+ 
+   if (TARGET_IS_MCS51 && IS_ABSOLUTE (sym->etype) && SPEC_SCLS (sym->etype) == S_SFR)
+     {
+--- mcs51/gen.c
++++ mcs51/gen.c
+@@ -856,7 +856,15 @@
+       //printTypeChainRaw(sym->type, NULL);
+       //printf("space = %s\n", space ? space->sname : "NULL");() && (aop->size > 1))
+       sym->aop = aop = newAsmop (SPEC_SCLS (getSpec (sym->type)) == S_SFR ? AOP_SFR : AOP_DIR);
+-      aop->aopu.aop_dir = sym->rname;
++      if (aop->type == AOP_SFR)
++        {
++          // SDAS and SDLD exchange only three bytes per address.
++          if (getSize (sym->type) > 3 && !SPEC_ABSA (sym->etype))
++            werrorfl (ic->filename, ic->lineno, E_NOT_ALLOWED, "__sfr32 access without __at");
++          aop->aopu.aop_sym = sym;
++        }
++      else
++        aop->aopu.aop_dir = sym->rname;
+       aop->size = getSize (sym->type);
+       aop->aop_is_volatile = IS_VOLATILE (sym->type);
+       return aop;
+@@ -1638,6 +1646,50 @@
+     }
+ }
+ 
++// Multi-byte SEND and RETURN use the low lanes of the same ABI value.
++// A write to a register must not precede a later volatile read of it.
++// For computed results also keep scratch registers out of the destination.
++bool
++mcs51SfrNeedsTemp (operand *op, bool toAbi)
++{
++  if (!IS_TRUE_SYMOP (op) || !IS_SPEC (operandType (op)) || SPEC_SCLS (OP_SYM_ETYPE (op)) != S_SFR || operandSize (op) <= 1)
++    return false;
++  for (unsigned i = 0; i < operandSize (op); i++)
++    {
++      int addr = mcs51SfrByte (OP_SYMBOL (op), i);
++      if (addr < 0)
++        return true;
++      for (unsigned j = 0; j < ASMOP_ABDPTR->size && (!toAbi || j < i); j++)
++        if (addr == strtol (ASMOP_ABDPTR->aopu.aop_reg[j]->base, NULL, 0))
++          return true;
++    }
++  return false;
++}
++
++// Use the same direct byte for loads and stores. Expose absolute
++// addresses to the normal register and alias analysis, not as shifts
++// over a symbol the assembler alone could evaluate.
++static void
++formatDirect (struct dbuf_s *buf, const asmop *aop, int offset)
++{
++  if (aop->type == AOP_SFR)
++    {
++      const symbol *sym = aop->aopu.aop_sym;
++      int addr = mcs51SfrByte (sym, offset);
++      if (aop->size == 1)
++        dbuf_append_str (buf, sym->rname);
++      else if (addr >= 0)
++        dbuf_printf (buf, "0x%02x", (unsigned)addr);
++      else
++        // Only unary byte selectors give SDAS a relocatable __sfr16.
++        dbuf_printf (buf, "%c%s", offset ? '>' : '<', sym->rname);
++    }
++  else if (offset)
++    dbuf_printf (buf, "(%s + %d)", aop->aopu.aop_dir, offset);
++  else
++    dbuf_append_str (buf, aop->aopu.aop_dir);
++}
++
+ /*-------------------------------------------------------------------*/
+ /* aopGet - for fetching value of the aop                            */
+ /*-------------------------------------------------------------------*/
+@@ -1749,18 +1801,7 @@
+ 
+         case AOP_DIR:
+         case AOP_SFR:
+-          if (aop->type == AOP_SFR && aop->size > 1)
+-            {
+-              dbuf_printf (&dbuf, "((%s >> %d) & 0xFF)", aop->aopu.aop_dir, offset * 8);
+-            }
+-          else if (offset)
+-            {
+-              dbuf_printf (&dbuf, "(%s + %d)", aop->aopu.aop_dir, offset);
+-            }
+-          else
+-            {
+-              dbuf_printf (&dbuf, "%s", aop->aopu.aop_dir);
+-            }
++          formatDirect (&dbuf, aop, offset);
+           break;
+ 
+         case AOP_ACC:
+@@ -1890,18 +1931,7 @@
+ 
+     case AOP_DIR:
+     case AOP_SFR:
+-      if (aop->type == AOP_SFR && aop->size > 1)
+-        {
+-          dbuf_printf (&dbuf, "((%s >> %d) & 0xFF)", aop->aopu.aop_dir, offset * 8);
+-        }
+-      else if (offset)
+-        {
+-          dbuf_printf (&dbuf, "(%s + %d)", aop->aopu.aop_dir, offset);
+-        }
+-      else
+-        {
+-          dbuf_append_str (&dbuf, aop->aopu.aop_dir);
+-        }
++      formatDirect (&dbuf, aop, offset);
+ 
+       if (!EQ (dbuf_c_str (&dbuf), s) || aop->aop_is_volatile)
+         {
+@@ -12855,7 +12885,8 @@
+ 
+   size = getDataSize (result);
+ 
+-  if ((size > 1) && (AOP_TYPE (result) != AOP_REG) &&   /* for registers too? (regression test passes) */
++  // A volatile destination may itself be the literal scratch register.
++  if (size > 1 && AOP_TYPE (result) != AOP_REG && !mcs51SfrNeedsTemp (result, false) &&
+       (AOP_TYPE (right) == AOP_LIT) && !aopPutUsesAcc (result->aop, opGet (right, 0, false, false), 0))
+     {
+       genLiteralAssign (result, right, size, opPut);
+@@ -12872,6 +12903,32 @@
+   else
+     {
+       offset = 0;
++      // Only bytes following a possible PSW store need a fixed address.
++      // Select the physical byte before emitting any part of the store.
++      int first = size, bank = -1;
++      if (AOP_TYPE (result) == AOP_SFR && AOP_TYPE (right) == AOP_REG)
++        for (int i = 0; i + 1 < size; i++)
++          {
++            int addr = mcs51SfrByte (AOP (result)->aopu.aop_sym, i);
++            if (addr < 0 || addr == 0xd0)
++              {
++                first = i + 1;
++                bank = mcs51CurrentBank ();
++                break;
++              }
++          }
++      // If RS is unknown, each allocated Rn has its own slot in the
++      // function bank. The same offset in any other bank is distinct.
++      if (first < size && bank < 0)
++        {
++          bank = FUNC_REGBANK (currFunc->type);
++          for (int i = first; i < size; i++)
++            {
++              const reg_info *reg = AOP (right)->aopu.aop_reg[i];
++              if (reg->rIdx <= R0_IDX)
++                emitcode ("mov", "0x%02x,%s", 8 * bank + reg->offset, reg->name);
++            }
++        }
+       while (size--)
+         {
+           // Check for overwriting of result.
+@@ -12880,7 +12937,14 @@
+               if (result->aop->aopu.aop_reg[i]->rIdx == right->aop->aopu.aop_reg[offset]->rIdx)
+                 wassert (0);
+ 
+-          opPut(result, opGet (right, offset, false, false), offset);
++          if (offset >= first && AOP (right)->aopu.aop_reg[offset]->rIdx <= R0_IDX)
++            {
++              char source[sizeof "0x00"];
++              SNPRINTF (source, sizeof source, "0x%02x", 8 * bank + AOP (right)->aopu.aop_reg[offset]->offset);
++              opPut (result, source, offset);
++            }
++          else
++            opPut (result, opGet (right, offset, false, false), offset);
+           offset++;
+         }
+     }
+--- mcs51/gen.h
++++ mcs51/gen.h
+@@ -75,7 +75,7 @@
+       char *aop_immd1;          /* if immediate others are implied */
+       char *aop_immd2;          /* cast remat will generate this   */
+     } aop_immd;
+-    symbol *aop_sym;            /* symbol when AOP_STK */
++    symbol *aop_sym;            /* symbol when AOP_STK or AOP_SFR */
+     const char *aop_str[8];     /* just a string array containing the location */
+   }
+   aopu;
+@@ -94,6 +94,7 @@
+   return (SPEC_ADDR (sym->etype) >> (8 * offset)) & 0xff;
+ }
+ 
++bool mcs51SfrNeedsTemp (operand *op, bool toAbi);
+ void gen51Code (iCode *);
+ void mcs51_emitDebuggerSymbol (const char *);
+ 
+--- mcs51/ralloc.c
++++ mcs51/ralloc.c
+@@ -2342,6 +2342,21 @@
+   if (!dic)
+     return 0;                   /* did not find */
+ 
++  // Keep the temporary when the producer needs scratch or ABI registers.
++  // A (possibly narrowing) direct DATA copy needs only MOV direct,direct.
++  if (mcs51SfrNeedsTemp (IC_RESULT (ic), false))
++    {
++      operand *op = IC_RIGHT (dic);
++      if (!(IS_ASSIGN_ICODE (dic) || dic->op == CAST) || !IS_TRUE_SYMOP (op) ||
++          !IS_SPEC (operandType (op)) || SPEC_NOUN (OP_SYM_ETYPE (op)) != V_INT || operandSize (op) < operandSize (IC_RESULT (ic)))
++        return 0;
++      const symbol *sym = OP_SYMBOL (op);
++      const memmap *space = SPEC_OCLS (sym->etype);
++      if ((space != data && space != overlay) || sym->onStack || sym->iaccess || sym->psbase ||
++          (SPEC_ABSA (sym->etype) && SPEC_ADDR (sym->etype) > 0x80 - operandSize (op)))
++        return 0;
++    }
++
+   /* if assignment then check that right is not a bit */
+   if (ASSIGNMENT (ic) && !POINTER_SET (ic))
+     {
+@@ -2923,7 +2938,7 @@
+   if (uic->op == IFX)
+     goto accuse;
+ 
+-  if (uic->op == JUMPTABLE)
++  if (uic->op == JUMPTABLE || (ASSIGNMENT (uic) && mcs51SfrNeedsTemp (IC_RESULT (uic), false)))
+     return;
+ 
+   if (POINTER_SET (uic) && getSize (aggrToPtr (operandType (IC_RESULT (uic)), FALSE)) > 1)
+@@ -3521,6 +3536,25 @@
+   for (i = 0; i < count; i++)
+     packRegisters (ebbs, i);
+ 
++  // A direct SEND or RETURN has no assignment to retain. Materialize
++  // the read after packing, before the regular liveness and spill passes.
++  for (i = 0; i < count; i++)
++    for (ic = ebbs[i]->sch; ic; ic = ic->next)
++      if ((ic->op == RETURN || ic->op == SEND) && mcs51SfrNeedsTemp (IC_LEFT (ic), true))
++        {
++          operand *op = IC_LEFT (ic);
++          sym_link *type = operandSize (op) == 2 ? newIntLink () : newLongLink ();
++          SPEC_USIGN (type) = 1;
++          iCode *read = newiCode ('=', NULL, op);
++          IC_RESULT (read) = newiTempOperand (type, true);
++          IC_LEFT (ic) = operandFromOperand (IC_RESULT (read));
++          bitVectUnSetBit (OP_USES (op), ic->key);
++          OP_USES (op) = bitVectSetBit (OP_USES (op), read->key);
++          OP_DEFS (IC_RESULT (read)) = bitVectSetBit (OP_DEFS (IC_RESULT (read)), read->key);
++          OP_USES (IC_LEFT (ic)) = bitVectSetBit (OP_USES (IC_LEFT (ic)), ic->key);
++          addiCodeToeBBlock (ebbs[i], read, ic);
++        }
++
+   /* liveranges probably changed by register packing
+      so we compute them again */
+   recomputeLiveRanges (ebbs, count, FALSE);

@@ -1,0 +1,71 @@
+peephole: apply the last matching rule without replaying its conditions
+
+Searching from the end selects the same rightmost match, but runs its
+conditions only once. In particular labelRefCountChange must not count
+a removed branch twice or count branches that were never removed.
+
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -4218,7 +4218,6 @@
+   lineNode *spl;
+   peepRule *pr;
+   lineNode *mtail = NULL;
+-  lineNode *tailSpl = NULL;
+   bool restart, replaced, retracked = false;
+   unsigned long rule_application_counter = 0ul;
+ 
+@@ -4245,9 +4244,14 @@
+           if (restart && pr->barrier)
+             break;
+ 
+-          tailSpl = NULL;
+-
+-          for (spl = *pls; spl; spl = replaced ? spl : spl->next)
++          // Conditions can edit label counts and even remove instructions.
++          // For tail rules try the rightmost start first, matching forward as usual.
++          spl = *pls;
++          if (pr->tail)
++            while (spl && spl->next)
++              spl = spl->next;
++
++          for (; spl; spl = replaced ? spl : pr->tail ? spl->prev : spl->next)
+             {
+               replaced = false;
+ 
+@@ -4274,20 +4278,10 @@
+               /* if it matches */
+               if (matchRule (spl, &mtail, pr, *pls))
+                 {
++                  applyRule (pr, pls, &spl, mtail, &rule_application_counter, &restart);
+                   if (pr->tail)
+-                    {
+-                      /* tail rule: remember the match position and
+-                         keep scanning for a later match */
+-                      tailSpl = spl;
+-                    }
+-                  else
+-                    {
+-                      /* restart at the replaced line */
+-                      replaced = true;
+-
+-                      applyRule (pr, pls, &spl, mtail,
+-                                 &rule_application_counter, &restart);
+-                    }
++                    break;
++                  replaced = true;
+                 }
+ 
+               if (pr->vars)
+@@ -4299,12 +4293,6 @@
+ 
+               freeTrace (&_G.values);
+             }
+-
+-          /* tail rule: apply at the last position that matched
+-             during the scan */
+-          if (tailSpl && matchRule (tailSpl, &mtail, pr, *pls))
+-            applyRule (pr, pls, &tailSpl, mtail,
+-                       &rule_application_counter, &restart);
+         }
+     } while (restart);
+ 

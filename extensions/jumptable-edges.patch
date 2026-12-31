@@ -37,16 +37,16 @@ diff --git a/src/mcs51/gen.c b/src/mcs51/gen.c
    /* now we are ready to call the
       peep hole optimizer */
    if (!options.nopeep && !mcs51PreserveLayout ())
--    peepHole (&genLine.lineHead);
+-    original = peepWithInputs (&inputs, &frame.select, spills);
 +    {
 +      /* Only genJumpTab's original dispatch has a known set of successors. */
 +      if (hasJumpTable && !hasInline && !options.asmpeep && !options.peep_file && !options.acall_ajmp)
 +        mcs51RemoveDeadMovesAcrossTables (genLine.lineHead);
-+      peepHole (&genLine.lineHead);
++      original = peepWithInputs (&inputs, &frame.select, spills);
 +    }
  
    mcs51FreeTables ();
-   mcs51_dropUnusedSpills (genLine.lineHead);
+   if (!original) mcs51_dropUnusedSpills (genLine.lineHead);
 diff --git a/src/mcs51/peep.c b/src/mcs51/peep.c
 --- a/src/mcs51/peep.c
 +++ b/src/mcs51/peep.c
@@ -66,38 +66,15 @@ diff --git a/src/mcs51/peep.c b/src/mcs51/peep.c
  } _G;
  
  /*-----------------------------------------------------------------*/
-@@ -192,20 +194,22 @@
-   p = label;
+@@ -187,7 +187,7 @@
+   memcpy (label, start, end - start);
+   label[end - start] = '\0';
  
-   /* 2. increment "label jump-to count" */
--  if (!incLabelJmpToCount (p))
-+  if (!_G.beforePeep && !incLabelJmpToCount (p))
+-  if (!incLabelJmpToCount (label, pl))
++  if (!_G.beforePeep && !incLabelJmpToCount (label, pl))
      return NULL;
- 
-   /* 3. search lineNode with label definition and return it */
-+  lineNode *found = NULL;
-+  size_t len = strlen (p);
-   for (cpl = _G.head; cpl; cpl = cpl->next)
--    {
--      if (cpl->isLabel
--          && strncmp (p, cpl->line, strlen(p)) == 0
--          && cpl->line[strlen (p)] == ':')
--        {
-+    if (cpl->isLabel && !strncmp (p, cpl->line, len) && cpl->line[len] == ':')
-+      {
-+        if (!_G.beforePeep)
-           return cpl;
--        }
--    }
--  return NULL;
-+        if (found)
-+          return NULL;
-+        found = cpl;
-+      }
-+  return found;
+   return sdasFindLabel (_G.head, pl, label);
  }
- 
- /*-----------------------------------------------------------------*/
 @@ -387,6 +391,44 @@
    for (; *line && !isspace ((unsigned char) *line); line++)
      if (isupper ((unsigned char) *line))
@@ -278,9 +255,9 @@ diff --git a/src/mcs51/peep.h b/src/mcs51/peep.h
  -------------------------------------------------------------------------*/
  
 +void mcs51RemoveDeadMovesAcrossTables (lineNode *head);
- bool mcs51DeadMove (const char *reg, lineNode *currPl, lineNode *head);
+ lineNode *mcs51DeadMove (const char *reg, lineNode *currPl, lineNode *head);
  bool mcs51notUsed (const char *what, lineNode *endPl, lineNode *head);
- bool mcs51notUsedFrom (const char *what, const char *label, lineNode *head);
+ 
 diff --git a/src/mcs51/rtrack.c b/src/mcs51/rtrack.c
 --- a/src/mcs51/rtrack.c
 +++ b/src/mcs51/rtrack.c
@@ -303,7 +280,7 @@ diff --git a/src/mcs51/rtrack.h b/src/mcs51/rtrack.h
 +++ b/src/mcs51/rtrack.h
 @@ -24,6 +24,7 @@
  void mcs51FreeTables (void);
- bool mcs51BankGuard (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace);
+ bool mcs51BankGuard (lineNode *first, lineNode *last, lineNode *head, const lineNode *replace, bool eraseLocal, bool builtin, bool *stackChanged);
  bool mcs51BankScan (lineNode *head, lineNode *line, bool fromEntryBank, bool findPushPop, int deadReg);
 +bool mcs51InBankZero (lineNode *head, const lineNode *line);
  

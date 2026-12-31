@@ -1,0 +1,267 @@
+mcs51: extend an unsigned byte directly into the return registers
+
+A cast to a wider type kept its result out of DPTR even when the next
+iCode returns it. Allow an unsigned byte or bit that is extended to
+two bytes immediately before RETURN. Load a known literal into DPH
+from A or Rn unless DPL is a literal too, as MOV DPTR is shorter
+then. Use Rn only once the dead loads are gone, so that this read
+does not keep one of them.
+
+--- mcs51/gen.c
++++ mcs51/gen.c
+@@ -2471,6 +2471,12 @@
+ 
+   if (to->type == AOP_STR && from->type == AOP_REG &&
+       EQ (to->aopu.aop_str[to_offset], from->aopu.aop_reg[from_offset]->name))
++    {
++      return;
++    }
++
++  if (to->type == AOP_REG && from->type == AOP_STR &&
++      EQ (to->aopu.aop_reg[to_offset]->name, from->aopu.aop_str[from_offset]))
+     {
+       return;
+     }
+--- mcs51/ralloc.c
++++ mcs51/ralloc.c
+@@ -2629,6 +2629,17 @@
+   return true;
+ }
+ 
++// A zero extension just before the return can write dptr directly:
++// the source byte is read once, before dpl, and nothing runs between.
++static bool
++extendsIntoReturn (const iCode *ret, const iCode *cast)
++{
++  sym_link *to = operandType (IC_RESULT (cast)), *from = operandType (IC_RIGHT (cast));
++
++  return ret->op == RETURN && cast->next == ret && getSize (to) == 2 && getSize (from) <= 1 &&
++    IS_INTEGRAL (to) && IS_INTEGRAL (from) && !IS_BITFIELD (from) && (IS_BOOLEAN (from) || SPEC_USIGN (from));
++}
++
+ /*-----------------------------------------------------------------*/
+ /* packRegsForOneuse : - will reduce some registers for single Use */
+ /*-----------------------------------------------------------------*/
+@@ -2681,7 +2692,7 @@
+   if (dic->op == CAST)
+     {
+       /* to a bigger type */
+-      if (getSize (OP_SYM_TYPE (IC_RESULT (dic))) > getSize (OP_SYM_TYPE (IC_RIGHT (dic))))
++      if (getSize (OP_SYM_TYPE (IC_RESULT (dic))) > getSize (OP_SYM_TYPE (IC_RIGHT (dic))) && !extendsIntoReturn (ic, dic))
+         {
+           /* then we can not, since we cannot predict the usage of b & acc */
+           return NULL;
+--- mcs51/rtrack.c
++++ mcs51/rtrack.c
+@@ -1681,7 +1681,15 @@
+   return true;
+ }
+ 
+-static bool register_operand (const char *operand);
++// The transfer functions use physical SFRs. A direct symbol, unlike
++// A or DPTR, can be reassigned even in a different function.
++static bool register_binding (const char *name, bankView v)
++{
++  int expected = bank_predefined (name, -1);
++  return expected >= 0 && bank_address (name, v, false) == expected;
++}
++
++static bool register_operand (const char *operand, bankView v);
+ 
+ // Disprove equality on the requested bits of reg. Walk back through register
+ // copies only. Each forced bit either disproves equality or drops out of
+@@ -1712,11 +1720,11 @@
+     bool dptr = !strncmp (dst, "dptr,", 5);
+     bool any = false;
+     int bank = bank_number (f->in);
+-    if (dptr ? !mov : !register_operand (dst)) return false;
++    if (dptr ? !mov : !register_operand (dst, v)) return false;
+     if (bank < 0 ? bank_ar_token (dst) : !bank_regs_match (dst, bank, v, &any)) return false;
+     if (dptr ? reg != DPL_IDX && reg != DPH_IDX : mcs51_regname_to_idx (dst) != reg) continue;
+     if (*src != '#') {
+-      if (!mov || dptr || *argEnd (src) || !register_operand (src)) return false;
++      if (!mov || dptr || *argEnd (src) || !register_operand (src, v)) return false;
+       reg = mcs51_regname_to_idx (src);
+       if (reg < 0) return false;
+       continue;
+@@ -2149,13 +2157,13 @@
+ 
+ /* An address match proves aliasing, not permission to remove a memory
+    access. Only rewrite explicit register operands and their arN aliases. */
+-static bool register_operand (const char *operand)
++static bool register_operand (const char *operand, bankView v)
+ {
+   char op[SDCC_NAME_MAX + 32];
+   if (!bank_operand (operand, op, sizeof (op))) return false;
+   const char *r = op[0] == 'a' && op[1] == 'r' ? op + 1 : op;
+-  return mcs51Rn (r) ||
+-         !strcmp (op, "a") || !strcmp (op, "b") || !strcmp (op, "dpl") || !strcmp (op, "dph");
++  return mcs51Rn (r) || !strcmp (op, "a") ||
++         ((!strcmp (op, "b") || !strcmp (op, "dpl") || !strcmp (op, "dph")) && register_binding (op, v));
+ }
+ 
+ static int bank_reg_index (const char *operand)
+@@ -2517,6 +2525,9 @@
+ }
+ 
+ 
++/* set while the whole list is retracked, after the peephole rules removed dead loads */
++static bool liveOnly;
++
+ /* Update the tracked values for one assembler line. */
+ static bool rtrack_update (const char *line)
+ {
+@@ -2559,7 +2570,7 @@
+           if (0 <= regIdx)
+             {
+               const char *name = track_name (regIdx);
+-              bool rewrite = name && register_operand (line + 4);
++              bool rewrite = name && register_operand (line + 4, bankScope);
+               const char *argument = strstr (line, ",") + 1;
+               int value;
+ 
+@@ -2571,14 +2582,16 @@
+               /* check literal mov to register */
+               if (0 <= value)
+                 {
++                  /* two immediates are left to the much better peephole rule for MOV DPTR */
++                  bool single = regIdx != DPL_IDX &&
++                                (regIdx != DPH_IDX || (!rtrack_exact (DPL_IDX) && !tracked[DPL_IDX].symbol));
+                   if (rewrite && rtrack_exact (regIdx) && (value == tracked[regIdx].value))
+                     {
+                       D(emitcode (";", "genFromRTrack removed\t%s", line));
+                       return true;
+                     }
+                   if (rewrite && rtrack_exact (A_IDX) && (value == tracked[A_IDX].value) &&
+-                      (regIdx != A_IDX) && (regIdx != DPL_IDX) && (regIdx != DPH_IDX))
+-                      /* ignore DPL/DPH for now as peephole rule for MOV DPTR is much better */
++                      (regIdx != A_IDX) && single)
+                     {
+                       /* occurs in regression test mcs51-small */
+                       D(emitcode (";", "genFromRTrack-1 replaced\t%s", line));
+@@ -2603,6 +2616,13 @@
+                       emitcode ("dec", "%s", name);
+                       modified = true;
+                     }
++                  /* Rn may hold the value only for a dead load, which this read would keep.
++                     B keeps its immediate for the peephole rules for MUL. */
++                  else if (rewrite && liveOnly && regIdx == DPH_IDX && single && rtrackGetLit (argument) != argument)
++                    {
++                      emitcode ("mov", "%s,%s", name, rtrackGetLit (argument));
++                      return true;
++                    }
+ 
+                   rtrack_data_set_val (regIdx, (unsigned char) value);
+                 }
+@@ -2618,7 +2638,7 @@
+                 {
+                   int src = bank_reg_index (argument);
+                   int orig = copiedFrom[src];
+-                  if (rewrite && *argEnd (line + 4) == ',' && *argument == 'r' && register_operand (argument) && argEnd (argument) == lineCodeEnd (argument) &&
++                  if (rewrite && *argEnd (line + 4) == ',' && *argument == 'r' && register_operand (argument, bankScope) && argEnd (argument) == lineCodeEnd (argument) &&
+                       tracked[src].copyClass && tracked[src].copyClass != tracked[regIdx].copyClass)
+                     {
+                       // An equal A shortens MOV arN,Rm to MOV Rn,A and also feeds B and DPTR directly.
+@@ -2638,7 +2658,7 @@
+                           return true;
+                         }
+                     }
+-                  if (rtrack_data_copy_dst_src (regIdx, src) && rewrite && register_operand (argument))
++                  if (rtrack_data_copy_dst_src (regIdx, src) && rewrite && register_operand (argument, bankScope))
+                     {
+                       D(emitcode (";", "genFromRTrack removed\t%s", line));
+                       return true;
+@@ -2701,6 +2721,7 @@
+                     {
+                       if (dptr + reachable[i].offset == value)
+                         {
++                          if (strcmp (reachable[i].parm, "dptr") && !register_binding (reachable[i].parm, bankScope)) continue;
+                           /* check if an overflow would occur */
+                           if ((reachable[i].offset == -255) && ((dptr & 0xff) != 0xff)) continue;
+                           if ((reachable[i].offset ==   -1) && ((dptr & 0xff) == 0x00)) continue;
+@@ -2727,7 +2748,7 @@
+                   char s[32];
+                   sprintf (s, "#0x%02x", value & 0xff);
+ 
+-                  if (s != rtrackGetLit(s))
++                  if (s != rtrackGetLit(s) && register_binding ("dpl", bankScope))
+                     {
+                       /* does not occur in any regression test */
+                       D(emitcode (";", "genFromRTrack-5 replaced\t%s", line));
+@@ -2743,7 +2764,7 @@
+                   char s[32];
+                   sprintf (s, "#0x%02x", value >> 8);
+ 
+-                  if (s != rtrackGetLit (s))
++                  if (s != rtrackGetLit (s) && register_binding ("dph", bankScope))
+                     {
+                       /* does not occur in any regression test */
+                       D(emitcode (";", "genFromRTrack-6 replaced\t%s", line));
+@@ -2948,7 +2969,7 @@
+   // equality. A comparison through @Ri does not establish a stable byte.
+   if (!strncmp (line, "cjne\t", 5))
+     {
+-      int regIdx = register_operand (line + 5) ? bank_reg_index (line + 5) : -1;
++      int regIdx = register_operand (line + 5, bankScope) ? bank_reg_index (line + 5) : -1;
+       const char *arg = lineDelimiter (line + 5, ',');
+       if (regIdx >= 0 && *arg == ',')
+         {
+@@ -3024,7 +3045,7 @@
+       !strncmp (line, "orl\ta,", 6) || !strncmp (line, "xrl\ta,", 6))
+     {
+       int rhs = line[6] == '#' ? valuefromliteral (line + 7) : -1;
+-      if (line[6] != '#' && register_operand (line + 6) && argEnd (line + 6) == lineCodeEnd (line + 6))
++      if (line[6] != '#' && register_operand (line + 6, bankScope) && argEnd (line + 6) == lineCodeEnd (line + 6))
+         {
+           int reg = bank_reg_index (line + 6);
+           if (reg >= 0 && rtrack_exact (reg))
+@@ -3268,9 +3289,13 @@
+     const char *o = op[n];
+     if (bit && n == 1 && carry && have[n] && o[0] == '/') o++;
+     if (!have[n] || o[0] == '#' || o[0] == '/' || !strcmp (o, "a") ||
+-        (!bit && (!strcmp (o, "acc") || !strcmp (o, "b"))) || !strcmp (o, "dpl") ||
+-        !strcmp (o, "dph") || !strcmp (o, "psw") || !strcmp (o, "c") || !strcmp (o, "cy") || !strcmp (o, "dptr"))
++        !strcmp (o, "c") || !strcmp (o, "dptr"))
+       continue;
++    if (!strcmp (o, "acc") || !strcmp (o, "b") || !strcmp (o, "dpl") || !strcmp (o, "dph") ||
++        !strcmp (o, "psw") || !strcmp (o, "cy") || !strcmp (o, "sp")) {
++      if (!register_binding (o, bankScope)) { invalidateAll (); bankCurrent = next; return false; }
++      if (!bit) continue;
++    }
+     if (o[0] == '@')
+       {
+         if (!lineIsInst (&node, "movx") && !lineIsInst (&node, "movc"))
+@@ -3298,7 +3323,7 @@
+     int addr = bank_address (o, bankScope, bit);
+     if (addr == BANK_UNKNOWN || (addr >= 0 && addr < 0x80 && bitVectBitValue (volatileData, addr)))
+       { invalidateAll (); bankCurrent = next; return false; }
+-    if (!bit && addr >= 0 && addr < 32 && !register_operand (o))
++    if (!bit && addr >= 0 && addr < 32 && !register_operand (o, bankScope))
+       {
+         // Only numeric addresses and the register banks themselves denote raw bytes here.
+         // An absolute C object may be volatile, even when addressed through an offset or an equate.
+@@ -3566,7 +3591,7 @@
+   unsigned mask = *copies;
+   *copies = 0;
+   if (bankCurrent != bankEntry || strncmp (line, "mov\tdph,r", 9) ||
+-      line[9] < '0' || line[9] > '7' || line[10] || !(mask & (1u << (line[9] - '0'))))
++      line[9] < '0' || line[9] > '7' || line[10] || !(mask & (1u << (line[9] - '0'))) || !register_binding ("dph", bankScope))
+     return false;
+   while (next) {
+     if (next->isInline || !next->line || (next->ic && next->ic->op == INLINEASM)) return false;
+@@ -3599,6 +3624,7 @@
+   lineNode *list = *head;
+   while (list->prev)
+     list = list->prev;
++  liveOnly = list == *head;
+   invalidateAll ();
+ 
+   unsigned highCopies = 0;
+@@ -3753,6 +3779,7 @@
+     }
+ 
+   /* the state of this pass must not leak into later code generation */
++  liveOnly = false;
+   invalidateAll ();
+ 
+   return changed;

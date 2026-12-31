@@ -46,8 +46,8 @@ def main():
         for name, _, expected, operation in CASES:
             match = re.search(rf"^_isr_{name}:\s*\n(.*?)(?=^_isr_\w+:|\Z)", asm, re.M | re.S)
             body = match[1] if match is not None else ""
-            pushes = list(re.finditer(r"^\s*push\s+psw\s*$", body, re.M))
-            pops = list(re.finditer(r"^\s*pop\s+psw\s*$", body, re.M))
+            pushes = list(re.finditer(r"^\s*push\s+0xd0\s*$", body, re.M))
+            pops = list(re.finditer(r"^\s*pop\s+0xd0\s*$", body, re.M))
             reti = re.search(r"^\s*reti\s*$", body, re.M)
             write = re.search(operation, body) if operation is not None else None
             saved = len(pushes) == len(pops) == 1 and write is not None and reti is not None and pushes[0].start() < write.start() < pops[0].start() < reti.start()

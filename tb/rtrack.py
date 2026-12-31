@@ -450,6 +450,29 @@ def pointer_aliases(compiler, out):
     print(f'{"PASS" if ok else "FAIL"} address use: {ram[0x30]}, {ram[0x31]}')
     yield ok
 
+    # Writing the byte just read back to itself is harmless. Changing the pointer is not.
+    for dst, addr, expected, reads in [('ar2', 2, 0x25, 1), ('ar0', 0x24, 0x45, 2), ('0x00', 0x24, 0x45, 2)]:
+        body = f'mov 0x25,#0x45;mov 0x{addr:02x},#0x25;mov r0,#0x{addr:02x};mov {dst},@r0;mov a,@r0;mov 0x30,a;mov 0x31,{dst}'
+        ram, code = run_alias(compiler, out, 'reread_' + dst, body)
+        count = sum(len(op) == 2 and op[1].endswith(',@r0') for op in code)
+        ok = (ram[0x30], ram[0x31], count) == (expected, 0x25, reads)
+        print(f'{"PASS" if ok else "FAIL"} reread {dst}: {ram[0x30]}, {ram[0x31]}, {count} reads')
+        yield ok
+
+    # If the load leaves R0 alone, writing the byte back is redundant.
+    body = 'mov 0x24,#0x45;mov r0,#0x24;mov a,@r0;mov @r0,a;mov 0x30,a;mov 0x31,0x24'
+    ram, code = run_alias(compiler, out, 'restore_same', body)
+    ok = ram[0x30] == ram[0x31] == 0x45 and ['mov', '@r0,a'] not in code
+    print(f'{"PASS" if ok else "FAIL"} restore through unchanged R0: {ram[0x30]}, {ram[0x31]}')
+    yield ok
+
+    # A reverse copy through @R0 writes the new target when the load changed R0.
+    body = 'mov 0x25,#0x45;mov 0x24,#0x25;mov r0,#0x24;mov ar0,@r0;mov @r0,ar0;mov 0x30,0x25'
+    ram, _ = run_alias(compiler, out, 'restore_pointer', body)
+    ok = ram[0x30] == 0x25
+    print(f'{"PASS" if ok else "FAIL"} restore through changed R0: {ram[0x30]}')
+    yield ok
+
     # Whitespace after the mnemonic does not change the indirect write.
     for op, expected in [('inc', 0x36), ('dec', 0x34)]:
         body = 'mov\t0x32,#0x04;mov\t0x35,#0x11;mov\ta,0x32;anl\ta,#0x0f;mov\tr0,a;mov\tr4,#0x35;mov\t0x30,r4;'
@@ -590,10 +613,10 @@ def main():
         run = subprocess.run([compiler, '-mmcs51', '--c1mode', *options, '-o', str(asmfile)], input=source, text=True)
         lines = [l.split(';')[0].strip() for l in asmfile.read_text(encoding='utf-8').splitlines()] if asmfile.exists() else []
         written, left = asm.split('\n').count(line), lines.count(line)
-        if name.startswith('DATA bank '):
+        if name.startswith('DATA bank ') or name == 'direct offset read':
             # Count only the store before the aliasing read. The later zero
             # assignment may independently become CLR A / MOV R4,A.
-            read = 'mov\tb,_out'
+            read = 'mov\tb,_out' if name.startswith('DATA bank ') else 'mov\t_out,(rbank0 + 4)'
             left = lines[:lines.index(read)].count(line) if lines.count(read) == 1 else -1
         ok = run.returncode == 0 and (left == keep if type(keep) is int else left == written if keep else left < written)
         if name.startswith('bp '):

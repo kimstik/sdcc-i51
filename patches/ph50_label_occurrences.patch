@@ -1,0 +1,18 @@
+--- SDCCpeeph.c
++++ SDCCpeeph.c
+@@ -4128,9 +4128,12 @@
+ 
+           while (thisEntry)
+             {
+-              const char *s;
+-              if ((s = strstr (line->line, thisEntry->name)) && !ISCHARALNUM (*(s + strlen (thisEntry->name))) && (s == line->line || !ISCHARALNUM (*(s - 1))))
+-                thisEntry->refCount++;
++              for (const char *s = line->line; *thisEntry->name && (s = strstr (s, thisEntry->name)); s++)
++                if ((s == line->line || !ISCHARALNUM (s[-1])) && !ISCHARALNUM (s[strlen (thisEntry->name)]))
++                  {
++                    thisEntry->refCount++;
++                    break;
++                  }
+ 
+               thisEntry = hTabNextItemWK (labelHash);
+             }

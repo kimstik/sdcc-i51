@@ -5,6 +5,8 @@ import re
 import subprocess
 import sys
 
+import sim
+
 SOURCE = """
 void fail(unsigned char line);
 void lifecycle(void) {
@@ -24,6 +26,58 @@ void last(void) { g = 1; }
 """
 
 EMPTY_RULE = 'replace retrack {\n\tret\n} by {\n}\n'
+
+# A direct JZ and a loop back edge both reach zero after the replacement.
+# Counting the removed JZ twice makes retrack assume A == 0 on the back edge.
+TAIL_SOURCE = '''
+__data __at (0x30) volatile unsigned char out;
+volatile unsigned char x, y;
+void foo(void) {
+    if (!x) goto zero;
+    if (!out) goto zero;
+    for (;;);
+zero: out = 0;
+    if (--y) goto zero;
+}
+void main(void) {
+    x = 0; out = 3; y = 2;
+    foo();
+}
+'''
+
+TAIL_RULE = '''replace tail {
+    jz\t%1
+%2:
+    sjmp\t%2
+%1:
+} by {
+%2:
+    jnz\t%2
+%1:
+} if labelRefCount(%2 1), labelRefCountChange(%1 -1)
+'''
+
+
+def check_tail(compiler, out):
+    rule = out / 'tail.def'
+    rule.write_text(TAIL_RULE, encoding='utf-8')
+    ram = sim.run(compiler, out, 'tail', TAIL_SOURCE, ['--peep-file', str(rule.resolve())])
+    asm = (out / 'tail.asm').read_text(encoding='utf-8')
+    return ram[0x30] == 0 and re.search(r'^(\d+\$):\s+jnz\s+\1$', asm, re.M) is not None
+
+
+def check_overlap(compiler, out, restart):
+    name = 'overlap_restart' if restart else 'overlap'
+    rule = out / f'{name}.def'
+    modifier = ' restart' if restart else ''
+    rule.write_text('replace tail' + modifier + ' {\n\tnop\n\tnop\n} by {\n\tclr\tc\n}\n', encoding='utf-8')
+    source = 'void foo(void) __naked { __asm\nnop\nnop\nnop\nnop\nret\n__endasm; }\n'
+    asm = out / f'{name}.asm'
+    subprocess.run([compiler, '-mmcs51', '--c1mode', '--no-peep', '--peep-asm', '--peep-file', str(rule), '-o', str(asm)],
+                   input=source, text=True, check=True)
+    prefix = r'clr\s+c' if restart else r'nop\s+nop'
+    return re.search(rf'^\s*{prefix}\s+clr\s+c\s+ret\s*$', asm.read_text(encoding='utf-8'), re.M) is not None
+
 
 def main():
     compiler = str(pathlib.Path(sys.argv[1]).resolve())
@@ -50,6 +104,9 @@ def main():
     empty = (out / 'empty.asm').read_text(encoding='utf-8') if run.returncode == 0 else ''
     last = re.search(r'^_last:\n(.*?)^\t\.area', empty, re.M | re.S)
     checks.append(('empty replacement at the end', last is not None and '\tret' not in last[1]))
+    checks.append(('tail counts a removed branch once', check_tail(compiler, out)))
+    checks.append(('rightmost overlapping match', check_overlap(compiler, out, False)))
+    checks.append(('tail restart', check_overlap(compiler, out, True)))
     for name, passed in checks:
         print(f'{"PASS" if passed else "FAIL"} {name}')
     print(f'{sum(passed for _, passed in checks)}/{len(checks)} retrack checks passed')
