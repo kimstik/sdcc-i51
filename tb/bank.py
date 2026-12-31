@@ -804,6 +804,45 @@ bp::
 __endasm; }
 """
 
+# The trampoline of mcs51-common/crtbank.s
+TRAMPOLINE = """void lib(void) __naked { __asm
+_PSBANK = 0xb0
+sdcc_banked_jump::
+    xch a,r0
+    push acc
+    mov a,r1
+    push acc
+    mov a,r2
+    anl a,#0x0F
+    anl _PSBANK,#0xF0
+    orl _PSBANK,a
+    xch a,r0
+    ret
+sdcc_banked_call::
+    push _PSBANK
+    xch a,r0
+    push acc
+    mov a,r1
+    push acc
+    mov a,r2
+    anl a,#0x0F
+    anl _PSBANK,#0xF0
+    orl _PSBANK,a
+    xch a,r0
+    ret
+sdcc_banked_ret::
+    pop _PSBANK
+    ret
+__endasm; }
+"""
+BANKED = """unsigned char step(unsigned char x) __banked { return (x << 1) ^ s[4]; }
+void quiet(void) __banked { s[0] = 0x33; }
+void old(void) __banked { s[0] = 0x44; }
+void peek(void) __banked __naked { __asm
+    mov 0x30,r7
+    ljmp sdcc_banked_ret
+__endasm; }
+"""
 C_CASES = [
     *(('c-side-' + name + str(value), SP_READER,
        {0: 8, 1: 7, 2: 0xa5, 4: int(bool(value)), 5: int(value or name == 'same')}, dict.fromkeys(range(6), 0) | {3: value},
@@ -862,8 +901,7 @@ C_CASES = [
         ('count-call', 'void f(void) { s[3]++; }\n', 'unsigned char i, n = 0; for (i = 9; i; i--) if (s[3] & i) n++; f(); return n;', 6),
         # The load of the unused high byte must stay dead.
         ('dead', '', 'return !((long)*(int * __data *)(s + 3) & 1);', 1)]),
-    # MOVX and the loops for banks known only to the linker work through A.
-    # It has to survive even if the handler itself leaves it alone.
+    # MOVX works through A. It has to survive even if the handler itself leaves it alone.
     *((f'c-frame-exclude-{name}', interrupt_frame(bank, call, False, tail, body).replace('void handler', '#pragma exclude acc\nvoid handler'),
        {0: 0x61, 1: 0xa1, 2: 0x52, 3: 0x43, 4: 0x27, 5: 1, 7: 0x90, 8: 0x5a, 9: 0x80, 10: 0x51, 11: 0x52, 12: 0x58, 13: 0x72,
         **({14: 0x96} if call else {}), 15: 0xa5}, dict.fromkeys(range(16), 0), [flags, flags + ['--no-peep']])
@@ -884,7 +922,7 @@ C_CASES = [
       for kind, text, flags in [('none', '', []), ('globl', '    .globl _other, _another ; two\n_other:\n_another:', []),
           ('ascii', '    .ascii "a;b" ; c', []), ('asciz', '    .ASCIZ /a"b/', []), ('strs', '    .strs "ab\\"', []),
           ('title', '    .title Any; text', []), ('list', '    .nlist\n    .list ; on\n    .page', []),
-          ('list-args', '    .list (src)', []),
+          ('list-args', '    .list (src)', []), ('even', '    .even', []), ('odd', '    .odd ; one', []),
           # -N keeps locality across the passes of SDAS.
           ('globl-none', '', ['-Wa-N']), ('globl-reloc', '    .globl _other\n_other:', ['-Wa-N'])]),
     # Two bits of this module are different objects. A volatile one is read again.
@@ -986,18 +1024,41 @@ void main(void) {{ own[{i}] = s[1]; probe(); s[0] = own[{i}]; for (;;) {{}} }}
           # R0 of the interrupted bank 2 must survive, so the selection stays.
           ('pointer', 'void none(void) {}', '    *(volatile __idata unsigned char *)s[4] = 0;\n    s[5] = 0x27;', '0x2f', 0x96, None)]),
     # An external bit can be RS1. The epilogue must not restore bank 2 with the registers of bank 2.
-    *((f'c-frame-select-{kind}', (interrupt_frame(0, 'void peer(void);\n' + decl, False, '',
-         '    extern __bit flag;\n    peer();\n    flag = 1;\n    s[5] = 0x27;').replace('wrapper();', '').replace('bits', '0x2f') + late,
-       'void peer(void) {}\nvoid spare(void) __using(2) { __asm\n    mov r7,#1\n__endasm; }\n' + other),
+    *((f'c-frame-select-{kind}', (interrupt_frame(0, 'void peer(void);\nvoid spare(void) __using(2);\n' + decl, False, '',
+         '    extern __bit flag;\n    spare();\n    peer();\n    flag = 1;\n    s[5] = 0x27;').replace('wrapper();', '').replace('bits', '0x2f') + late,
+       'void peer(void) {}\nvoid spare(void) __using(2) { __asm\n    mov r0,#1\n__endasm; }\n' + other),
        {0: 0x61, 1: 0xa1, 2: 0x52, 3: 0x43, 5: 0x27, 7: 0x90, 8: 0x5a, 9: 0x80, 10: 0x51, 11: 0x52, 12: 0x58, 13: 0x72, 14: 0x96, 15: 0xa5},
-       dict.fromkeys(range(16), 0), [[], ['--no-peep']])
+       dict.fromkeys(range(16), 0), [[], ['--no-peep'], ['--xstack'], ['--xstack', '--no-peep']])
       for kind, decl, late, other in [
           ('local', '__bit __at (0xd4) flag;', '', ''),
           ('late', 'extern __bit flag;', '\nvoid bind(void) __naked { __asm\n    _flag = 0xd4\n    ret\n__endasm; }\n', ''),
           ('linked', 'extern __bit flag;', '', '__bit __at (0xd4) flag;\n')]),
+    # Between two calls the bank is selected once. s[14] shows bits.
+    ('c-frame-calls', (interrupt_frame(1, 'void peer(void);', False, '', '    peer();\n    peer();\n    s[5] = 0x27;').replace('wrapper();', ''),
+       'void peer(void) { __asm\n    mov r0,#1\n__endasm; }\n'),
+     {0: 0x61, 1: 0xa1, 2: 0x52, 3: 0x43, 5: 0x27, 7: 0x90, 8: 0x5a, 9: 0x80, 10: 0x51, 11: 0x52, 12: 0x58, 13: 0x72, 14: 0x96, 15: 0xa5},
+     dict.fromkeys(range(16), 0), [[], ['--no-peep'], ['--xstack']]),
+    # __gptrget preserves Rn. The frame saves only the pointer register in use, but A, B and DPTR.
+    ('c-frame-gptr', (interrupt_frame(0, 'typedef unsigned char *ptr; volatile __data __at (0x40) ptr gp;', False, '', '    gp = (unsigned char *)&s[4];\n    s[s[4] - 0x22] = *gp;').replace('wrapper();', '').replace('bits', '0x2f'),
+       'void lib(void) __naked { __asm\n__gptrget::\n    mov b,r0\n    mov r0,dpl\n    mov a,@r0\n    mov r0,b\n    mov dph,#0\n    ret\n__endasm; }\n'),
+     {0: 0x61, 1: 0xa1, 2: 0x52, 3: 0x43, 5: 0x27, 7: 0x90, 8: 0x5a, 9: 0x80, 10: 0x51, 11: 0x52, 12: 0x58, 13: 0x72, 14: 0x96, 15: 0xa5},
+     dict.fromkeys(range(16), 0), [[], ['--no-peep'], ['--xstack']]),
+    # It borrows R0 of the selected bank, so it must not find the byte of the interrupted code there.
+    ('c-frame-gptr-bank', (interrupt_frame(1, '/**/', False, '', '    s[5] = *(unsigned char *)0x400010;').replace('wrapper();', '').replace('bits', '0x2f'),
+       'void lib(void) __naked { __asm\n__gptrget::\n    mov b,r0\n    mov r0,dpl\n    mov a,@r0\n    mov r0,b\n    mov dph,#0\n    ret\n__endasm; }\n'),
+     {0: 0x61, 1: 0xa1, 2: 0x52, 3: 0x43, 5: 0x72, 7: 0x90, 8: 0x5a, 9: 0x80, 10: 0x51, 11: 0x52, 12: 0x58, 13: 0x72, 14: 0x96, 15: 0xa5},
+     dict.fromkeys(range(16), 0), [[], ['--no-peep'], ['--xstack']]),
+    # A banked call goes through a trampoline. The type of the callee still tells which registers are dead.
+    ('c-banked-call', (BANKED + 'void probe(unsigned char a, unsigned char b) {\n    s[0] = step(step(step(a))) ^ b;\n    s[1] = step(step(b)) ^ a;\n}\n'
+       'void main(void) { probe(s[2], s[3]); s[5] = 0xa5; for (;;) {} }\n', TRAMPOLINE + FRAME),
+     {0: 0xc0, 1: 0xa2, 5: 0xa5}, {0: 0, 1: 0, 2: 0x11, 3: 0x23, 4: 0x15, 5: 0}, [[], ['--no-peep'], ['--stack-auto'], ['--model-large']]),
+    *((f'c-banked-{kind}', (BANKED + 'void probe(void) {\n    s[6] = 7;\n    ' + call + ';\n}\n'
+       'void main(void) { probe(); s[5] = 0xa5; for (;;) {} }\n', TRAMPOLINE),
+       {0: want, 5: 0xa5, 6: 8}, {0: 0, 4: 0x15, 5: 0, 6: 0}, [['--no-peep', '--peep-file', 'banked-drop']])
+      for kind, call, want in [('dead', 'quiet()', 0x33), ('naked', 'peek()', 0x5a), ('rule', 'old()', 0x5a)]),
     # The same bank mismatch, left behind by the callee.
-    ('c-frame-select-callee', (interrupt_frame(0, 'void peer(void);', False, '', '    peer();\n    s[5] = 0x27;').replace('wrapper();', '').replace('bits', '0x2f'),
-       '__bit __at (0xd4) flag;\nvoid peer(void) { flag = 1; }\nvoid spare(void) __using(2) { __asm\n    mov r7,#1\n__endasm; }\n'),
+    ('c-frame-select-callee', (interrupt_frame(0, 'void peer(void);\nvoid spare(void) __using(2);', False, '', '    spare();\n    peer();\n    s[5] = 0x27;').replace('wrapper();', '').replace('bits', '0x2f'),
+       '__bit __at (0xd4) flag;\nvoid peer(void) { flag = 1; }\nvoid spare(void) __using(2) { __asm\n    mov r0,#1\n__endasm; }\n'),
      {0: 0x61, 1: 0xa1, 2: 0x52, 3: 0x43, 5: 0x27, 7: 0x90, 8: 0x5a, 9: 0x80, 10: 0x51, 11: 0x52, 12: 0x58, 13: 0x72, 14: 0x96, 15: 0xa5},
      dict.fromkeys(range(16), 0), [[], ['--no-peep'], ['--xstack']]),
     # A local RET resumes at the call to take, which reads DPL.
@@ -1229,7 +1290,11 @@ __endasm; }
           ('cursor', 0, True, False, ['--xstack'], 0x8d),
           ('nested', 1, 'void wrapper(void) __using(1) { clobber(); }', False, [], 0x80),
           ('nested-x', 1, 'void wrapper(void) __using(1) { clobber(); }', False, ['--xstack'], 0x8d),
-          ('naked', 0, 'void wrapper(void) __naked __using(1) { __asm ret __endasm; }', False, ['--xstack'], 0x8d),
+          ('naked', 0, 'void wrapper(void) __naked __using(1) { __asm ret __endasm; }', False, ['--xstack'], 0x95),
+          ('naked-bank', 1, 'void wrapper(void) __naked __using(2) { __asm\n    push psw\n    mov psw,#0x10\n    mov r0,#0xfa\n    pop psw\n    ret\n__endasm; }', False, [], 0x80),
+          ('naked-zero', 1, 'void wrapper(void) __naked { __asm\n    mov 0x07,#0xfa\n    ret\n__endasm; }', False, [], 0x80),
+          ('handler', 1, 'void wrapper(void) __interrupt __using(2) { __asm mov r0,#0xfa __endasm; }', False, [], 0x80),
+          ('handler-zero', 0, 'void wrapper(void) __interrupt __using(2) { __asm mov r0,#0xfa __endasm; }', False, [], 0x80),
           ('other', 0, 'void wrapper(void) __using(2) { __asm mov r0,#0xfa __endasm; }', False, ['--xstack'], 0x95),
           ('private', 1, 'void wrapper(void) __using(1) { __asm mov r7,#0xfe __endasm; }', False, ['--xstack'], 0x85)]),
     ('c-cross-bank-call', """unsigned char other (unsigned char x) __using (1) { s[2] = PSW & 0x18; s[3] = x; return x + 4; }
@@ -1537,6 +1602,10 @@ def main():
     (output / 'data-range').write_text('replace {\n\tmov\t_witness,#0x37\n} by {\n\tmov\t(_slot + 0x42),#0x37\n}\n')
     (output / 'data-bind').write_text('replace {\n\tmov\t_marker,#0x17\n} by {\n\tsaved = _slot\n\t.equ _slot,DPL\n}\n'
                                      'replace {\n\tmov\t_marker,#0x18\n} by {\n\t.equ _slot,saved\n}\n')
+    old, peek = ['\n'.join(f'\tmov\tr{i},#{x}' for i, x in enumerate((f'_{f}', f'(_{f} >> 8)', f'(_{f} >> 16)'))) for f in ('old', 'peek')]
+    (output / 'banked-drop').write_text(f'replace {{\n{old}\n}} by {{\n{peek}\n}}\n'
+                                        "replace {\n\tmov\t(_s + 0x0006),#0x07\n} by {\n\tmov\tr7,#0x5a\n\tmov\t(_s + 0x0006),#0x08\n}\n"
+                                        "replace {\n\tmov\tr7,#0x5a\n} by {\n\t; unused\n} if notUsed('r7')\n")
     for name, body, expected, init, variants in C_CASES:
         expected = {0x30 + i: v for i, v in expected.items()}
         init = {0x30 + i: v for i, v in init.items()}
@@ -1610,7 +1679,7 @@ def main():
                 ok &= (arg in probe) == (flags[-1].endswith('-raw') or kind != 'unused')
             if name.startswith(('c-frame-exclude-', 'c-frame-divide-')):
                 handler = stem.with_suffix('.asm').read_text().split('_handler:', 1)[1].split('_main:', 1)[0]
-                ok &= ('l_REG_BANK_' in handler) == name.startswith('c-frame-exclude-call')
+                ok &= not re.search(r'\b0x1[0-7]\b', handler)
             if name.startswith('c-directive-'):
                 probe, plain = (re.sub(r'(?m)^;.*\n', '', p.with_suffix('.asm').read_text().split('_probe:', 1)[1].split('_main:', 1)[0])
                                 for p in (stem, case_stem(output, 'c-directive-globl-none' if flags else 'c-directive-none', flags)))
@@ -1644,6 +1713,19 @@ def main():
                 saved = re.findall(r'\bpush\s+(\S+)', handler)
                 ok &= not saved if name == 'c-frame-flag' else len(saved) == 1 and saved[0] in ('psw', '0xd0')
                 ok &= not re.search(r'\bmov\s+(psw|0xd0),', handler)
+            if name == 'c-frame-gptr' and not flags:
+                handler = stem.with_suffix('.asm').read_text().split('_handler:', 1)[1].split('_main:', 1)[0]
+                saved = re.findall(r'\bpush\s+(\S+)', handler)
+                ok &= 'lcall\t__gptrget' in handler and len({'0x00', '0x01', 'ar0', 'ar1'}.intersection(saved)) == 1
+            if name.startswith('c-banked-') and '--no-peep' not in flags[:1]:
+                probe = stem.with_suffix('.asm').read_text().split('_probe:', 1)[1].split('_main:', 1)[0]
+                ok &= probe.count('lcall\tsdcc_banked_call') == 5 and len(re.findall(r'\bpush\s+ar7', probe)) <= 2
+            elif name.startswith('c-banked-') and 'banked-drop' in flags[-1]:
+                probe = stem.with_suffix('.asm').read_text().split('_probe:', 1)[1].split('_main:', 1)[0]
+                ok &= 'sdcc_banked_call' in probe and bool(re.search(r'(?m)^\s*mov\s+r7,#0x5a', probe)) == (name != 'c-banked-dead')
+            if name == 'c-frame-calls' and '--no-peep' not in flags:
+                handler = stem.with_suffix('.asm').read_text().split('_handler:', 1)[1].split('_main:', 1)[0]
+                ok &= not re.search(r'\bmov\s+(psw|0xd0),#\S+\s+mov\s+(psw|0xd0),#', re.sub(r';.*', '', handler))
             if name == 'c-number-exit':
                 ok &= 'ljmp\t0x1234' in stem.with_suffix('.asm').read_text()
             if name.startswith('c-callee-'):

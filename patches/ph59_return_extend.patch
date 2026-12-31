@@ -84,7 +84,7 @@ does not keep one of them.
        reg = mcs51_regname_to_idx (src);
        if (reg < 0) return false;
        continue;
-@@ -2149,13 +2157,13 @@
+@@ -2159,13 +2167,13 @@
  
  /* An address match proves aliasing, not permission to remove a memory
     access. Only rewrite explicit register operands and their arN aliases. */
@@ -101,7 +101,7 @@ does not keep one of them.
  }
  
  static int bank_reg_index (const char *operand)
-@@ -2517,6 +2525,9 @@
+@@ -2527,6 +2535,9 @@
  }
  
  
@@ -111,7 +111,7 @@ does not keep one of them.
  /* Update the tracked values for one assembler line. */
  static bool rtrack_update (const char *line)
  {
-@@ -2559,7 +2570,7 @@
+@@ -2569,7 +2580,7 @@
            if (0 <= regIdx)
              {
                const char *name = track_name (regIdx);
@@ -120,7 +120,7 @@ does not keep one of them.
                const char *argument = strstr (line, ",") + 1;
                int value;
  
-@@ -2571,14 +2582,16 @@
+@@ -2581,14 +2592,16 @@
                /* check literal mov to register */
                if (0 <= value)
                  {
@@ -139,7 +139,7 @@ does not keep one of them.
                      {
                        /* occurs in regression test mcs51-small */
                        D(emitcode (";", "genFromRTrack-1 replaced\t%s", line));
-@@ -2603,6 +2616,13 @@
+@@ -2613,6 +2626,13 @@
                        emitcode ("dec", "%s", name);
                        modified = true;
                      }
@@ -153,7 +153,7 @@ does not keep one of them.
  
                    rtrack_data_set_val (regIdx, (unsigned char) value);
                  }
-@@ -2618,7 +2638,7 @@
+@@ -2628,7 +2648,7 @@
                  {
                    int src = bank_reg_index (argument);
                    int orig = copiedFrom[src];
@@ -162,7 +162,7 @@ does not keep one of them.
                        tracked[src].copyClass && tracked[src].copyClass != tracked[regIdx].copyClass)
                      {
                        // An equal A shortens MOV arN,Rm to MOV Rn,A and also feeds B and DPTR directly.
-@@ -2638,7 +2658,7 @@
+@@ -2648,7 +2668,7 @@
                            return true;
                          }
                      }
@@ -171,7 +171,7 @@ does not keep one of them.
                      {
                        D(emitcode (";", "genFromRTrack removed\t%s", line));
                        return true;
-@@ -2701,6 +2721,7 @@
+@@ -2711,6 +2731,7 @@
                      {
                        if (dptr + reachable[i].offset == value)
                          {
@@ -179,7 +179,7 @@ does not keep one of them.
                            /* check if an overflow would occur */
                            if ((reachable[i].offset == -255) && ((dptr & 0xff) != 0xff)) continue;
                            if ((reachable[i].offset ==   -1) && ((dptr & 0xff) == 0x00)) continue;
-@@ -2727,7 +2748,7 @@
+@@ -2737,7 +2758,7 @@
                    char s[32];
                    sprintf (s, "#0x%02x", value & 0xff);
  
@@ -188,7 +188,7 @@ does not keep one of them.
                      {
                        /* does not occur in any regression test */
                        D(emitcode (";", "genFromRTrack-5 replaced\t%s", line));
-@@ -2743,7 +2764,7 @@
+@@ -2753,7 +2774,7 @@
                    char s[32];
                    sprintf (s, "#0x%02x", value >> 8);
  
@@ -197,7 +197,7 @@ does not keep one of them.
                      {
                        /* does not occur in any regression test */
                        D(emitcode (";", "genFromRTrack-6 replaced\t%s", line));
-@@ -2948,7 +2969,7 @@
+@@ -2958,7 +2979,7 @@
    // equality. A comparison through @Ri does not establish a stable byte.
    if (!strncmp (line, "cjne\t", 5))
      {
@@ -206,7 +206,7 @@ does not keep one of them.
        const char *arg = lineDelimiter (line + 5, ',');
        if (regIdx >= 0 && *arg == ',')
          {
-@@ -3024,7 +3045,7 @@
+@@ -3034,7 +3055,7 @@
        !strncmp (line, "orl\ta,", 6) || !strncmp (line, "xrl\ta,", 6))
      {
        int rhs = line[6] == '#' ? valuefromliteral (line + 7) : -1;
@@ -215,7 +215,7 @@ does not keep one of them.
          {
            int reg = bank_reg_index (line + 6);
            if (reg >= 0 && rtrack_exact (reg))
-@@ -3268,9 +3289,13 @@
+@@ -3278,9 +3299,13 @@
      const char *o = op[n];
      if (bit && n == 1 && carry && have[n] && o[0] == '/') o++;
      if (!have[n] || o[0] == '#' || o[0] == '/' || !strcmp (o, "a") ||
@@ -231,7 +231,7 @@ does not keep one of them.
      if (o[0] == '@')
        {
          if (!lineIsInst (&node, "movx") && !lineIsInst (&node, "movc"))
-@@ -3298,7 +3323,7 @@
+@@ -3308,7 +3333,7 @@
      int addr = bank_address (o, bankScope, bit);
      if (addr == BANK_UNKNOWN || (addr >= 0 && addr < 0x80 && bitVectBitValue (volatileData, addr)))
        { invalidateAll (); bankCurrent = next; return false; }
@@ -240,7 +240,7 @@ does not keep one of them.
        {
          // Only numeric addresses and the register banks themselves denote raw bytes here.
          // An absolute C object may be volatile, even when addressed through an offset or an equate.
-@@ -3566,7 +3591,7 @@
+@@ -3576,7 +3601,7 @@
    unsigned mask = *copies;
    *copies = 0;
    if (bankCurrent != bankEntry || strncmp (line, "mov\tdph,r", 9) ||
@@ -249,7 +249,7 @@ does not keep one of them.
      return false;
    while (next) {
      if (next->isInline || !next->line || (next->ic && next->ic->op == INLINEASM)) return false;
-@@ -3599,6 +3624,7 @@
+@@ -3609,6 +3634,7 @@
    lineNode *list = *head;
    while (list->prev)
      list = list->prev;
@@ -257,7 +257,7 @@ does not keep one of them.
    invalidateAll ();
  
    unsigned highCopies = 0;
-@@ -3753,6 +3779,7 @@
+@@ -3763,6 +3789,7 @@
      }
  
    /* the state of this pass must not leak into later code generation */

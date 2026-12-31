@@ -421,16 +421,26 @@ the decision.
  /* genSendBits - gen code for SEND of bit parameters               */
  /*-----------------------------------------------------------------*/
  static bool
-@@ -4042,22 +3820,78 @@
+@@ -4042,22 +3820,79 @@
      }
  }
  
-+// Naked functions select and preserve their own bank. An ISR saves its
-+// interrupted context itself. Neither causes a caller-side bank switch.
++// A naked function selects its own bank and restores the selection. An ISR
++// saves its interrupted context. Neither causes a caller-side bank switch.
 +static bool
 +callerSelectsBank (sym_link *callee)
 +{
 +  return !IFFUNC_ISNAKED (callee) && !IFFUNC_ISISR (callee);
++}
++
++static unsigned
++declaredBank (sym_link *ftype)
++{
++  unsigned bank = FUNC_REGBANK (ftype);
++  if (bank < MAX_REGISTER_BANKS)
++    return 1u << bank;
++  werror (E_NO_SUCH_BANK, bank);
++  return 0;
 +}
 +
 +// A wrapper in our own bank can still call out to another bank. Keep
@@ -438,13 +448,7 @@ the decision.
 +static unsigned
 +functionBanks (const iCode *ic, sym_link *ftype)
 +{
-+  unsigned own = FUNC_REGBANK (ftype);
-+  if (own >= MAX_REGISTER_BANKS)
-+    {
-+      werror (E_NO_SUCH_BANK, own);
-+      return 0;
-+    }
-+  unsigned banks = 1u << own;
++  unsigned banks = declaredBank (ftype);
 +  bool calls = false;
 +  if (IFFUNC_HASFCALL (ftype))
 +    for (; ic && ic->op != ENDFUNCTION; ic = ic->next)
@@ -456,23 +460,20 @@ the decision.
 +          sym_link *type = operandType (IC_LEFT (ic));
 +          if (IS_FUNCPTR (type))
 +            type = type->next;
-+          if (IS_FUNC (type) && !callerSelectsBank (type))
-+            continue;
-+
-+          // The declared bank is not a bound on a callee's nested calls.
-+          // Zero means no body yet, not an empty set of effects.
-+          const symbol *callee = ic->op == CALL && IS_SYMOP (IC_LEFT (ic)) ? OP_SYMBOL (IC_LEFT (ic)) : NULL;
-+          unsigned nested = callee ? callee->funcRegBanks : 0;
-+          // The runtime library stays in its declared bank, unless this
-+          // module has already defined the helper itself.
-+          if (!nested && callee && callee->cdef)
++          // A handler restores all but the bank it takes for itself.
++          if (IS_FUNC (type) && IFFUNC_ISISR (type) && !IFFUNC_ISNAKED (type))
 +            {
-+              const symbol *def = findSym (SymbolTab, NULL, callee->name);
-+              nested = def && def->funcRegBanks ? def->funcRegBanks : 1u << FUNC_REGBANK (type);
++              banks |= declaredBank (type) & ~1u;
++              continue;
 +            }
-+          if (!nested)
-+            return (1u << MAX_REGISTER_BANKS) - 1;
-+          banks |= nested;
++
++          // Zero means no body yet. Then only the declared bank is known, and
++          // the program has to declare the bank a nested call can change.
++          // The call of a library helper has a symbol of its own.
++          const symbol *callee = ic->op == CALL && IS_SYMOP (IC_LEFT (ic)) ? OP_SYMBOL (IC_LEFT (ic)) : NULL;
++          if (callee && callee->cdef && !callee->funcRegBanks)
++            callee = findSym (SymbolTab, NULL, callee->name);
++          banks |= callee && callee->funcRegBanks ? callee->funcRegBanks : declaredBank (type);
 +        }
 +  // An optimization can remove the call that set the flag. Inline
 +  // assembly can contain another one.
@@ -503,7 +504,7 @@ the decision.
      }
  }
  
-@@ -4120,7 +3954,6 @@
+@@ -4120,7 +3955,6 @@
  {
    sym_link *dtype;
    sym_link *etype;
@@ -511,7 +512,7 @@ the decision.
    bool accuse = false;
    bool accPushed = false;
    bool resultInF0 = false;
-@@ -4150,14 +3983,7 @@
+@@ -4150,14 +3984,7 @@
        _G.sendSet = NULL;
      }
  
@@ -527,7 +528,7 @@ the decision.
  
    /* if caller saves & we have not saved then */
    if (!ic->regsSaved && !noreturn)
-@@ -4171,9 +3997,7 @@
+@@ -4171,9 +3998,7 @@
      }
  
    if (swapBanks)
@@ -538,7 +539,7 @@ the decision.
  
    /* make the call */
    if (IFFUNC_ISBANKEDCALL (dtype))
-@@ -4340,7 +4164,6 @@
+@@ -4340,7 +4165,6 @@
  {
    sym_link *dtype;
    sym_link *etype;
@@ -546,7 +547,7 @@ the decision.
    bool resultInF0 = false;
    bool assignResultGenerated = false;
  
-@@ -4359,15 +4182,7 @@
+@@ -4359,15 +4183,7 @@
    if (!ic->regsSaved && !noreturn)
      saveRegisters (ic);
  
@@ -563,7 +564,7 @@ the decision.
  
    if (IS_LITERAL (etype))
      {
-@@ -4386,9 +4201,7 @@
+@@ -4386,9 +4202,7 @@
          }
  
        if (swapBanks)
@@ -574,7 +575,7 @@ the decision.
  
        if (IFFUNC_ISBANKEDCALL (dtype))
          {
-@@ -4445,7 +4258,7 @@
+@@ -4445,7 +4259,7 @@
                  {
                    char buf[8] = "";
                    int reg = ((FUNC_REGBANK (dtype)) << 3) & 0xff;
@@ -583,7 +584,7 @@ the decision.
                    SNPRINTF (buf, 8, "0x%02x", reg + 2);
                    emitpop (buf);
                    SNPRINTF (buf, 8, "0x%02x", reg + 1);
-@@ -4484,9 +4297,7 @@
+@@ -4484,9 +4298,7 @@
            _G.sendSet = NULL;
  
            if (swapBanks)
@@ -594,7 +595,7 @@ the decision.
  
            /* make the call */
            emitcode ("ret", "");
-@@ -4520,9 +4331,7 @@
+@@ -4520,9 +4332,7 @@
            freeAsmop (IC_LEFT (ic), NULL, ic, true);
  
            if (swapBanks)
@@ -605,7 +606,7 @@ the decision.
  
            /* make the call */
            emitcode (call, "sdcc_call_dptr");
-@@ -4624,15 +4433,225 @@
+@@ -4624,15 +4434,161 @@
    return 0;
  }
  
@@ -615,7 +616,6 @@ the decision.
 +  {
 +    char slot[1 + MAX_REGISTER_BANKS * 8 + 4][sizeof "0x00"]; // PSW, banks, bits, DPL, DPH, B
 +    int count;
-+    unsigned optional; // Foreign banks whose reservation is known only to the linker.
 +    lineNode *select;
 +    bool pending;
 +    int cursor; // Slot of the physical R0 used for MOVX, or -1.
@@ -642,7 +642,6 @@ the decision.
 +  unsigned banks = sym->funcRegBanks;
 +  if (bank)
 +    banks &= ~(1u << bank);
-+  frame->optional = 0;
 +  frame->select = NULL;
 +
 +  frame->external = options.useXstack && (calls || bank);
@@ -655,13 +654,9 @@ the decision.
 +    {
 +      if (!(banks & (1u << b)))
 +        continue;
-+      // A type alone does not allocate a bank. Unallocated bytes can
-+      // hold ordinary DATA and must not be restored after the handler.
-+      if (!RegBankUsed[b])
-+        {
-+          frame->optional |= 1u << b;
-+          continue;
-+        }
++      // Only a definition reserves its bank, and this one can be in another
++      // module. Ordinary DATA must not be restored after the handler.
++      RegBankUsed[b] = 1;
 +      for (int i = R7_IDX; i <= R0_IDX; i++)
 +        if (calls || bitVectBitValue (sym->regsUsed, i) || (i == R0_IDX && usesBpx (sym)))
 +          {
@@ -672,8 +667,8 @@ the decision.
 +          }
 +    }
 +
-+  // The pragma describes the body. MOVX and optionalBanks work through A.
-+  frame->saveAcc = frame->external || frame->optional || !inExcludeList ("acc");
++  // The pragma describes the body. MOVX works through A.
++  frame->saveAcc = frame->external || !inExcludeList ("acc");
 +
 +  if ((calls || bitVectBitsInCommon (mcs51_allBitregs (), sym->regsUsed)) && !inExcludeList ("bits"))
 +    {
@@ -683,57 +678,6 @@ the decision.
 +  for (int i = DPL_IDX; i <= B_IDX; i++)
 +    if (!inExcludeList (REG_WITH_INDEX (i)->name))
 +      strcpy (frame->slot[frame->count++], REG_WITH_INDEX (i)->base);
-+}
-+
-+// SDLD supplies the length of each overlay. Only foreign banks are
-+// optional. R1 and R2 are private or already saved in the fixed frame.
-+// A zero length leaves the cursor and ordinary DATA untouched. On exit
-+// reverse both the groups and the bytes within each group. The runtime
-+// depth is balanced outside the body; an ISR has no stack parameters.
-+static void
-+optionalBanks (const isrFrame *frame, bool restore)
-+{
-+  for (unsigned n = 1; n < MAX_REGISTER_BANKS; n++)
-+    {
-+      unsigned bank = restore ? MAX_REGISTER_BANKS - n : n;
-+      if (!(frame->optional & (1u << bank)))
-+        continue;
-+      symbol *skip = newiTempLabel (NULL);
-+      symbol *loop = newiTempLabel (NULL);
-+      emitcode ("mov", "a,#l_REG_BANK_%u", bank);
-+      emitcode ("jz", "!tlabel", labelKey2num (skip->key));
-+      emitcode ("mov", "r2,a");
-+      if (restore)
-+        {
-+          emitcode ("mov", "r1,#(l_REG_BANK_%u + 0x%02x)", bank, 8 * bank);
-+          emitLabel (loop);
-+          emitcode ("dec", "r1");
-+          if (frame->external)
-+            {
-+              emitcode ("dec", "r0");
-+              emitcode ("movx", "a,@r0");
-+            }
-+          else
-+            emitcode ("pop", REG_WITH_INDEX (A_IDX)->base);
-+          emitcode ("mov", "@r1,a");
-+        }
-+      else
-+        {
-+          emitcode ("mov", "r1,#!constbyte", 8 * bank);
-+          emitLabel (loop);
-+          emitcode ("mov", "a,@r1");
-+          emitcode ("inc", "r1");
-+          if (frame->external)
-+            {
-+              emitcode ("inc", "r0");
-+              emitcode ("movx", "@r0,a");
-+            }
-+          else
-+            emitcode ("push", REG_WITH_INDEX (A_IDX)->base);
-+        }
-+      emitcode ("djnz", "r2,!tlabel", labelKey2num (loop->key));
-+      emitLabel (skip);
-+    }
 +}
 +
 +static void
@@ -756,19 +700,15 @@ the decision.
 +    {
 +      for (int i = 1; i < frame->count; i++)
 +        emitpush (frame->slot[i]);
-+      optionalBanks (frame, false);
 +      return;
 +    }
 +
 +  // Reserve the whole frame before writing its first byte.
 +  emitcode ("mov", "r0,%s", spname);
-+  if (frame->count > 2 || frame->optional)
++  if (frame->count > 2)
 +    {
 +      MOVA ("r0");
 +      emitcode ("add", "a,#!constbyte", (unsigned)frame->count);
-+      for (unsigned b = 1; b < MAX_REGISTER_BANKS; b++)
-+        if (frame->optional & (1u << b))
-+          emitcode ("add", "a,#l_REG_BANK_%u", b);
 +      emitcode ("mov", "%s,a", spname);
 +    }
 +  else
@@ -786,7 +726,6 @@ the decision.
 +      emitcode ("movx", "@r0,a");
 +      _G.stack.xpushed++;
 +    }
-+  optionalBanks (frame, false);
 +}
 +
 +static void
@@ -794,10 +733,8 @@ the decision.
 +{
 +  const char *acc = REG_WITH_INDEX (A_IDX)->base;
 +  if (frame->external)
-+    emitcode ("mov", "r0,%s", spname);
-+  optionalBanks (frame, true);
-+  if (frame->external)
 +    {
++      emitcode ("mov", "r0,%s", spname);
 +      for (int i = frame->count - 1; i >= 0; i--)
 +        {
 +          emitcode ("dec", "r0");
@@ -833,7 +770,7 @@ the decision.
    int calleesaves_saved_register = -1;
    int stackAdjust = sym->stack;
    char *freereg = NULL;
-@@ -4657,6 +4676,8 @@
+@@ -4657,6 +4613,8 @@
        emitcode (";", "naked function: no prologue.");
        return;
      }
@@ -842,7 +779,7 @@ the decision.
  
    /* here we need to generate the equates for the
       register bank if required */
-@@ -4681,170 +4702,10 @@
+@@ -4681,170 +4639,10 @@
    /* if this is an interrupt service routine then save acc, b, dpl, dph */
    if (IFFUNC_ISISR (ftype))
      {
@@ -1016,7 +953,7 @@ the decision.
      }
    else
      {
-@@ -4894,7 +4755,7 @@
+@@ -4894,7 +4692,7 @@
      {
        if (options.useXstack)
          {
@@ -1025,7 +962,7 @@ the decision.
              {
                emitcode ("mov", "r0,%s", spname);
                emitcode ("inc", "%s", spname);
-@@ -5098,21 +4959,211 @@
+@@ -5098,21 +4896,220 @@
    _G.stack.xpushed = 0;
  }
  
@@ -1076,9 +1013,10 @@ the decision.
 +          const asmLineNode *effects = (const asmLineNode *)lnp->aln;
 +          // Before module close this is a callee_saves function. There the
 +          // compiler itself saves all registers around its own calls.
-+          bool ownCall = !late && !lnp->isInline && lnp->ic && lnp->ic->op != INLINEASM &&
-+            (lineIsInst (lnp, "lcall") || lineIsInst (lnp, "acall"));
-+          if (effects->frameBarrier && !ownCall && !lnp->isComment && !lnp->isDebug)
++          bool call = !lnp->isInline && (lineIsInst (lnp, "lcall") || lineIsInst (lnp, "acall"));
++          bool ownCall = call && !late && lnp->ic && lnp->ic->op != INLINEASM;
++          bool helper = call && late && mcs51BankHelper (lineArg (lnp, 0));
++          if (effects->frameBarrier && !ownCall && !helper && !lnp->isComment && !lnp->isDebug)
 +            {
 +              freeBitVect (live);
 +              freeBitVect (regsUsed);
@@ -1087,6 +1025,14 @@ the decision.
 +          regsUsed = bitVectInplaceUnion (regsUsed, written);
 +          if (effects->mayWritePSW)
 +            regsUsed = bitVectSetBit (regsUsed, PSW_IDX);
++          // The runtime helpers preserve Rn, but borrow R0 of the selected
++          // bank. A pointer can address that byte of the interrupted code.
++          if (helper)
++            {
++              for (idx = DPL_IDX; idx <= A_IDX; idx++)
++                regsUsed = bitVectSetBit (regsUsed, idx);
++              needsSelect = true;
++            }
 +          if (select && !needsSelect && lnp != select && !lnp->isComment && !lnp->isDebug)
 +            {
 +              bitVect *read = port->peep.getRegsRead (lnp);
@@ -1247,22 +1193,22 @@ the decision.
  
    _G.currentFunc = NULL;
    if (IFFUNC_ISNAKED (ftype) || IFFUNC_ISNORETURN (ftype))
-@@ -5127,6 +5178,14 @@
+@@ -5127,6 +5124,14 @@
  
    _G.stack.xpushed = _G.stack.xpushedregs;
    _G.stack.pushed = _G.stack.pushedregs;
 +
-+  // R0 is the paged stack cursor. R1/R2 copy optional banks, so they
-+  // must not be in the very bytes being restored. Re-establish RS before
-+  // the first such use, including teardown of the paged frame pointer.
++  // R0 is the paged stack cursor and must not be in the very bytes being
++  // restored. Re-establish RS before its first use, including teardown of
++  // the paged frame pointer.
 +  // A callee in another module may return with a different bank.
-+  bool bankedRestore = IFFUNC_ISISR (ftype) && (frame->optional || frame->external || usesBpx (sym));
++  bool bankedRestore = IFFUNC_ISISR (ftype) && (frame->external || usesBpx (sym));
 +  if (bankedRestore && (!mcs51BankAtExit (FUNC_REGBANK (ftype)) || IFFUNC_HASFCALL (ftype)))
 +    selectRegBank (FUNC_REGBANK (ftype), false);
  
    if (fReentrant)
      {
-@@ -5202,7 +5261,7 @@
+@@ -5202,7 +5207,7 @@
                      emitcode ("mov", "sp,bp");
                    emitcode ("pop", "bp");      /* without pushed-- */
                  }
@@ -1271,7 +1217,7 @@ the decision.
                  {
                    emitcode ("xch", "a,bpx");
                    emitcode ("mov", "r0,a");
-@@ -5226,115 +5285,7 @@
+@@ -5226,115 +5231,7 @@
    /* restore the register bank */
    if (IFFUNC_ISISR (ftype))
      {
@@ -1388,7 +1334,7 @@ the decision.
  
        /* weird but possible, one should better use a different priority */
        /* if critical function then turn interrupts back on */
-@@ -5416,9 +5367,9 @@
+@@ -5416,9 +5313,9 @@
    if (!port->peep.getRegsRead || !port->peep.getRegsWritten || options.nopeep || mcs51PreserveLayout ())
      return;
  
@@ -1401,7 +1347,7 @@ the decision.
      return;
  
    /* There are no push/pops to optimize if not callee-saves or ISR */
-@@ -5430,82 +5381,21 @@
+@@ -5430,82 +5327,21 @@
    if (FUNC_HASSTACKPARM (ftype))
      return;
  
@@ -1499,7 +1445,7 @@ the decision.
  }
  
  /*-----------------------------------------------------------------*/
-@@ -13645,6 +13535,65 @@
+@@ -13645,6 +13481,65 @@
      }
  }
  
@@ -1565,7 +1511,7 @@ the decision.
  /*-----------------------------------------------------------------*/
  /* gen51Code - generate code for 8051 based controllers            */
  /*-----------------------------------------------------------------*/
-@@ -13657,6 +13606,7 @@
+@@ -13657,6 +13552,7 @@
    int cseq = 0;
  #endif
  
@@ -1573,7 +1519,7 @@ the decision.
    mcs51BankBegin (lic);
    _G.currentFunc = NULL;
  
-@@ -13782,11 +13732,11 @@
+@@ -13782,11 +13678,11 @@
            break;
  
          case FUNCTION:
@@ -1587,7 +1533,7 @@ the decision.
            break;
  
          case RETURN:
-@@ -13945,20 +13895,26 @@
+@@ -13945,20 +13841,26 @@
  
    genLine.lineElement.ic = NULL;
  
